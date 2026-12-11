@@ -255,11 +255,11 @@ These options are passed to `Format(v, ...FormatOption)`:
 | `WithRedactKeys(cfg)` | `FormatOption` | Redact values at render time when the field or map-key name matches. See [Redacting sensitive fields](#redacting-sensitive-fields). |
 | `WithRedactTypes(cfg)` | `FormatOption` | Redact values whose type name matches. Supports custom fill character and length. May be combined with `WithRedactKeys`. |
 | `WithInlineWidth(n)` | `FormatOption` | Widest single-line form, in runes, of a map, slice or array rendered inline. Default: 72. Negative = always indented. |
-| `WithMapOrder(o)` | `FormatOption` | `MapOrderSorted` (default: by rendered key, ties broken by `CanonicalKey`) or `MapOrderInsertion` (wire order). |
+| `WithMapOrder(o)` | `FormatOption` | `MapOrderSorted` (default: by the first 256 bytes of each key's rendering, ties broken by structure) or `MapOrderInsertion` (wire order). |
 | `WithColor(scheme)` | `FormatOption` | Syntax highlighting, e.g. `ANSIColorScheme`. |
 | `WithUnquotedStrings(bool)` | `FormatOption` | Write strings and decoded opaque text bare and unescaped, for writers that escape cells themselves. |
 
-Names from the stream (type, field and type-label names) and decoded opaque strings are printed bare when printable and Go-quoted otherwise; string values are always quoted. A crafted stream cannot put terminal escape sequences or forged lines into `Format` output. Rendering streams to the writer and takes time linear in the output, however deep the tree.
+Names from the stream (type, field and type-label names) and decoded opaque strings are printed bare when printable and Go-quoted otherwise; string values are always quoted. A crafted stream cannot put terminal escape sequences or forged lines into `Format` output. Rendering streams to the writer and takes time linear in the output, however deep the tree, apart from a logarithmic factor for sorting large maps.
 
 `FormatScalar(v, opts...)` renders one scalar (bool, number, string, bytes, nil, opaque, or an interface holding one) exactly as `Format` would, and reports `false` for composites. The `tabular`, `diff` and `gq` packages use it, so a value reads the same everywhere.
 

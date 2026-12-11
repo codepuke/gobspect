@@ -31,8 +31,8 @@ package gobspect
 // whose Value is nil: InterfaceValue{TypeName: "T"} has the same key as
 // InterfaceValue{TypeName: "T", Value: NilValue{}}.
 //
-// Structural identity is finer than the zero [Comparer]'s equality, which
-// treats every NaN alike, matches struct fields in any order and tells
+// Structural identity differs from the zero [Comparer]'s equality, which
+// treats every NaN alike and matches struct fields in any order, but tells
 // opaques apart by DecodedBy; [Comparer.Key] is the key for that.
 //
 // The key is as long as v's contents, and computing it takes time close to
