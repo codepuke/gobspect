@@ -134,15 +134,33 @@ func TestToJSON_Kinds(t *testing.T) {
 				assert.Equal(t, "binary", m["encoding"])
 				assert.Equal(t, "AQ==", m["raw"]) // base64(0x01)
 				assert.Equal(t, "val", m["decoded"])
+				assert.NotContains(t, m, "decodedBy")
+				assert.NotContains(t, m, "guessed")
+				assert.NotContains(t, m, "decodeErr")
+			},
+		},
+		{
+			name: "opaque_guessed",
+			value: gobspect.OpaqueValue{Encoding: "gob", Raw: []byte{0x02, 0x07}, Decoded: "7",
+				DecodedBy: "math/big.Int", Guessed: true},
+			wantKind: "opaque",
+			checkMore: func(t *testing.T, m map[string]any) {
+				assert.Equal(t, "7", m["decoded"])
+				assert.Equal(t, "math/big.Int", m["decodedBy"])
+				assert.Equal(t, true, m["guessed"])
+				assert.NotContains(t, m, "decodeErr")
 			},
 		},
 		{
 			name:     "opaque_no_decoded",
-			value:    gobspect.OpaqueValue{TypeName: "Unknown", Encoding: "gob", Raw: []byte{0x02}},
+			value:    gobspect.OpaqueValue{TypeName: "Unknown", Encoding: "gob", Raw: []byte{0x02}, DecodeErr: "Unknown: bad"},
 			wantKind: "opaque",
 			checkMore: func(t *testing.T, m map[string]any) {
 				assert.Nil(t, m["decoded"])
 				assert.Equal(t, float64(0), m["typeId"])
+				assert.Equal(t, "Unknown: bad", m["decodeErr"])
+				assert.NotContains(t, m, "decodedBy")
+				assert.NotContains(t, m, "guessed")
 			},
 		},
 		{

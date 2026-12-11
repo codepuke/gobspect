@@ -1,7 +1,6 @@
 package gobspect_test
 
 import (
-	"errors"
 	"testing"
 
 	gobspect "github.com/codepuke/gobspect"
@@ -97,102 +96,4 @@ func TestValueKind(t *testing.T) {
 			assert.Equal(t, tc.want, gobspect.ValueKind(tc.v))
 		})
 	}
-}
-
-// ————————————————————————————————————————————————————————————————————————————
-// Anonymous decoder tests
-
-// errDecoder is a DecoderFunc that always returns an error.
-var errDecoder gobspect.DecoderFunc = func(data []byte) (any, error) {
-	return nil, errors.New("intentional error")
-}
-
-// echoDecoder returns the raw bytes as a string (for testing).
-func echoDecoder(prefix string) gobspect.DecoderFunc {
-	return func(data []byte) (any, error) {
-		return prefix + string(data), nil
-	}
-}
-
-// gobEncoderWithEmptyTypeName produces a gob stream containing a GobEncoder
-// with an empty CommonType.Name (i.e. encoded directly without interface wrapping).
-type simpleGobEncoder struct{ payload string }
-
-func (e *simpleGobEncoder) GobEncode() ([]byte, error) { return []byte(e.payload), nil }
-func (e *simpleGobEncoder) GobDecode(b []byte) error   { e.payload = string(b); return nil }
-
-func TestAnonymousDecoders_TriedInOrder(t *testing.T) {
-	// Register two anonymous decoders; the first errors, the second succeeds.
-	// Expect the second decoder's result to be used.
-	buf := gobEncode(t, &simpleGobEncoder{payload: "hello"})
-	ins := gobspect.New()
-	// Remove all existing anonymous decoders by creating a fresh inspector with none.
-	ins2 := gobspect.New()
-	// Override anonymous list: register error-first, then success.
-	ins2.RegisterUnnamedDecoder(errDecoder)
-	ins2.RegisterUnnamedDecoder(echoDecoder("second:"))
-
-	vals, err := ins2.Stream(buf).Collect()
-	require.NoError(t, err)
-	require.Len(t, vals, 1)
-	ov, ok := vals[0].(gobspect.OpaqueValue)
-	require.True(t, ok)
-	// The second decoder should have won.
-	assert.Equal(t, "second:hello", ov.Decoded)
-	_ = ins
-}
-
-func TestAnonymousDecoders_FirstSuccessWins(t *testing.T) {
-	// Register two succeeding anonymous decoders; only the first should be used.
-	buf := gobEncode(t, &simpleGobEncoder{payload: "data"})
-	ins := gobspect.New()
-	ins.RegisterUnnamedDecoder(echoDecoder("first:"))
-	ins.RegisterUnnamedDecoder(echoDecoder("second:"))
-
-	vals, err := ins.Stream(buf).Collect()
-	require.NoError(t, err)
-	require.Len(t, vals, 1)
-	ov := vals[0].(gobspect.OpaqueValue)
-	assert.Equal(t, "first:data", ov.Decoded)
-}
-
-func TestAnonymousDecoders_NamedLookupNotAffected(t *testing.T) {
-	// gobEncoderType is encoded directly, so its TypeName is empty and the
-	// anonymous decoder is the one that should fire — a registered named
-	// decoder must not divert it.
-	buf := gobEncode(t, &gobEncoderType{S: "named"})
-	ins := gobspect.New()
-	ins.RegisterUnnamedDecoder(echoDecoder("anon:"))
-	ins.RegisterDecoder("myType", echoDecoder("named:"))
-
-	vals, err := ins.Stream(buf).Collect()
-	require.NoError(t, err)
-	require.Len(t, vals, 1)
-	ov := vals[0].(gobspect.OpaqueValue)
-	assert.Equal(t, "anon:named", ov.Decoded)
-}
-
-func TestRegisterUnnamedDecoder_EmptyKeyRemovedFromDecoders(t *testing.T) {
-	// Verify that after New(), the empty string key is not in the named decoders map.
-	// We test this indirectly: RegisterDecoder("", fn) should still work as an
-	// override for the named path, but the builtin decodeBigAuto is now anonymous.
-	buf := gobEncode(t, &simpleGobEncoder{payload: "test"})
-	ins := gobspect.New()
-	// Override the empty-string named decoder — this should NOT intercept anonymous dispatch.
-	// Anonymous dispatch is separate from named dispatch now.
-	// If the old "" key still existed in decoders, RegisterDecoder("", fn) would win.
-	// Now: named dispatch for empty-TypeName types goes to anonymousDecoders, not decoders[""].
-	ins.RegisterDecoder("", echoDecoder("named-empty:"))
-
-	vals, err := ins.Stream(buf).Collect()
-	require.NoError(t, err)
-	require.Len(t, vals, 1)
-	ov := vals[0].(gobspect.OpaqueValue)
-	// The named "" key is now not used for anonymous dispatch, so
-	// the built-in anonymous decoder (decodeBigAuto) applies, which will
-	// fail the heuristic for non-big.Int/Rat data, leaving Decoded nil.
-	// OR: if decodeBigAuto errors, Decoded remains nil.
-	// Either way, "named-empty:" should NOT appear.
-	assert.NotEqual(t, "named-empty:test", ov.Decoded,
-		"named decoder under '' key must not intercept anonymous opaque dispatch")
 }

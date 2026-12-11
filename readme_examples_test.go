@@ -150,11 +150,11 @@ func TestREADME_CustomOpaqueDecoder(t *testing.T) {
 	enc := gob.NewEncoder(&buf)
 	require.NoError(t, enc.Encode(holder))
 
-	ins := gobspect.New()
-	// The key is the CommonType.Name from the gob wire format (short name).
-	ins.RegisterDecoder("customToken", func(data []byte) (any, error) {
-		return "decoded:" + string(data), nil
-	})
+	// The value travels in an interface, so its gob.Register name is known.
+	ins := gobspect.New(gobspect.WithDecoder("github.com/codepuke/gobspect_test.customToken",
+		func(_ gobspect.OpaqueInfo, data []byte) (any, error) {
+			return "decoded:" + string(data), nil
+		}))
 
 	values, err := ins.Stream(&buf).Collect()
 	require.NoError(t, err)

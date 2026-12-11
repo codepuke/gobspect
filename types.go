@@ -114,13 +114,34 @@ func Unwrap(v Value) Value {
 }
 
 // OpaqueValue holds the raw bytes for a GobEncoder, BinaryMarshaler, or
-// TextMarshaler value, along with any best-effort decoded form.
+// TextMarshaler value, along with any best-effort decoded form and a record
+// of how that form was obtained.
+//
+// Decoded is a string, a bool or a value of a predeclared integer or float
+// type, never one of the inspected types themselves. Raw is always the
+// complete blob, whether or not a decoder succeeded.
 type OpaqueValue struct {
-	TypeName  string // from CommonType.Name
+	TypeName  string // from CommonType.Name; gob often leaves it empty
 	GobTypeID int    // stream-scoped type ID; use with Stream.TypeByID
 	Encoding  string // "gob", "binary", or "text"
 	Raw       []byte // the undecoded blob
-	Decoded   any    // best-effort decoded form, nil if no decoder matched
+	Decoded   any    // best-effort decoded form, nil if no decoder succeeded
+
+	// DecodedBy names the decoder that produced Decoded: a built-in's type,
+	// such as "time.Time" or "math/big.Int", the name a decoder was
+	// registered under with WithDecoder, "unnamed[i]" for the i-th
+	// WithUnnamedDecoder, or "encoding.TextMarshaler" for a text blob.
+	// Empty when Decoded is nil.
+	DecodedBy string
+	// Guessed reports that a built-in decoder was chosen by the blob's
+	// content alone, because no name identified its type. A guess is a
+	// plausible reading, not a certainty: a 16-byte blob that decodes as a
+	// UUID may just as well be an IPv6 address or a ULID.
+	Guessed bool
+	// DecodeErr holds the last error from a decoder that was selected for
+	// this blob by name or registered by the caller, when none succeeded.
+	// Built-ins tried only by content sniffing do not report errors.
+	DecodeErr string
 }
 
 func (StructValue) gobValue()    {}

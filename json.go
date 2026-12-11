@@ -124,14 +124,26 @@ func valueToJSONMap(v Value, cfg *jsonConfig) (map[string]any, error) {
 		}, nil
 
 	case OpaqueValue:
-		return map[string]any{
+		m := map[string]any{
 			"kind":     "opaque",
 			"typeName": v.TypeName,
 			"typeId":   v.GobTypeID,
 			"encoding": v.Encoding,
 			"raw":      base64.StdEncoding.EncodeToString(v.Raw),
 			"decoded":  normalizeOpaqueDecoded(v.Decoded),
-		}, nil
+		}
+		// Provenance keys appear only when set, so output for a blob no
+		// decoder touched is unchanged.
+		if v.DecodedBy != "" {
+			m["decodedBy"] = v.DecodedBy
+		}
+		if v.Guessed {
+			m["guessed"] = true
+		}
+		if v.DecodeErr != "" {
+			m["decodeErr"] = v.DecodeErr
+		}
+		return m, nil
 
 	case StructValue:
 		fields := make([]map[string]any, 0, len(v.Fields))

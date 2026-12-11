@@ -33,20 +33,22 @@ func (d *decoder) capFor(count uint64) int {
 // type ID has already been read from c, and rejects bytes left after it.
 func (d *decoder) decodeValueMessage(typeID int64, c *cursor) (Value, error) {
 	d.allocBudget = c.len()
-	v, err := d.decodeTopLevelValue(int(typeID), c)
+	v, err := d.decodeTopLevelValue(int(typeID), "", c)
 	if err == nil && c.len() > 0 {
 		err = fmt.Errorf("%d trailing bytes after value", c.len())
 	}
 	return v, err
 }
 
-// decodeTopLevelValue decodes a top-level gob value from the message body.
+// decodeTopLevelValue decodes a top-level gob value from the message body:
+// the value of a value message, or the concrete value of an interface named
+// iface ("" at the top level of a message).
 //
 // For struct types the field-delta sequence begins immediately.
 // For all other types gob wraps the value in a synthetic single-field struct:
 // uint(0) is the singleton "delta" (field 0 from position 0), followed by
 // the encoded value. See encoding/gob encode.go, encodeSingle.
-func (d *decoder) decodeTopLevelValue(typeID int, c *cursor) (Value, error) {
+func (d *decoder) decodeTopLevelValue(typeID int, iface string, c *cursor) (Value, error) {
 	// Struct types start directly with field deltas — no singleton wrapper.
 	if def, ok := d.registry[typeID]; ok && def.StructT != nil {
 		return d.decodeStructValue(typeID, def.StructT, c)
@@ -60,7 +62,7 @@ func (d *decoder) decodeTopLevelValue(typeID int, c *cursor) (Value, error) {
 	if delta != 0 {
 		return nil, fmt.Errorf("expected singleton delta 0, got %d", delta)
 	}
-	return d.decodeFieldValue(typeID, c)
+	return d.decodeNamedValue(typeID, iface, c)
 }
 
 // decodeFieldValue decodes a value of the given type from c.
@@ -68,19 +70,26 @@ func (d *decoder) decodeTopLevelValue(typeID int, c *cursor) (Value, error) {
 // body of a singleton value (after the uint(0) prefix is stripped).
 // It does NOT handle the singleton uint(0) prefix itself.
 func (d *decoder) decodeFieldValue(typeID int, c *cursor) (Value, error) {
+	return d.decodeNamedValue(typeID, "", c)
+}
+
+// decodeNamedValue is decodeFieldValue for a value that may be the concrete
+// value of an interface named iface. Only an opaque blob uses the name, to
+// pick its decoder; it does not pass to values nested inside this one.
+func (d *decoder) decodeNamedValue(typeID int, iface string, c *cursor) (Value, error) {
 	if d.depth >= maxDecodeDepth {
 		return nil, fmt.Errorf("value nesting exceeds %d levels", maxDecodeDepth)
 	}
 	// Nothing below panics (opaque decoders run under safeDecode), so the
 	// depth is restored without a defer.
 	d.depth++
-	v, err := d.decodeTyped(typeID, c)
+	v, err := d.decodeTyped(typeID, iface, c)
 	d.depth--
 	return v, err
 }
 
-// decodeTyped dispatches on typeID for decodeFieldValue.
-func (d *decoder) decodeTyped(typeID int, c *cursor) (Value, error) {
+// decodeTyped dispatches on typeID for decodeNamedValue.
+func (d *decoder) decodeTyped(typeID int, iface string, c *cursor) (Value, error) {
 	switch typeID {
 	case 1:
 		u, err := c.uint()
@@ -129,11 +138,11 @@ func (d *decoder) decodeTyped(typeID int, c *cursor) (Value, error) {
 	case def.ArrayT != nil:
 		return d.decodeArrayValue(typeID, def.ArrayT, c)
 	case def.GobEncoderT != nil:
-		return d.decodeOpaqueValue(typeID, def.GobEncoderT.Common.Name, "gob", c)
+		return d.decodeOpaqueValue(typeID, def.GobEncoderT.Common.Name, "gob", iface, c)
 	case def.BinaryMarshalerT != nil:
-		return d.decodeOpaqueValue(typeID, def.BinaryMarshalerT.Common.Name, "binary", c)
+		return d.decodeOpaqueValue(typeID, def.BinaryMarshalerT.Common.Name, "binary", iface, c)
 	case def.TextMarshalerT != nil:
-		return d.decodeOpaqueValue(typeID, def.TextMarshalerT.Common.Name, "text", c)
+		return d.decodeOpaqueValue(typeID, def.TextMarshalerT.Common.Name, "text", iface, c)
 	default:
 		return nil, fmt.Errorf("wireTypeDef for ID %d has no recognised variant", typeID)
 	}
@@ -288,8 +297,10 @@ func (d *decoder) decodeArrayValue(typeID int, def *wireArrayType, c *cursor) (V
 }
 
 // decodeOpaqueValue reads an opaque blob (GobEncoder, BinaryMarshaler, or
-// TextMarshaler). The wire encoding is uint(length) + raw bytes.
-func (d *decoder) decodeOpaqueValue(typeID int, typeName, encoding string, c *cursor) (Value, error) {
+// TextMarshaler), the concrete value of the interface named iface if that is
+// not empty, and runs the Inspector's decoders on it. The wire encoding is
+// uint(length) + raw bytes.
+func (d *decoder) decodeOpaqueValue(typeID int, typeName, encoding, iface string, c *cursor) (Value, error) {
 	n, err := c.uint()
 	if err != nil {
 		return nil, err
@@ -304,37 +315,8 @@ func (d *decoder) decodeOpaqueValue(typeID int, typeName, encoding string, c *cu
 		Encoding:  encoding,
 		Raw:       raw,
 	}
-	if encoding == "text" {
-		// TextMarshaler blobs are always valid UTF-8 strings by contract.
-		ov.Decoded = string(raw)
-	} else if typeName == "" {
-		// Empty type name: try anonymous decoders in registration order,
-		// stopping at the first one that returns a usable result.
-		for _, dec := range d.ins.anonymousDecoders {
-			if decoded, decErr := safeDecode(dec, raw); decErr == nil && decoded != nil {
-				ov.Decoded = decoded
-				break
-			}
-		}
-	} else if dec, ok := d.ins.decoders[typeName]; ok {
-		if decoded, decErr := safeDecode(dec, raw); decErr == nil {
-			ov.Decoded = decoded
-		}
-	}
+	d.ins.decodeOpaque(&ov, iface)
 	return ov, nil
-}
-
-// safeDecode invokes an opaque DecoderFunc, converting a panic into an error.
-// The dispatch key is the wire-supplied type name, so a hostile stream can
-// route arbitrary blobs to any registered decoder; a decoder tripping over
-// such input must degrade to raw-bytes display, not take the process down.
-func safeDecode(dec DecoderFunc, raw []byte) (decoded any, err error) {
-	defer func() {
-		if p := recover(); p != nil {
-			err = fmt.Errorf("opaque decoder panicked: %v", p)
-		}
-	}()
-	return dec(raw)
 }
 
 // decodeInterface decodes a gob interface-typed field.
@@ -386,7 +368,7 @@ func (d *decoder) decodeInterface(c *cursor) (Value, error) {
 	if valueLen > uint64(c.len()) {
 		return nil, fmt.Errorf("interface %s value length %d exceeds %d remaining message bytes", quoteName(typeName), valueLen, c.len())
 	}
-	concrete, err := d.decodeTopLevelValue(concreteID, c)
+	concrete, err := d.decodeTopLevelValue(concreteID, typeName, c)
 	if err != nil {
 		return nil, atSeg(err, seg)
 	}

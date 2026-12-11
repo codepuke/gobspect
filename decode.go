@@ -64,28 +64,27 @@ func wrapWithLimit(r io.Reader, limit int64) *countingReader {
 	return &countingReader{r: br, limit: limit}
 }
 
-// DecoderFunc decodes the raw bytes of a GobEncoder, BinaryMarshaler, or
-// TextMarshaler blob into a human-meaningful value.
-//
-// The returned value should be a simple Go type (string, int, float, map, etc.)
-// suitable for display. It does not need to reconstruct the original Go type.
-type DecoderFunc func([]byte) (any, error)
+// Option configures an [Inspector]. [New] applies every option before the
+// Inspector is used, so their order does not matter, with two exceptions
+// documented on the options themselves: a later [WithDecoder] for a name
+// replaces an earlier one, and [WithUnnamedDecoder] decoders are tried in
+// the order given. An Option cannot change an Inspector that already exists.
+type Option func(*settings)
 
-// Option is a functional option for [New].
-type Option func(*Inspector)
+// settings holds what the options configure. New copies it into the
+// Inspector, which nothing changes afterwards.
+type settings struct {
+	decoders          map[string]DecoderFunc // WithDecoder, by name
+	unnamedDecoders   []DecoderFunc          // WithUnnamedDecoder, in order
+	noBuiltins        bool                   // WithoutBuiltins
+	timeLayout        string                 // WithTimeFormat; empty means time.RFC3339Nano
+	maxBytes          int64
+	skipCorruptValues bool
+}
 
 // WithReadLimit sets the maximum total bytes read from a stream. Zero means no limit.
 func WithReadLimit(n int64) Option {
-	return func(ins *Inspector) { ins.maxBytes = n }
-}
-
-// WithTimeFormat sets the layout used to render time.Time opaque values.
-// The layout must be a valid Go time format string (see the time package).
-// Default: time.RFC3339Nano.
-func WithTimeFormat(layout string) Option {
-	return func(ins *Inspector) {
-		ins.decoders["Time"] = makeTimeDecoder(layout)
-	}
+	return func(s *settings) { s.maxBytes = n }
 }
 
 // WithSkipCorruptValues configures the inspector to continue past individual
@@ -99,40 +98,27 @@ func WithTimeFormat(layout string) Option {
 // Enable this when inspecting archived logs that may contain occasional bad
 // records; leave it off for strict validation.
 func WithSkipCorruptValues(b bool) Option {
-	return func(ins *Inspector) { ins.skipCorruptValues = b }
+	return func(s *settings) { s.skipCorruptValues = b }
 }
 
-// Inspector is the top-level entry point. It holds the opaque decoder registry
-// and decoding options. Create one with [New].
+// Inspector is the top-level entry point. It holds the opaque decoders and
+// decoding options. Create one with [New].
+//
+// An Inspector is immutable once New returns, and safe for concurrent use:
+// any number of goroutines may decode streams with the same Inspector.
 type Inspector struct {
-	decoders          map[string]DecoderFunc
-	anonymousDecoders []DecoderFunc
-	maxBytes          int64
-	skipCorruptValues bool
+	settings
 }
 
-// New returns an Inspector with all built-in opaque decoders pre-registered.
+// New returns an Inspector configured by opts. Unless [WithoutBuiltins] is
+// given, the built-in opaque decoders are enabled; see [WithDecoder] for how
+// they combine with the caller's own.
 func New(opts ...Option) *Inspector {
-	ins := &Inspector{
-		decoders: make(map[string]DecoderFunc),
-	}
-	registerBuiltins(ins)
+	s := settings{decoders: make(map[string]DecoderFunc)}
 	for _, o := range opts {
-		o(ins)
+		o(&s)
 	}
-	return ins
-}
-
-// RegisterDecoder adds or overrides the opaque decoder for the given type name.
-func (ins *Inspector) RegisterDecoder(typeName string, dec DecoderFunc) {
-	ins.decoders[typeName] = dec
-}
-
-// RegisterUnnamedDecoder appends dec to the list of decoders tried for opaque
-// values whose gob wire type name is empty. Decoders are tried in registration
-// order; the first one that returns a non-error result wins.
-func (ins *Inspector) RegisterUnnamedDecoder(dec DecoderFunc) {
-	ins.anonymousDecoders = append(ins.anonymousDecoders, dec)
+	return &Inspector{settings: s}
 }
 
 // — Stream state ————————————————————————————————————————————————————————————

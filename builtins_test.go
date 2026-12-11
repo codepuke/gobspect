@@ -1,14 +1,22 @@
 package gobspect
 
-// Internal tests for built-in opaque decoders. Using the internal package
-// gives direct access to unexported decoder functions, so each decoder can be
-// tested in isolation with known byte sequences derived from real gob output.
+// Internal tests for the built-in opaque decoders. Each format is tested in
+// isolation against what the real type renders, and through the stream
+// decoder. Differential tests against github.com/google/uuid and
+// github.com/shopspring/decimal, which this module does not import, live in
+// the nested module in testdata/gen.
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/gob"
+	"math"
 	"math/big"
+	"math/rand/v2"
+	"net/netip"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,589 +24,393 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// — Helpers ——————————————————————————————————————————————————————————————————
+// renderer is the signature of a built-in's render function.
+type renderer = func(raw []byte, timeLayout string) (string, error)
 
-// gobEncodeVal encodes v with encoding/gob and returns the buffer.
-func gobEncodeVal(tb testing.TB, v any) *bytes.Buffer {
-	tb.Helper()
-	var buf bytes.Buffer
-	require.NoError(tb, gob.NewEncoder(&buf).Encode(v))
-	return &buf
+// requireRender renders raw and fails the test on error.
+func requireRender(t *testing.T, render renderer, raw []byte) string {
+	t.Helper()
+	s, err := render(raw, "")
+	require.NoError(t, err, "raw %x", raw)
+	return s
 }
 
-// decodeOpaque decodes a single OpaqueValue from a gob stream using a fresh Inspector.
-func decodeOpaque(tb testing.TB, buf *bytes.Buffer) OpaqueValue {
-	tb.Helper()
-	ins := New()
-	vals, err := ins.Stream(buf).Collect()
-	require.NoError(tb, err)
-	require.Len(tb, vals, 1)
-	ov, ok := vals[0].(OpaqueValue)
-	require.True(tb, ok, "expected OpaqueValue, got %T", vals[0])
-	return ov
+// — time.Time ————————————————————————————————————————————————————————————————
+
+// timeBlobOf builds a time.Time blob by hand, for values MarshalBinary
+// cannot produce or that this test wants exactly.
+func timeBlobOf(version byte, sec int64, nsec int32, offMin int16, offSec int8) []byte {
+	b := []byte{version}
+	b = binary.BigEndian.AppendUint64(b, uint64(sec))
+	b = binary.BigEndian.AppendUint32(b, uint32(nsec))
+	b = binary.BigEndian.AppendUint16(b, uint16(offMin))
+	if version == 2 {
+		b = append(b, byte(offSec))
+	}
+	return b
 }
 
-// — parseTimeBytes round-trip tests ——————————————————————————————————————————
-
-// TestParseTimeBytes_RoundTrip verifies that parseTimeBytes produces the same
-// unixSec, nsec, and offsetSec as stdlib time.Time.UnmarshalBinary for a
-// variety of wire encodings. We encode with time.MarshalBinary, which exercises
-// the real wire format including the version-2 sub-minute path.
-func TestParseTimeBytes_RoundTrip(t *testing.T) {
+// TestRenderTime checks that a time renders exactly as time.Time.Format
+// renders the original. The old hand-rolled formatter differed for negative
+// years, for offsets in (-60s, 0), and for sub-minute offsets.
+func TestRenderTime(t *testing.T) {
+	t.Parallel()
+	zone := time.FixedZone
 	cases := []struct {
 		name string
 		t    time.Time
 	}{
-		{
-			// UTC sentinel: offsetMin == -1 (0xFFFF), version 1.
-			name: "UTC",
-			t:    time.Date(2024, 6, 15, 12, 0, 0, 0, time.UTC),
-		},
-		{
-			// Positive minute-boundary offset: +05:30 = +19800s, version 1.
-			name: "positive offset +05:30",
-			t:    time.Date(2024, 6, 15, 12, 0, 0, 0, time.FixedZone("IST", 5*3600+30*60)),
-		},
-		{
-			// Negative minute-boundary offset: -06:00 = -21600s, version 1.
-			name: "negative offset -06:00",
-			t:    time.Date(2024, 6, 15, 12, 0, 0, 0, time.FixedZone("CST", -6*3600)),
-		},
-		{
-			// Sub-minute positive offset: +05:30:15 = +19815s, version 2.
-			// offsetMin = 330 (0x014A), offsetSec byte = 15 (0x0F).
-			// Both signed and unsigned reads agree: int(int8(15)) == int(15).
-			name: "sub-minute positive +05:30:15",
-			t:    time.Date(2024, 6, 15, 12, 0, 0, 0, time.FixedZone("", 5*3600+30*60+15)),
-		},
-		// Sub-minute negative offsets are handled by a separate test because we
-		// deliberately diverge from stdlib here: stdlib reads byte 15 unsigned
-		// (bug, see BUG_REPORT.md) so its reconstructed offset is wrong; ours
-		// reads it signed and recovers the original. Including such a case in
-		// this round-trip would fail the "match stdlib" assertion by design.
-		{
-			// Pre-1970 timestamp: exercises floor division in secondsToCivil.
-			name: "pre-1970",
-			t:    time.Date(1965, 7, 4, 12, 0, 0, 0, time.UTC),
-		},
-		{
-			// Pre-epoch with nanoseconds to also exercise nsec parsing.
-			name: "pre-1970 with nanoseconds",
-			t:    time.Date(1965, 7, 4, 12, 0, 0, 500000000, time.UTC),
-		},
+		{"UTC", time.Date(2024, 6, 15, 12, 0, 0, 0, time.UTC)},
+		{"nanoseconds", time.Date(2024, 1, 15, 9, 30, 0, 123456789, time.UTC)},
+		{"positive offset", time.Date(2024, 6, 15, 12, 0, 0, 0, zone("IST", 5*3600+30*60))},
+		{"negative offset", time.Date(2024, 6, 15, 12, 0, 0, 0, zone("CST", -6*3600))},
+		{"zero offset, not UTC", time.Date(2024, 6, 15, 12, 0, 0, 0, zone("GMT", 0))},
+		{"sub-minute positive offset", time.Date(2024, 6, 15, 12, 0, 0, 0, zone("", 5*3600+30*60+15))},
+		{"LMT negative sub-minute offset", time.Date(1880, 1, 1, 0, 0, 0, 0, zone("LMT", -(4*3600+56*60+2)))},
+		{"offset in (-60s, 0)", time.Date(1900, 1, 1, 0, 0, 0, 0, zone("", -30))},
+		{"offset in (0, 60s)", time.Date(1900, 1, 1, 0, 0, 0, 0, zone("", 30))},
+		{"pre-1970", time.Date(1965, 7, 4, 12, 0, 0, 500000000, time.UTC)},
+		{"year 1", time.Time{}},
+		{"year 0", time.Date(0, 3, 1, 0, 0, 0, 0, time.UTC)},
+		{"negative year", time.Date(-1, 12, 31, 23, 59, 59, 0, time.UTC)},
+		{"far future", time.Date(99999, 1, 1, 0, 0, 0, 0, zone("", 14*3600))},
 	}
-
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			raw, err := tc.t.MarshalBinary()
+			t.Parallel()
+			raw := mustMarshalTime(t, tc.t)
+			assert.Equal(t, tc.t.Format(time.RFC3339Nano), requireRender(t, renderTime, raw))
+			got, err := renderTime(raw, time.RFC1123Z)
 			require.NoError(t, err)
-
-			// Our decoder.
-			gotUnixSec, gotNsec, gotOffsetSec, err := parseTimeBytes(raw)
-			require.NoError(t, err)
-
-			// Reference: stdlib UnmarshalBinary.
-			var ref time.Time
-			require.NoError(t, ref.UnmarshalBinary(raw))
-
-			// The absolute instant must agree.
-			assert.Equal(t, ref.Unix(), gotUnixSec, "unix seconds mismatch")
-			assert.Equal(t, int32(ref.Nanosecond()), gotNsec, "nanoseconds mismatch")
-
-			// The reconstructed zone offset must match stdlib's reconstruction
-			// exactly, including any quirks in how stdlib interprets byte 15.
-			_, refOffsetSec := ref.Zone()
-			assert.Equal(t, refOffsetSec, gotOffsetSec, "zone offset mismatch")
+			assert.Equal(t, tc.t.Format(time.RFC1123Z), got)
 		})
 	}
 }
 
-// TestParseTimeBytes_Version2_SubMinutePositive explicitly checks the version-2
-// byte layout for a positive sub-minute offset to confirm byte 15 semantics.
-func TestParseTimeBytes_Version2_SubMinutePositive(t *testing.T) {
-	// +05:30:15 = 19815s: offsetMin=330 (0x014A), offsetSec byte=15 (0x0F).
-	// MarshalBinary emits version=2, then the standard fields, then byte 0x0F.
-	loc := time.FixedZone("", 5*3600+30*60+15)
-	ts := time.Date(2024, 1, 1, 0, 0, 0, 0, loc)
-	raw, err := ts.MarshalBinary()
-	require.NoError(t, err)
-	require.Equal(t, 16, len(raw), "version-2 encoding must be 16 bytes")
-	assert.Equal(t, byte(2), raw[0], "version byte must be 2")
-	assert.Equal(t, byte(0x0F), raw[15], "sub-minute byte must be 15 (0x0F)")
-
-	_, _, offsetSec, err := parseTimeBytes(raw)
-	require.NoError(t, err)
-	assert.Equal(t, 19815, offsetSec)
-}
-
-// TestParseTimeBytes_Version2_SubMinuteNegative verifies that we recover the
-// correct sub-minute offset where stdlib's UnmarshalBinary does not. The stdlib
-// reads byte 15 as uint8 (see BUG_REPORT.md), losing the sign for a byte like
-// 0xFE that was encoded from int8(-2). We read it as int8 and recover the
-// original -17762 offset that the encoder produced.
-func TestParseTimeBytes_Version2_SubMinuteNegative(t *testing.T) {
-	offset := -(4*3600 + 56*60 + 2) // -17762 seconds
-	loc := time.FixedZone("", offset)
-	ts := time.Date(1880, 1, 1, 0, 0, 0, 0, loc)
-	raw, err := ts.MarshalBinary()
-	require.NoError(t, err)
-	require.Equal(t, 16, len(raw), "version-2 encoding must be 16 bytes")
-	assert.Equal(t, byte(2), raw[0], "version byte must be 2 for sub-minute offset")
-	// byte 15 must be int8(-2) reinterpreted as byte = 0xFE.
-	assert.Equal(t, byte(0xFE), raw[15], "sub-minute byte must be 0xFE for -2s component")
-
-	_, _, gotOffsetSec, err := parseTimeBytes(raw)
-	require.NoError(t, err)
-
-	assert.Equal(t, offset, gotOffsetSec,
-		"parseTimeBytes must recover the original signed offset, unlike stdlib UnmarshalBinary")
-
-	// Sanity: confirm stdlib is wrong for this blob and our value is the
-	// correct one. If the Go stdlib is ever fixed upstream, this sub-assertion
-	// will start failing and can simply be removed.
-	var ref time.Time
-	require.NoError(t, ref.UnmarshalBinary(raw))
-	_, refOffsetSec := ref.Zone()
-	if refOffsetSec == offset {
-		t.Log("stdlib has been fixed; the divergence-assertion in this test can be simplified")
+// TestRenderTime_ExtremeInstants checks the int64-extreme instants that
+// overflowed the old formatter's epoch conversion against the stdlib.
+func TestRenderTime_ExtremeInstants(t *testing.T) {
+	t.Parallel()
+	for _, raw := range [][]byte{
+		timeBlobOf(1, math.MaxInt64, 999999999, -1, 0),
+		timeBlobOf(1, math.MinInt64, 0, -1, 0),
+		timeBlobOf(1, math.MaxInt64, 0, 14*60, 0),
+		timeBlobOf(1, math.MinInt64, 0, -12*60, 0),
+		timeBlobOf(1, math.MinInt64+1, 1, 0, 0),
+	} {
+		var ref time.Time
+		require.NoError(t, ref.UnmarshalBinary(raw))
+		assert.Equal(t, ref.Format(time.RFC3339Nano), requireRender(t, renderTime, raw), "raw %x", raw)
 	}
 }
 
-// TestParseTimeBytes_Versions verifies that version 1 is accepted, version 2
-// is accepted (with a 16-byte payload), and all other version bytes are rejected.
-func TestParseTimeBytes_Versions(t *testing.T) {
-	// Valid version-1 blob (15 bytes, UTC).
-	v1 := []byte{0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF}
-	_, _, _, err := parseTimeBytes(v1)
-	require.NoError(t, err, "version 1 must be accepted")
-
-	// Valid version-2 blob (16 bytes, UTC with sub-minute byte).
-	v2 := []byte{0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0x0F}
-	_, _, _, err = parseTimeBytes(v2)
-	require.NoError(t, err, "version 2 must be accepted")
-
-	// Version 3 and above must be rejected.
-	for _, ver := range []byte{3, 4, 10, 255} {
-		blob := make([]byte, 16)
-		blob[0] = ver
-		_, _, _, err = parseTimeBytes(blob)
-		require.Error(t, err, "version %d must be rejected", ver)
-		assert.Contains(t, err.Error(), "unsupported version", "error must mention 'unsupported version'")
-	}
-}
-
-// — Unit tests: decoder functions ————————————————————————————————————————————
-
-func TestDecodeTime_Version1_UTC(t *testing.T) {
-	// Real gob output for time.Date(2024, 1, 15, 9, 30, 0, 0, time.UTC).
-	// Probed from actual encoding: 01 00 00 00 0e dd 36 f2 18 00 00 00 00 ff ff
-	raw := []byte{0x01, 0x00, 0x00, 0x00, 0x0e, 0xdd, 0x36, 0xf2, 0x18, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff}
-	got, err := decodeTime(raw)
-	require.NoError(t, err)
-	assert.Equal(t, "2024-01-15T09:30:00Z", got)
-}
-
-func TestDecodeTime_Nanoseconds(t *testing.T) {
-	// time.Date(2024, 1, 15, 9, 30, 0, 123456789, time.UTC).
-	// sec same as above; nsec = 0x075bcd15 = 123456789.
-	raw := []byte{0x01, 0x00, 0x00, 0x00, 0x0e, 0xdd, 0x36, 0xf2, 0x18, 0x07, 0x5b, 0xcd, 0x15, 0xff, 0xff}
-	got, err := decodeTime(raw)
-	require.NoError(t, err)
-	assert.Equal(t, "2024-01-15T09:30:00.123456789Z", got)
-}
-
-func TestDecodeTime_PositiveOffset(t *testing.T) {
-	// Encode a real time.Time with a positive zone offset, then decode with
-	// decodeTime directly. This avoids hardcoding internal-epoch byte values.
-	loc := time.FixedZone("IST", 5*3600+30*60)
-	ts := time.Date(2024, 1, 15, 9, 30, 0, 0, loc)
-	raw, err := ts.MarshalBinary()
-	require.NoError(t, err)
-	got, err2 := decodeTime(raw)
-	require.NoError(t, err2)
-	assert.Equal(t, "2024-01-15T09:30:00+05:30", got)
-}
-
-func TestDecodeTime_BadVersion(t *testing.T) {
-	raw := []byte{0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
-	_, err := decodeTime(raw)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "unsupported version")
-}
-
-func TestDecodeBigInt_Positive(t *testing.T) {
-	// big.Int(12345): raw = [0x02, 0x30, 0x39]
-	got, err := decodeBigInt([]byte{0x02, 0x30, 0x39})
-	require.NoError(t, err)
-	assert.Equal(t, "12345", got)
-}
-
-func TestDecodeBigInt_Negative(t *testing.T) {
-	// big.Int(-12345): raw = [0x03, 0x30, 0x39]
-	got, err := decodeBigInt([]byte{0x03, 0x30, 0x39})
-	require.NoError(t, err)
-	assert.Equal(t, "-12345", got)
-}
-
-func TestDecodeBigInt_Zero(t *testing.T) {
-	// big.Int(0): raw = [0x02] (just the version/sign byte, no abs bytes)
-	got, err := decodeBigInt([]byte{0x02})
-	require.NoError(t, err)
-	assert.Equal(t, "0", got)
-}
-
-func TestDecodeBigRat_Fraction(t *testing.T) {
-	// big.Rat(355/113): raw = [0x02, 0x00, 0x00, 0x00, 0x02, 0x01, 0x63, 0x71]
-	raw := []byte{0x02, 0x00, 0x00, 0x00, 0x02, 0x01, 0x63, 0x71}
-	got, err := decodeBigRat(raw)
-	require.NoError(t, err)
-	assert.Equal(t, "355/113", got)
-}
-
-func TestDecodeBigRat_Integer(t *testing.T) {
-	// big.Rat(42) stores denominator 1. The encoded denominator abs bytes are
-	// [0x01] = 1, so result should be just "42".
-	raw := []byte{0x02, 0x00, 0x00, 0x00, 0x01, 0x2a, 0x01}
-	got, err := decodeBigRat(raw)
-	require.NoError(t, err)
-	assert.Equal(t, "42", got)
-}
-
-func TestDecodeBigAuto_RoutesToInt(t *testing.T) {
-	// Small big.Int values have len < 5, so auto-detect always picks Int.
-	got, err := decodeBigAuto([]byte{0x02, 0x30, 0x39})
-	require.NoError(t, err)
-	assert.Equal(t, "12345", got)
-}
-
-func TestDecodeBigAuto_RoutesToRat(t *testing.T) {
-	raw := []byte{0x02, 0x00, 0x00, 0x00, 0x02, 0x01, 0x63, 0x71}
-	got, err := decodeBigAuto(raw)
-	require.NoError(t, err)
-	assert.Equal(t, "355/113", got)
-}
-
-func TestDecodeUUID(t *testing.T) {
-	raw := []byte{
-		0x55, 0x0e, 0x84, 0x00,
-		0xe2, 0x9b,
-		0x41, 0xd4,
-		0xa7, 0x16,
-		0x44, 0x66, 0x55, 0x44, 0x00, 0x00,
-	}
-	got, err := decodeUUID(raw)
-	require.NoError(t, err)
-	assert.Equal(t, "550e8400-e29b-41d4-a716-446655440000", got)
-}
-
-func TestDecodeUUID_WrongLength(t *testing.T) {
-	_, err := decodeUUID([]byte{1, 2, 3})
-	require.Error(t, err)
-}
-
-// — bigEndianToDecimal ————————————————————————————————————————————————————————
-
-func TestBigEndianToDecimal(t *testing.T) {
-	cases := []struct {
-		in  []byte
-		out string
-	}{
-		{[]byte{}, "0"},
-		{[]byte{0x00}, "0"},
-		{[]byte{0x01}, "1"},
-		{[]byte{0x0a}, "10"},
-		{[]byte{0x30, 0x39}, "12345"},
-		{[]byte{0xff}, "255"},
-		{[]byte{0x01, 0x00}, "256"},
-	}
-	for _, c := range cases {
-		assert.Equal(t, c.out, bigEndianToDecimal(c.in), "input %x", c.in)
-	}
-}
-
-// — Round-trip tests using real encoding/gob ——————————————————————————————————
-
-func TestRoundTrip_TimeTime_UTC(t *testing.T) {
-	ts := time.Date(2024, 1, 15, 9, 30, 0, 0, time.UTC)
-	ov := decodeOpaque(t, gobEncodeVal(t, ts))
-	assert.Equal(t, "Time", ov.TypeName)
-	assert.Equal(t, "gob", ov.Encoding)
-	assert.Equal(t, "2024-01-15T09:30:00Z", ov.Decoded)
-}
-
-func TestRoundTrip_TimeTime_Nanoseconds(t *testing.T) {
-	ts := time.Date(2024, 1, 15, 9, 30, 0, 123456789, time.UTC)
-	ov := decodeOpaque(t, gobEncodeVal(t, ts))
-	assert.Equal(t, "2024-01-15T09:30:00.123456789Z", ov.Decoded)
-}
-
-func TestRoundTrip_TimeTime_NegativeOffset(t *testing.T) {
-	loc := time.FixedZone("CST", -6*3600)
-	ts := time.Date(2024, 6, 1, 12, 0, 0, 0, loc)
-	ov := decodeOpaque(t, gobEncodeVal(t, ts))
-	assert.Equal(t, "2024-06-01T12:00:00-06:00", ov.Decoded)
-}
-
-func TestRoundTrip_TimeTime_Epoch(t *testing.T) {
-	ts := time.Unix(0, 0).UTC()
-	ov := decodeOpaque(t, gobEncodeVal(t, ts))
-	assert.Equal(t, "1970-01-01T00:00:00Z", ov.Decoded)
-}
-
-func TestRoundTrip_BigInt_Positive(t *testing.T) {
-	n := big.NewInt(999999999999)
-	ov := decodeOpaque(t, gobEncodeVal(t, n))
-	assert.Equal(t, "", ov.TypeName) // pointer-receiver types get empty name
-	assert.Equal(t, "gob", ov.Encoding)
-	assert.Equal(t, "999999999999", ov.Decoded)
-}
-
-func TestRoundTrip_BigInt_Negative(t *testing.T) {
-	n := big.NewInt(-42)
-	ov := decodeOpaque(t, gobEncodeVal(t, n))
-	assert.Equal(t, "-42", ov.Decoded)
-}
-
-func TestRoundTrip_BigInt_Zero(t *testing.T) {
-	ov := decodeOpaque(t, gobEncodeVal(t, new(big.Int)))
-	assert.Equal(t, "0", ov.Decoded)
-}
-
-func TestRoundTrip_BigInt_Large(t *testing.T) {
-	n, _ := new(big.Int).SetString("12345678901234567890", 10)
-	ov := decodeOpaque(t, gobEncodeVal(t, n))
-	assert.Equal(t, "12345678901234567890", ov.Decoded)
-}
-
-func TestRoundTrip_BigRat_Fraction(t *testing.T) {
-	r := new(big.Rat).SetFrac(big.NewInt(355), big.NewInt(113))
-	ov := decodeOpaque(t, gobEncodeVal(t, r))
-	assert.Equal(t, "355/113", ov.Decoded)
-}
-
-func TestRoundTrip_BigRat_NegativeFraction(t *testing.T) {
-	r := new(big.Rat).SetFrac(big.NewInt(-1), big.NewInt(3))
-	ov := decodeOpaque(t, gobEncodeVal(t, r))
-	assert.Equal(t, "-1/3", ov.Decoded)
-}
-
-func TestRoundTrip_BigRat_Integer(t *testing.T) {
-	r := new(big.Rat).SetInt(big.NewInt(7))
-	ov := decodeOpaque(t, gobEncodeVal(t, r))
-	assert.Equal(t, "7", ov.Decoded)
-}
-
-// — UUID decoder via registered decoder ———————————————————————————————————————
-
-// fakeUUID is a [16]byte BinaryMarshaler used to test the UUID decoder
-// without depending on a third-party UUID package.
-type fakeUUID [16]byte
-
-func (u fakeUUID) MarshalBinary() ([]byte, error)  { return u[:], nil }
-func (u *fakeUUID) UnmarshalBinary(b []byte) error { copy(u[:], b); return nil }
-
-func TestRoundTrip_UUID(t *testing.T) {
-	// fakeUUID has a value receiver MarshalBinary, so encoding the value (not
-	// pointer) gives TypeName="fakeUUID" in the gob wire. We register the UUID
-	// decoder under that name to exercise the full decode path.
-	id := fakeUUID{
-		0x55, 0x0e, 0x84, 0x00,
-		0xe2, 0x9b,
-		0x41, 0xd4,
-		0xa7, 0x16,
-		0x44, 0x66, 0x55, 0x44, 0x00, 0x00,
-	}
-	buf := gobEncodeVal(t, id) // encode value, not pointer
-	ins := New()
-	ins.RegisterDecoder("fakeUUID", decodeUUID)
-	vals, err := ins.Stream(buf).Collect()
-	require.NoError(t, err)
-	require.Len(t, vals, 1)
-	ov, ok := vals[0].(OpaqueValue)
-	require.True(t, ok)
-	assert.Equal(t, "fakeUUID", ov.TypeName)
-	assert.Equal(t, "550e8400-e29b-41d4-a716-446655440000", ov.Decoded)
-}
-
-// — decodeBigFloat ————————————————————————————————————————————————————————————
-
-// — big.Float direct encoding via gob wire (bug 2.2) ————————————————————————
-//
-// When big.Float is encoded directly (not via interface), the gob wire has
-// TypeName="". decodeBigAuto is called and must not produce silently wrong output.
-
-func TestRoundTrip_BigFloat_DirectEncoding_NoSilentWrongOutput(t *testing.T) {
-	// Encode big.Float directly (TypeName="" in wire).
-	f := big.NewFloat(3.14)
-	buf := gobEncodeVal(t, f)
-	ins := New()
-	vals, err := ins.Stream(buf).Collect()
-	require.NoError(t, err, "decoding big.Float directly must not return a stream error")
-	require.Len(t, vals, 1)
-	ov, ok := vals[0].(OpaqueValue)
-	require.True(t, ok, "expected OpaqueValue, got %T", vals[0])
-	assert.Equal(t, "", ov.TypeName, "direct big.Float must have empty TypeName")
-	// Decoded must be nil (heuristic rejected it) or a correctly decoded float —
-	// never a silently wrong integer or rational string.
-	if ov.Decoded != nil {
-		s, isStr := ov.Decoded.(string)
-		require.True(t, isStr, "Decoded should be a string, got %T", ov.Decoded)
-		// If decoded, it must look like a float (contain a '.') rather than an integer.
-		assert.Contains(t, s, ".", "decoded big.Float should contain a decimal point, got %q", s)
-	}
-	// Regardless of whether it decoded, Raw must be non-empty and Format must not panic.
-	assert.NotEmpty(t, ov.Raw)
-	require.NotPanics(t, func() { Format(ov) })
-}
-
-func TestRoundTrip_BigFloat_NegativeDirectEncoding_NoSilentWrongOutput(t *testing.T) {
-	// A negative big.Float with certain flags can produce data[0]==0x03, which
-	// previously matched the big.Int version byte and could decode silently wrong.
-	f := big.NewFloat(-1.5)
-	buf := gobEncodeVal(t, f)
-	ins := New()
-	vals, err := ins.Stream(buf).Collect()
-	require.NoError(t, err)
-	require.Len(t, vals, 1)
-	ov, ok := vals[0].(OpaqueValue)
-	require.True(t, ok)
-	// Decoded must be nil (auto-detect rejected) or correctly float-shaped, never "-3" etc.
-	if ov.Decoded != nil {
-		s, isStr := ov.Decoded.(string)
-		require.True(t, isStr)
-		assert.Contains(t, s, ".", "decoded big.Float should look like a float, got %q", s)
-	}
-	require.NotPanics(t, func() { Format(ov) })
-}
-
-func TestDecodeBigAuto_RejectsUnknownVersionByte(t *testing.T) {
-	// A blob whose first byte is not 0x02 or 0x03 should be rejected.
-	_, err := decodeBigAuto([]byte{0x05, 0x01, 0x02, 0x03, 0x04, 0x05})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "auto-detect")
-}
-
-func TestRoundTrip_BigFloat_ViaInterface_HasNonEmptyTypeName(t *testing.T) {
-	// When big.Float is encoded via an interface field with gob.Register, gob
-	// emits a non-empty TypeName. Whatever that name is, Decoded should be set
-	// (if our decoder key matches) or Raw should be non-empty with no panic.
-	type wrapIface struct{ V any }
-	gob.Register(big.NewFloat(0))
-	w := wrapIface{V: big.NewFloat(2.718)}
-	buf := gobEncodeVal(t, w)
-
-	ins := New()
-	vals, err := ins.Stream(buf).Collect()
-	require.NoError(t, err)
-	require.Len(t, vals, 1)
-
-	sv, ok := vals[0].(StructValue)
-	require.True(t, ok, "expected StructValue, got %T", vals[0])
-	require.Len(t, sv.Fields, 1)
-
-	iv, ok := sv.Fields[0].Value.(InterfaceValue)
-	require.True(t, ok, "expected InterfaceValue for V field, got %T", sv.Fields[0].Value)
-	assert.NotEmpty(t, iv.TypeName, "interface-wrapped big.Float must have a non-empty TypeName in the wire")
-
-	// The concrete value should be an OpaqueValue.
-	ov, ok := iv.Value.(OpaqueValue)
-	require.True(t, ok, "expected OpaqueValue inside interface, got %T", iv.Value)
-	assert.NotEmpty(t, ov.Raw, "OpaqueValue must have raw bytes")
-	require.NotPanics(t, func() { Format(iv) })
-
-	// If decoded, it must look like a float.
-	if ov.Decoded != nil {
-		s, isStr := ov.Decoded.(string)
-		require.True(t, isStr)
-		assert.Contains(t, s, ".", "decoded big.Float via interface should contain a decimal point, got %q", s)
-	}
-}
-
-func TestDecodeBigFloat_Pi(t *testing.T) {
-	// Encode via big.Float.GobEncode directly (not through gob wire) so we can
-	// test the decoder function in isolation, sidestepping the TypeName="" wire
-	// ambiguity shared with big.Int and big.Rat.
-	f := big.NewFloat(3.14159265358979323846)
-	raw, err := f.GobEncode()
-	require.NoError(t, err)
-	got, err := decodeBigFloat(raw)
-	require.NoError(t, err)
-	s, ok := got.(string)
-	require.True(t, ok, "expected string, got %T", got)
-	assert.Contains(t, s, "3.14159")
-}
-
-// — decodeShopspringDecimal ————————————————————————————————————————————————————
-
-func TestDecodeShopspringDecimal(t *testing.T) {
-	// Wire format: int32 exponent as 4 big-endian bytes, followed by big.Int
-	// bytes (sign/version + big-endian abs). Value = intCoeff × 10^exp.
-	// This matches shopspring/decimal's MarshalBinary ("exp is written first").
-	//
-	// big.Int zero:  [0x02]           (version/sign byte only, no abs bytes)
-	// big.Int 12345: [0x02, 0x30, 0x39]
-	// big.Int -1:    [0x03, 0x01]
+func TestParseTime_Rejects(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
-		data []byte
+		raw  []byte
 		want string
 	}{
-		{
-			name: "zero × 10^0",
-			data: []byte{0x00, 0x00, 0x00, 0x00, 0x02},
-			want: "0",
-		},
-		{
-			name: "zero × 10^3 (positive exponent)",
-			data: []byte{0x00, 0x00, 0x00, 0x03, 0x02},
-			want: "0",
-		},
-		{
-			name: "zero × 10^-2 (negative exponent)",
-			data: []byte{0xFF, 0xFF, 0xFF, 0xFE, 0x02},
-			want: "0",
-		},
-		{
-			name: "12345 × 10^-2 = 123.45",
-			data: []byte{0xFF, 0xFF, 0xFF, 0xFE, 0x02, 0x30, 0x39},
-			want: "123.45",
-		},
-		{
-			name: "12345 × 10^0 = 12345",
-			data: []byte{0x00, 0x00, 0x00, 0x00, 0x02, 0x30, 0x39},
-			want: "12345",
-		},
-		{
-			name: "1 × 10^3 = 1000",
-			data: []byte{0x00, 0x00, 0x00, 0x03, 0x02, 0x01},
-			want: "1000",
-		},
-		{
-			name: "-1 × 10^-1 = -0.1",
-			data: []byte{0xFF, 0xFF, 0xFF, 0xFF, 0x03, 0x01},
-			want: "-0.1",
-		},
-		{
-			name: "5 × 10^-3 = 0.005 (leading zeros)",
-			data: []byte{0xFF, 0xFF, 0xFF, 0xFD, 0x02, 0x05},
-			want: "0.005",
-		},
+		{"empty", nil, "empty"},
+		{"version 3", timeBlobOf(3, 0, 0, -1, 0), "unsupported version 3"},
+		{"version 1 too long", append(timeBlobOf(1, 0, 0, -1, 0), 0), "length 16, want 15"},
+		{"version 2 too short", timeBlobOf(2, 0, 0, 0, 1)[:15], "length 15, want 16"},
+		{"negative nanoseconds", timeBlobOf(1, 0, -1, -1, 0), "nanoseconds"},
+		{"nanoseconds of a whole second", timeBlobOf(1, 0, 1e9, -1, 0), "nanoseconds"},
+		{"version 2 with no sub-minute part", timeBlobOf(2, 0, 0, 60, 0), "inconsistent"},
+		{"version 2 with the UTC sentinel", timeBlobOf(2, 0, 0, -1, -5), "inconsistent"},
+		{"version 2 with mixed signs", timeBlobOf(2, 0, 0, 60, -5), "inconsistent"},
+		{"offset of a day", timeBlobOf(1, 0, 0, 24*60, 0), "out of range"},
+		{"offset beyond a day", timeBlobOf(1, 0, 0, math.MinInt16, 0), "out of range"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := decodeShopspringDecimal(tc.data)
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, got)
+			t.Parallel()
+			_, err := parseTime(tc.raw)
+			require.ErrorContains(t, err, tc.want)
 		})
 	}
 }
 
-// TestDecodeShopspringDecimal_RealFixture decodes testdata/decimal_interface.gob,
-// which was generated by the real shopspring/decimal v1.4.0 library encoding
-// decimal.RequireFromString("123.45") through an interface (gob.Register).
-// It guards both the wire layout (exponent first) and the registry key: the
-// gob wire CommonType.Name for the type is the bare "Decimal".
-func TestDecodeShopspringDecimal_RealFixture(t *testing.T) {
+func TestPlausibleTime(t *testing.T) {
+	t.Parallel()
+	assert.True(t, plausibleTime(mustMarshalTime(t, time.Time{})), "year 1")
+	assert.True(t, plausibleTime(mustMarshalTime(t, time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC))))
+	assert.False(t, plausibleTime(mustMarshalTime(t, time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC))))
+	assert.False(t, plausibleTime(mustMarshalTime(t, time.Date(0, 12, 31, 0, 0, 0, 0, time.UTC))))
+	assert.False(t, plausibleTime([]byte{1, 2, 3}))
+}
+
+// — math/big.Int —————————————————————————————————————————————————————————————
+
+func mustBigInt(t *testing.T, s string) *big.Int {
+	t.Helper()
+	n, ok := new(big.Int).SetString(s, 0)
+	require.True(t, ok, "invalid big.Int literal %q", s)
+	return n
+}
+
+func TestRenderBigInt(t *testing.T) {
+	t.Parallel()
+	for _, s := range []string{
+		"0", "1", "-1", "12345", "-99999", "65536", "4294967295", "4294967296", "-4294967296",
+		"18446744073709551616", "-18446744073709551616", "12345678901234567890123456789",
+	} {
+		n := mustBigInt(t, s)
+		assert.Equal(t, s, requireRender(t, renderBigInt, mustGobEncode(t, n)))
+	}
+	// The last magnitude within the budget renders exactly; the first one
+	// past it renders bounded.
+	edge := new(big.Int).Lsh(big.NewInt(1), maxExactBits-1)
+	assert.Equal(t, edge.String(), requireRender(t, renderBigInt, mustGobEncode(t, edge)))
+	past := new(big.Int).Lsh(big.NewInt(1), maxExactBits)
+	assert.Equal(t, "0x0100000000000000…(~9865 digits)", requireRender(t, renderBigInt, mustGobEncode(t, past)))
+	assert.Equal(t, "-0x0100000000000000…(~9865 digits)", requireRender(t, renderBigInt, mustGobEncode(t, past.Neg(past))))
+}
+
+func TestParseBigInt_Rejects(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		raw  []byte
+		want string
+	}{
+		{"empty", nil, "empty"},
+		{"version 0", []byte{0x00, 0x01}, "version"},
+		{"version 2", []byte{0x04, 0x01}, "version"},
+		{"negative zero", []byte{0x03}, "negative zero"},
+		{"leading zero", []byte{0x02, 0x00, 0x01}, "leading zero"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, _, err := parseBigInt(tc.raw)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+// — math/big.Rat —————————————————————————————————————————————————————————————
+
+func TestRenderBigRat(t *testing.T) {
+	t.Parallel()
+	rat := func(a, b int64) *big.Rat { return big.NewRat(a, b) }
+	cases := []*big.Rat{
+		new(big.Rat), rat(0, 1), rat(1, 1), rat(7, 1), rat(-3, 1), rat(1, 2), rat(355, 113), rat(-1, 3),
+		rat(1000000, 999999), rat(127, 128), rat(16777215, 2),
+		new(big.Rat).SetFrac(mustBigInt(t, "12345678901234567890123"), mustBigInt(t, "98765432109876543211")),
+	}
+	for _, r := range cases {
+		assert.Equal(t, r.RatString(), requireRender(t, renderBigRat, mustGobEncode(t, r)))
+	}
+	// A numerator set directly on the zero Rat leaves the denominator out.
+	var direct big.Rat
+	direct.Num().SetInt64(5)
+	assert.Equal(t, "5", requireRender(t, renderBigRat, mustGobEncode(t, &direct)))
+}
+
+func TestParseBigRat_Rejects(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		raw  []byte
+		want string
+	}{
+		{"too short", []byte{0x02, 0, 0, 0}, "length"},
+		{"version", []byte{0x06, 0, 0, 0, 0}, "version"},
+		{"numerator length past the end", []byte{0x02, 0xff, 0xff, 0xff, 0xff, 1}, "numerator length"},
+		// The old decoder rendered these "-0" and "5/0".
+		{"negative zero", []byte{0x03, 0, 0, 0, 0}, "negative zero"},
+		{"zero denominator", []byte{0x02, 0, 0, 0, 1, 5, 0}, "leading zero byte in denominator"},
+		{"leading zero numerator", []byte{0x02, 0, 0, 0, 2, 0, 5, 1}, "leading zero byte in numerator"},
+		{"zero over five", []byte{0x02, 0, 0, 0, 0, 5}, "zero with a denominator"},
+		{"two quarters", []byte{0x02, 0, 0, 0, 1, 2, 4}, "lowest terms"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := parseBigRat(tc.raw)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+// TestSniff_LargeIntIsNotARat is a regression test: a big.Int of 16 MiB or
+// more whose magnitude starts 01 00 00 00 also parses as a big.Rat, and the
+// old auto-detector picked the Rat.
+func TestSniff_LargeIntIsNotARat(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a 16 MiB stream")
+	}
+	t.Parallel()
+	raw := make([]byte, 1+1<<24+16)
+	raw[0], raw[1], raw[len(raw)-1] = 0x02, 0x01, 0x07
+	raw[5] = 0x01 // a canonical numerator, were it a Rat
+	ov := firstOpaque(t, New(), opaqueStream(wireGob, "", raw))
+	assert.Equal(t, "math/big.Int", ov.DecodedBy)
+	assert.True(t, strings.HasPrefix(ov.Decoded.(string), "0x0100000001000000…"), ov.Decoded)
+}
+
+// — math/big.Float ———————————————————————————————————————————————————————————
+
+func TestRenderBigFloat(t *testing.T) {
+	t.Parallel()
+	sqrt2 := func(prec uint) *big.Float { return new(big.Float).SetPrec(prec).Sqrt(big.NewFloat(2)) }
+	pi, _, err := big.ParseFloat("3.14159265358979323846264338327950288419716939937510", 10, 200, big.ToNearestEven)
+	require.NoError(t, err)
+	within := []*big.Float{
+		big.NewFloat(1.5), big.NewFloat(-2.25), big.NewFloat(0), big.NewFloat(math.Copysign(0, -1)),
+		big.NewFloat(math.Inf(1)), big.NewFloat(math.Inf(-1)), big.NewFloat(1e300), big.NewFloat(-1e-300),
+		big.NewFloat(math.SmallestNonzeroFloat64), big.NewFloat(math.MaxFloat64), pi,
+		big.NewFloat(1.5).SetPrec(minFloatPrec), sqrt2(maxFloatPrec), new(big.Float).SetMode(big.AwayFromZero).SetFloat64(0.1),
+	}
+	for _, f := range within {
+		assert.Equal(t, f.Text('f', -1), requireRender(t, renderBigFloat, mustGobEncode(t, f)), "prec %d", f.Prec())
+	}
+	// Past the budget: exact hexadecimal.
+	beyond := []*big.Float{
+		big.NewFloat(1.5).SetPrec(minFloatPrec + 1), // precision the mantissa does not carry
+		sqrt2(maxFloatPrec + 64),
+		new(big.Float).SetMantExp(big.NewFloat(0.75), maxFloatExp+1),
+		new(big.Float).SetMantExp(big.NewFloat(-0.75), -maxFloatExp-1),
+	}
+	for _, f := range beyond {
+		assert.Equal(t, f.Text('x', -1), requireRender(t, renderBigFloat, mustGobEncode(t, f)), "prec %d", f.Prec())
+	}
+	huge := sqrt2(maxExactBits + 1024)
+	assert.Equal(t, "~"+huge.Text('x', 16), requireRender(t, renderBigFloat, mustGobEncode(t, huge)))
+}
+
+// floatBlob builds a finite big.Float blob by hand.
+func floatBlob(flags byte, prec uint32, exp int32, mant ...byte) []byte {
+	b := []byte{1, flags}
+	b = binary.BigEndian.AppendUint32(b, prec)
+	if (flags>>1)&3 == 1 {
+		b = binary.BigEndian.AppendUint32(b, uint32(exp))
+	}
+	return append(b, mant...)
+}
+
+// finite is the flags byte of a finite, exact, positive big.Float rounded to
+// nearest even.
+const finite = 1<<3 | 1<<1
+
+var word = []byte{0x80, 0, 0, 0, 0, 0, 0, 1}
+
+func TestParseBigFloat_Rejects(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		raw  []byte
+		want string
+	}{
+		{"too short", []byte{1, 0, 0, 0, 0}, "length"},
+		{"version", []byte{2, 0, 0, 0, 0, 0}, "version"},
+		{"rounding mode 7", floatBlob(7<<5|finite, 64, 1, word...), "rounding mode"},
+		{"accuracy 3", floatBlob(3<<3|1<<1, 64, 1, word...), "accuracy"},
+		{"form 3", floatBlob(1<<3|3<<1, 64, 1), "form"},
+		{"zero with a body", append(floatBlob(1<<3, 64, 0), 0), "after a zero"},
+		{"finite without a mantissa", floatBlob(finite, 64, 1), "mantissa of 0 bytes"},
+		{"a 32-bit mantissa word", floatBlob(finite, 32, 1, 0x80, 0, 0, 0), "mantissa of 4 bytes"},
+		{"unnormalized mantissa", floatBlob(finite, 64, 1, 0x40, 0, 0, 0, 0, 0, 0, 0), "not normalized"},
+		{"zero precision", floatBlob(finite, 0, 1, word...), "zero precision"},
+		{"more words than the precision needs", floatBlob(finite, 64, 1, slices.Concat(word, word)...), "exceeds precision"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := parseBigFloat(tc.raw)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+// — shopspring/decimal.Decimal ———————————————————————————————————————————————
+
+// decimalRaw builds a decimal.Decimal blob: exponent, then coefficient.
+func decimalRaw(t *testing.T, coef *big.Int, exp int32) []byte {
+	t.Helper()
+	return append(binary.BigEndian.AppendUint32(nil, uint32(exp)), mustGobEncode(t, coef)...)
+}
+
+// TestRenderDecimal checks the rendering against decimal.Decimal.String,
+// whose results are spelled out here; testdata/gen checks it against the
+// library itself.
+func TestRenderDecimal(t *testing.T) {
+	t.Parallel()
+	zeros := strings.Repeat("0", maxDecimalExp)
+	cases := []struct {
+		coef string
+		exp  int32
+		want string
+	}{
+		{"0", 0, "0"},
+		{"0", -5, "0"},
+		{"0", 7, "0"},
+		{"1", 3, "1000"},
+		{"-1", 3, "-1000"},
+		{"12345", -2, "123.45"},
+		{"-12345", -2, "-123.45"},
+		{"12340", -2, "123.4"}, // trailing zeros are trimmed, as String does
+		{"100", -2, "1"},
+		{"1500", -1, "150"},
+		{"5", -10, "0.0000000005"},
+		{"-5", -10, "-0.0000000005"},
+		{"123456789012345678901234567890123456789", -9, "123456789012345678901234567890.123456789"},
+		{"1", maxDecimalExp, "1" + zeros},
+		{"1", maxDecimalExp + 1, "1e1025"},
+		{"1", 10001, "1e10001"}, // rejected outright before
+		{"-7", math.MaxInt32, "-7e2147483647"},
+		{"1", -maxDecimalExp, "0." + zeros[1:] + "1"},
+		{"1", -maxDecimalExp - 1, "1e-1025"},
+		{"1500", -maxDecimalExp - 3, "15e-1025"},
+		{"3", math.MinInt32, "3e-2147483648"},
+	}
+	for _, tc := range cases {
+		raw := decimalRaw(t, mustBigInt(t, tc.coef), tc.exp)
+		got := requireRender(t, renderDecimal, raw)
+		if len(tc.want) > 40 {
+			assert.True(t, got == tc.want, "%se%d: got %.40s…", tc.coef, tc.exp, got)
+			continue
+		}
+		assert.Equal(t, tc.want, got, "%se%d", tc.coef, tc.exp)
+	}
+	// The zero Decimal{} has no coefficient at all.
+	assert.Equal(t, "0", requireRender(t, renderDecimal, []byte{0, 0, 0, 0}))
+	// A coefficient past the budget renders bounded.
+	huge := new(big.Int).Lsh(big.NewInt(1), maxExactBits)
+	assert.Equal(t, "0x0100000000000000…(~9865 digits)e-2", requireRender(t, renderDecimal, decimalRaw(t, huge, -2)))
+}
+
+func TestParseDecimal_Rejects(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		raw  []byte
+		want string
+	}{
+		{"too short", []byte{0, 0, 0}, "length"},
+		{"exponent without a coefficient", []byte{0, 0, 0, 5}, "without a coefficient"},
+		{"bad coefficient version", []byte{0, 0, 0, 0, 0x09}, "coefficient: unsupported version"},
+		{"coefficient with a leading zero", []byte{0, 0, 0, 0, 0x02, 0, 1}, "coefficient: leading zero"},
+		{"negative zero coefficient", []byte{0, 0, 0, 0, 0x03}, "coefficient: negative zero"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := parseDecimal(tc.raw)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+	assert.True(t, plausibleDecimal([]byte{0xff, 0xff, 0xff, 0xfe, 0x02, 0x01}))
+	assert.False(t, plausibleDecimal([]byte{0x01, 0, 0, 0, 0x02, 0x01}))
+}
+
+// TestDecimal_RealFixture decodes testdata/decimal_interface.gob, which the
+// real shopspring/decimal library encoded through an interface; testdata/gen
+// regenerates it.
+func TestDecimal_RealFixture(t *testing.T) {
+	t.Parallel()
 	data, err := os.ReadFile("testdata/decimal_interface.gob")
 	require.NoError(t, err)
 	vals, err := New().Stream(bytes.NewReader(data)).Collect()
@@ -610,333 +422,350 @@ func TestDecodeShopspringDecimal_RealFixture(t *testing.T) {
 	ov, ok := iv.Value.(OpaqueValue)
 	require.True(t, ok, "expected OpaqueValue, got %T", iv.Value)
 	assert.Equal(t, "Decimal", ov.TypeName)
-	assert.Equal(t, "123.45", ov.Decoded)
+	assert.Equal(t, opaqueResult{"123.45", "github.com/shopspring/decimal.Decimal", false}, resultOf(ov))
 }
 
-func TestDecodeShopspringDecimal_ExponentOutOfRange(t *testing.T) {
+// — UUID and net/netip ———————————————————————————————————————————————————————
+
+func TestRenderUUID(t *testing.T) {
+	t.Parallel()
+	raw := []byte{0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00}
+	assert.Equal(t, "550e8400-e29b-41d4-a716-446655440000", requireRender(t, renderUUID, raw))
+	for _, n := range []int{0, 15, 17} {
+		_, err := renderUUID(make([]byte, n), "")
+		assert.ErrorContains(t, err, "want 16")
+	}
+}
+
+func TestRenderNetip(t *testing.T) {
+	t.Parallel()
+	marshal := func(v interface{ MarshalBinary() ([]byte, error) }) []byte {
+		b, err := v.MarshalBinary()
+		require.NoError(t, err)
+		return b
+	}
+	valid := []struct {
+		render renderer
+		v      interface {
+			MarshalBinary() ([]byte, error)
+			String() string
+		}
+	}{
+		{renderAddr, netip.MustParseAddr("1.2.3.4")},
+		{renderAddr, netip.MustParseAddr("::1")},
+		{renderAddr, netip.MustParseAddr("fe80::1%eth0")},
+		{renderAddr, netip.MustParseAddr("::ffff:10.0.0.1")},
+		{renderPrefix, netip.MustParsePrefix("10.0.0.0/24")},
+		{renderPrefix, netip.MustParsePrefix("2001:db8::/32")},
+		{renderAddrPort, netip.MustParseAddrPort("1.2.3.4:80")},
+		{renderAddrPort, netip.MustParseAddrPort("[fe80::1%eth0]:8080")},
+	}
+	for _, tc := range valid {
+		assert.Equal(t, tc.v.String(), requireRender(t, tc.render, marshal(tc.v)))
+	}
+	invalid := []struct {
+		name   string
+		render renderer
+		raw    []byte
+	}{
+		{"zero Addr", renderAddr, marshal(netip.Addr{})},
+		{"3-byte Addr", renderAddr, []byte{1, 2, 3}},
+		{"zero Prefix", renderPrefix, marshal(netip.Prefix{})},
+		{"prefix longer than the address", renderPrefix, []byte{10, 0, 0, 0, 33}},
+		{"zone on a Prefix", renderPrefix, append(make([]byte, 16), 'z', 64)},
+		{"zero AddrPort", renderAddrPort, marshal(netip.AddrPort{})},
+	}
+	for _, tc := range invalid {
+		_, err := tc.render(tc.raw, "")
+		assert.Error(t, err, tc.name)
+	}
+}
+
+// — Through the stream decoder ———————————————————————————————————————————————
+
+// TestBuiltins_StdlibRoundTrip encodes stdlib values with encoding/gob in
+// several shapes and checks the decoded form. It does not check names or
+// guesses: gob's process-wide name cache makes those depend on what other
+// tests encoded first, so the nested module in testdata/gen checks them in
+// fresh processes.
+func TestBuiltins_StdlibRoundTrip(t *testing.T) {
+	t.Parallel()
+	tm := time.Date(2024, 6, 1, 12, 0, 0, 5, time.FixedZone("X", -5*3600))
+	i, r, f := big.NewInt(-777), big.NewRat(-1, 3), big.NewFloat(-2.25)
+	addr := netip.MustParseAddr("10.1.2.3")
+	type holder struct {
+		T  time.Time
+		PT *time.Time
+		I  big.Int
+		PI *big.Int
+		R  big.Rat
+		PR *big.Rat
+		F  big.Float
+		PF *big.Float
+		A  netip.Addr
+		TS []time.Time
+		MI map[string]*big.Int
+	}
+	h := holder{T: tm, PT: &tm, I: *i, PI: i, R: *r, PR: r, F: *f, PF: f, A: addr,
+		TS: []time.Time{tm}, MI: map[string]*big.Int{"k": big.NewInt(99)}}
+	var buf bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&buf).Encode(&h))
+	vals, err := New().Stream(&buf).Collect()
+	require.NoError(t, err)
+
+	got := map[string]opaqueResult{}
+	var walk func(path string, v Value)
+	walk = func(path string, v Value) {
+		switch v := v.(type) {
+		case StructValue:
+			for _, fl := range v.Fields {
+				walk(path+"."+fl.Name, fl.Value)
+			}
+		case SliceValue:
+			for _, e := range v.Elems {
+				walk(path+"[]", e)
+			}
+		case MapValue:
+			for _, e := range v.Entries {
+				walk(path+"[]", e.Value)
+			}
+		case OpaqueValue:
+			got[path] = opaqueResult{v.Decoded, v.DecodedBy, false}
+		}
+	}
+	walk("", vals[0])
+	const want = "2024-06-01T12:00:00.000000005-05:00"
+	assert.Equal(t, map[string]opaqueResult{
+		".T":    {want, "time.Time", false},
+		".PT":   {want, "time.Time", false},
+		".I":    {"-777", "math/big.Int", false},
+		".PI":   {"-777", "math/big.Int", false},
+		".R":    {"-1/3", "math/big.Rat", false},
+		".PR":   {"-1/3", "math/big.Rat", false},
+		".F":    {"-2.25", "math/big.Float", false},
+		".PF":   {"-2.25", "math/big.Float", false},
+		".A":    {"10.1.2.3", "net/netip.Addr", false},
+		".TS[]": {want, "time.Time", false},
+		".MI[]": {"99", "math/big.Int", false},
+	}, got)
+}
+
+// — The rendering budget —————————————————————————————————————————————————————
+
+// TestBuiltins_HostileBlobsDecodeFast runs the opaque lookup on blobs that
+// used to burn seconds to minutes (#17, #21), named and unnamed, and
+// requires each to finish quickly with bounded output. It times the lookup
+// alone: reading a large message costs time linear in its size, which is
+// not what this test is about.
+func TestBuiltins_HostileBlobsDecodeFast(t *testing.T) {
+	t.Parallel()
+	bigMag := func(n int) []byte {
+		b := make([]byte, n+1)
+		b[0] = 0x02
+		for i := 1; i < len(b); i++ {
+			b[i] = 0xA5
+		}
+		return b
+	}
+	ratOf := func(num, den []byte) []byte {
+		return slices.Concat([]byte{0x02}, binary.BigEndian.AppendUint32(nil, uint32(len(num))), num, den)
+	}
+	mag := bigMag(1 << 22)[1:]
+	fullMantissa := bytes.Repeat([]byte{0xA5}, maxFloatPrec/8)
+	fullMantissa[0] = 0xC5
 	cases := []struct {
 		name string
-		data []byte
+		raw  []byte
+		wire string
 	}{
-		// exp = math.MinInt32: negating it overflows int32, which used to
-		// slice-panic; must be rejected, not crash.
-		{name: "MinInt32 exponent", data: []byte{0x80, 0x00, 0x00, 0x00, 0x02, 0x01}},
-		// exp = math.MaxInt32 would demand a 2 GiB string of zeros.
-		{name: "MaxInt32 exponent", data: []byte{0x7F, 0xFF, 0xFF, 0xFF, 0x02, 0x01}},
+		{"float prec 2^28", floatBlob(finite, 1<<28, 1, word...), "Float"},
+		{"float prec 2^20", floatBlob(finite, 1<<20, -64, word...), "Float"},
+		{"float exp 2^23", floatBlob(finite, 64, 1<<23, word...), "Float"},
+		{"float exp -2^16", floatBlob(finite, 64, -(1 << 16), word...), "Float"},
+		{"float exp max", floatBlob(finite, math.MaxUint32, math.MaxInt32, word...), ""},
+		{"float exp min", floatBlob(finite, math.MaxUint32, math.MinInt32, word...), ""},
+		{"float at the edge of the budget", floatBlob(finite, minFloatPrec, -maxFloatExp, word...), "Float"},
+		{"full float mantissa at the edge of the budget", floatBlob(finite, maxFloatPrec, -maxFloatExp, fullMantissa...), "Float"},
+		{"16 MiB big.Int", bigMag(1 << 24), "Int"},
+		{"4 MiB big.Int unnamed", bigMag(1 << 22), ""},
+		{"4 MiB rat parts", ratOf(mag, append([]byte{0x01}, mag[1:]...)), "Rat"},
+		{"decimal exp max", []byte{0x7f, 0xff, 0xff, 0xff, 0x02, 0x01}, "Decimal"},
+		{"decimal exp min", []byte{0x80, 0x00, 0x00, 0x00, 0x02, 0x01}, "Decimal"},
+		{"decimal 4 MiB coefficient", append([]byte{0xff, 0xff, 0xff, 0xfe}, bigMag(1<<22)...), ""},
 	}
+	ins := New()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := decodeShopspringDecimal(tc.data)
-			require.ErrorContains(t, err, "exponent")
+			t.Parallel()
+			ov := OpaqueValue{TypeName: tc.wire, Encoding: "gob", Raw: tc.raw}
+			start := time.Now()
+			ins.decodeOpaque(&ov, "")
+			elapsed := time.Since(start)
+			require.NotNil(t, ov.Decoded, "blob rejected: %s", ov.DecodeErr)
+			assert.Less(t, elapsed, 100*time.Millisecond)
+			assert.Less(t, len(ov.Decoded.(string)), 1<<12, "output %.60s…", ov.Decoded)
 		})
 	}
-}
-
-// — WithTimeFormat ————————————————————————————————————————————————————————————
-
-func TestWithTimeFormat_DateOnly(t *testing.T) {
-	ts := time.Date(2024, 6, 15, 14, 30, 0, 0, time.UTC)
-	ins := New(WithTimeFormat("2006-01-02"))
-	buf := gobEncodeVal(t, ts)
-	vals, err := ins.Stream(buf).Collect()
-	require.NoError(t, err)
-	require.Len(t, vals, 1)
-	ov, ok := vals[0].(OpaqueValue)
-	require.True(t, ok)
-	assert.Equal(t, "2024-06-15", ov.Decoded)
-}
-
-func TestWithTimeFormat_CustomLayout(t *testing.T) {
-	ts := time.Date(2024, 12, 31, 23, 59, 59, 0, time.UTC)
-	ins := New(WithTimeFormat("02 Jan 2006"))
-	buf := gobEncodeVal(t, ts)
-	vals, err := ins.Stream(buf).Collect()
-	require.NoError(t, err)
-	require.Len(t, vals, 1)
-	ov := vals[0].(OpaqueValue)
-	assert.Equal(t, "31 Dec 2024", ov.Decoded)
-}
-
-func TestWithTimeFormat_DefaultMatchesRFC3339Nano(t *testing.T) {
-	// Default layout should match the behavior of decodeTime.
-	ts := time.Date(2024, 1, 15, 9, 30, 0, 0, time.UTC)
-	insDefault := New()
-	insCustom := New(WithTimeFormat("2006-01-02T15:04:05.999999999Z07:00"))
-
-	buf1 := gobEncodeVal(t, ts)
-	buf2 := gobEncodeVal(t, ts)
-
-	vals1, err := insDefault.Stream(buf1).Collect()
-	require.NoError(t, err)
-	vals2, err := insCustom.Stream(buf2).Collect()
-	require.NoError(t, err)
-
-	assert.Equal(t, vals1[0].(OpaqueValue).Decoded, vals2[0].(OpaqueValue).Decoded)
-}
-
-// — New() pre-registration —————————————————————————————————————————————————
-
-func TestNew_BuiltinsRegistered(t *testing.T) {
-	ins := New()
-	assert.Contains(t, ins.decoders, "Time")
-	// "" key is no longer in decoders; decodeBigAuto is now an anonymous decoder.
-	assert.NotContains(t, ins.decoders, "")
-	assert.Contains(t, ins.decoders, "uuid.UUID")
-	// Verify that at least one anonymous decoder is registered (decodeBigAuto).
-	assert.NotEmpty(t, ins.anonymousDecoders, "decodeBigAuto should be registered as an anonymous decoder")
-}
-
-func TestNew_UserCanOverride(t *testing.T) {
-	called := false
-	ins := New()
-	ins.RegisterDecoder("Time", func(data []byte) (any, error) {
-		called = true
-		return "custom", nil
+	t.Run("49-byte stream", func(t *testing.T) {
+		t.Parallel()
+		stream := opaqueStream(wireGob, "Float", floatBlob(finite, 1<<24, 1, word...))
+		require.LessOrEqual(t, len(stream), 49)
+		start := time.Now()
+		firstOpaque(t, New(), stream)
+		assert.Less(t, time.Since(start), 100*time.Millisecond)
 	})
-
-	ts := time.Now().UTC()
-	buf := gobEncodeVal(t, ts)
-	vals, err := ins.Stream(buf).Collect()
-	require.NoError(t, err)
-	require.Len(t, vals, 1)
-	ov, ok := vals[0].(OpaqueValue)
-	require.True(t, ok)
-	assert.True(t, called, "custom decoder was not invoked")
-	assert.Equal(t, "custom", ov.Decoded)
 }
 
-func TestRegisterDecoder_TimeCombinations(t *testing.T) {
-	ts := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
-	buf := gobEncodeVal(t, ts)
+// — CompareOpaque ————————————————————————————————————————————————————————————
 
-	// Since decoding consumes the buffer, we provide a fresh reader for each case
-	getBuf := func() *bytes.Buffer {
-		return bytes.NewBuffer(buf.Bytes())
+func TestCompareOpaque(t *testing.T) {
+	t.Parallel()
+	ov := func(by string, raw []byte) OpaqueValue { return OpaqueValue{DecodedBy: by, Raw: raw} }
+	intOf := func(s string) OpaqueValue { return ov("math/big.Int", mustGobEncode(t, mustBigInt(t, s))) }
+	ratOf := func(a, b int64) OpaqueValue { return ov("math/big.Rat", mustGobEncode(t, big.NewRat(a, b))) }
+	floatOf := func(f *big.Float) OpaqueValue { return ov("math/big.Float", mustGobEncode(t, f)) }
+	decOf := func(coef string, exp int32) OpaqueValue {
+		return ov("github.com/shopspring/decimal.Decimal", decimalRaw(t, mustBigInt(t, coef), exp))
 	}
+	timeOf := func(tm time.Time) OpaqueValue { return ov("time.Time", mustMarshalTime(t, tm)) }
+	day := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 
-	customDecoder := func(data []byte) (any, error) {
-		return "OVERRIDDEN", nil
-	}
-
-	cases := []struct {
-		name     string
-		setup    func() *Inspector
-		expected string
+	// Each pair is strictly ascending.
+	ascending := []struct {
+		name string
+		a, b OpaqueValue
 	}{
-		{
-			name: "(a) default time.Time rendering",
-			setup: func() *Inspector {
-				return New()
-			},
-			expected: "2025-01-01T12:00:00Z",
-		},
-		{
-			name: "(b) WithTimeFormat custom layout",
-			setup: func() *Inspector {
-				return New(WithTimeFormat("2006"))
-			},
-			expected: "2025",
-		},
-		{
-			name: "(c) RegisterDecoder after New overriding the built-in",
-			setup: func() *Inspector {
-				ins := New()
-				ins.RegisterDecoder("Time", customDecoder)
-				return ins
-			},
-			expected: "OVERRIDDEN",
-		},
-		{
-			name: "(d) WithTimeFormat combined with subsequent RegisterDecoder where the latter wins",
-			setup: func() *Inspector {
-				ins := New(WithTimeFormat("2006"))
-				ins.RegisterDecoder("Time", customDecoder)
-				return ins
-			},
-			expected: "OVERRIDDEN",
-		},
+		{"9 < 10", intOf("9"), intOf("10")},
+		{"-2 < -1", intOf("-2"), intOf("-1")},
+		{"-1 < 0", intOf("-1"), intOf("0")},
+		{"2^63 < 2^64", intOf("9223372036854775808"), intOf("18446744073709551616")},
+		{"-2^64 < -2^63", intOf("-18446744073709551616"), intOf("-9223372036854775808")},
+		{"1/3 < 1/2", ratOf(1, 3), ratOf(1, 2)},
+		{"-1/2 < -1/3", ratOf(-1, 2), ratOf(-1, 3)},
+		{"3 < 355/113", ratOf(3, 1), ratOf(355, 113)},
+		{"1/1000000 < 1", ratOf(1, 1000000), ratOf(1, 1)},
+		{"1.5 < 2.25", floatOf(big.NewFloat(1.5)), floatOf(big.NewFloat(2.25))},
+		{"-0 < +0", floatOf(big.NewFloat(math.Copysign(0, -1))), floatOf(big.NewFloat(0))},
+		{"-Inf < -1e300", floatOf(big.NewFloat(math.Inf(-1))), floatOf(big.NewFloat(-1e300))},
+		{"1e300 < +Inf", floatOf(big.NewFloat(1e300)), floatOf(big.NewFloat(math.Inf(1)))},
+		{"9 < 1e1 as decimals", decOf("9", 0), decOf("1", 1)},
+		{"0.5 < 5", decOf("5", -1), decOf("5", 0)},
+		{"-1.5 < -1.4", decOf("-15", -1), decOf("-14", -1)},
+		{"9e1024 < 1e1025", decOf("9", 1024), decOf("1", 1025)},
+		{"1e-2147483648 < 1e2147483647", decOf("1", math.MinInt32), decOf("1", math.MaxInt32)},
+		{"5s < 5.5s", timeOf(day.Add(5 * time.Second)), timeOf(day.Add(5500 * time.Millisecond))},
+		{"by instant across zones", timeOf(day.In(time.FixedZone("", 3600))), timeOf(day.Add(time.Second))},
+		{"same instant, by offset", timeOf(day.In(time.FixedZone("", -3600))), timeOf(day.In(time.FixedZone("", 3600)))},
+		{"UTC before offset zero", timeOf(day), timeOf(day.In(time.FixedZone("", 0)))},
 	}
-
-	for _, tc := range cases {
+	for _, tc := range ascending {
 		t.Run(tc.name, func(t *testing.T) {
-			ins := tc.setup()
-			vals, err := ins.Stream(getBuf()).Collect()
-			require.NoError(t, err)
-			require.Len(t, vals, 1)
-
-			ov, ok := vals[0].(OpaqueValue)
+			t.Parallel()
+			c, ok := CompareOpaque(tc.a, tc.b)
 			require.True(t, ok)
-			assert.Equal(t, tc.expected, ov.Decoded)
+			assert.Equal(t, -1, c)
+			c, ok = CompareOpaque(tc.b, tc.a)
+			require.True(t, ok)
+			assert.Equal(t, 1, c)
+			c, ok = CompareOpaque(tc.a, tc.a)
+			require.True(t, ok)
+			assert.Equal(t, 0, c)
 		})
 	}
+
+	// Equal values encoded differently are ordered, but not equal.
+	for _, pair := range [][2]OpaqueValue{
+		{decOf("15", -1), decOf("150", -2)},
+		{floatOf(big.NewFloat(1.5)), floatOf(big.NewFloat(1.5).SetPrec(100))},
+		{ov("math/big.Rat", []byte{0x02, 0, 0, 0, 1, 7}), ov("math/big.Rat", []byte{0x02, 0, 0, 0, 1, 7, 1})},
+	} {
+		c1, ok1 := CompareOpaque(pair[0], pair[1])
+		c2, ok2 := CompareOpaque(pair[1], pair[0])
+		require.True(t, ok1 && ok2)
+		assert.NotZero(t, c1)
+		assert.Equal(t, -c1, c2)
+	}
+
+	unordered := []struct {
+		name string
+		a, b OpaqueValue
+	}{
+		{"different decoders", intOf("1"), ratOf(1, 1)},
+		{"not decoded", OpaqueValue{Raw: []byte{2, 1}}, OpaqueValue{Raw: []byte{2, 2}}},
+		{"no order for UUIDs", ov("github.com/google/uuid.UUID", make([]byte, 16)), ov("github.com/google/uuid.UUID", make([]byte, 16))},
+		{"a user decoder", ov("Token", []byte{1}), ov("Token", []byte{2})},
+		{"a malformed blob", intOf("1"), ov("math/big.Int", []byte{0x02, 0x00})},
+	}
+	for _, tc := range unordered {
+		_, ok := CompareOpaque(tc.a, tc.b)
+		assert.False(t, ok, tc.name)
+	}
 }
 
-// — decodeBigAuto round-trip table ————————————————————————————————————————————
-
-// TestDecodeBigAuto_RoundTrip encodes a range of *big.Int and *big.Rat values
-// via encoding/gob (which exercises the real GobEncoder wire format) and
-// asserts that decodeBigAuto returns the same decimal rendering as the Go
-// type's own String/RatString method.
-//
-// Boundary cases covered:
-//   - big.Int values around 2^32 (5-byte absolute value, where data[1:5] as
-//     uint32 would be a large numLen — safe because data[1] is always non-zero)
-//   - A very large big.Int (many bytes) to confirm the numLen >> len(data)-5
-//   - Zero big.Int and zero big.Rat
-//   - big.Rat with numLen==0 (numerator is zero)
-//   - big.Rat where numerator and denominator lengths vary
-func TestDecodeBigAuto_RoundTrip(t *testing.T) {
-	mustInt := func(s string) *big.Int {
-		n, ok := new(big.Int).SetString(s, 10)
-		require.True(t, ok, "invalid big.Int literal %q", s)
+// TestCompareOpaque_Property sorts random values with CompareOpaque and
+// checks the order against exact arithmetic.
+func TestCompareOpaque_Property(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(1, 2))
+	randInt := func() *big.Int {
+		b := make([]byte, rng.IntN(25))
+		for i := range b {
+			b[i] = byte(rng.Uint32())
+		}
+		n := new(big.Int).SetBytes(b)
+		if rng.IntN(2) == 0 {
+			n.Neg(n)
+		}
 		return n
 	}
-	mustRat := func(num, den int64) *big.Rat {
-		return new(big.Rat).SetFrac(big.NewInt(num), big.NewInt(den))
+	type item struct {
+		ov  OpaqueValue
+		val *big.Rat
 	}
-
-	intCases := []struct {
-		name string
-		val  *big.Int
-	}{
-		{"zero", big.NewInt(0)},
-		{"one", big.NewInt(1)},
-		{"negative one", big.NewInt(-1)},
-		{"small positive", big.NewInt(12345)},
-		{"small negative", big.NewInt(-99999)},
-		// 3-byte absolute value: 0x01_00_00 = 65536
-		{"65536 (3-byte abs)", big.NewInt(65536)},
-		// 4-byte absolute value: values in [2^24, 2^32-1]
-		{"2^24", mustInt("16777216")},
-		{"2^32-1", mustInt("4294967295")},
-		// 5-byte absolute value: values in [2^32, 2^40-1]
-		// data[1:5] = first 4 bytes of abs; data[1] != 0 so numLen >= 2^24 >> len(data)-5
-		{"2^32", mustInt("4294967296")},
-		{"2^32+1", mustInt("4294967297")},
-		{"2^32+small", mustInt("4295032833")}, // 2^32 + 0xFFFF
-		{"2^40-1", mustInt("1099511627775")},
-		// Large values: 8-byte absolute value (2^56..2^64-1)
-		{"2^63-1", mustInt("9223372036854775807")},
-		{"2^64", mustInt("18446744073709551616")},
-		// Very large: 20-digit decimal, abs > 8 bytes
-		{"20-digit", mustInt("12345678901234567890123456789")},
-		// Negative large
-		{"-2^32", mustInt("-4294967296")},
-		{"-2^64", mustInt("-18446744073709551616")},
+	check := func(t *testing.T, items []item) {
+		slices.SortFunc(items, func(a, b item) int {
+			c, ok := CompareOpaque(a.ov, b.ov)
+			require.True(t, ok)
+			return c
+		})
+		for i := 1; i < len(items); i++ {
+			require.LessOrEqual(t, items[i-1].val.Cmp(items[i].val), 0, "%s before %s", items[i-1].val, items[i].val)
+		}
 	}
-
-	ratCases := []struct {
-		name string
-		val  *big.Rat
-		want string // expected RatString
-	}{
-		// Zero Rat: numerator=0, numLen=0; decodeBigAuto must route to Rat not Int.
-		{"zero rat", mustRat(0, 1), "0"},
-		// Integer Rat (denominator normalises to 1): result is just numerator.
-		{"rat 1/1", mustRat(1, 1), "1"},
-		{"rat 7/1", mustRat(7, 1), "7"},
-		{"rat -3/1", mustRat(-3, 1), "-3"},
-		// Simple fractions
-		{"1/2", mustRat(1, 2), "1/2"},
-		{"355/113", mustRat(355, 113), "355/113"},
-		{"negative -1/3", mustRat(-1, 3), "-1/3"},
-		// Larger numerator/denominator
-		{"1000000/999999", mustRat(1000000, 999999), "1000000/999999"},
-		// numLen boundary: numerator fits in 1 byte (numLen=1), denominator varies
-		{"127/128", mustRat(127, 128), "127/128"},
-		// Large numerator: numLen = 3 bytes
-		{"16777215/2", mustRat(16777215, 2), "16777215/2"},
-	}
-
 	t.Run("big.Int", func(t *testing.T) {
-		for _, tc := range intCases {
-			t.Run(tc.name, func(t *testing.T) {
-				buf := gobEncodeVal(t, tc.val)
-				ov := decodeOpaque(t, buf)
-				require.NotNil(t, ov.Decoded, "Decoded must not be nil for big.Int %s", tc.val.String())
-				got, ok := ov.Decoded.(string)
-				require.True(t, ok, "Decoded should be a string, got %T", ov.Decoded)
-				assert.Equal(t, tc.val.String(), got, "big.Int %s: wrong decoded value", tc.val.String())
-			})
+		var items []item
+		for range 300 {
+			n := randInt()
+			items = append(items, item{OpaqueValue{DecodedBy: "math/big.Int", Raw: mustGobEncode(t, n)}, new(big.Rat).SetInt(n)})
 		}
+		check(t, items)
 	})
-
 	t.Run("big.Rat", func(t *testing.T) {
-		for _, tc := range ratCases {
-			t.Run(tc.name, func(t *testing.T) {
-				buf := gobEncodeVal(t, tc.val)
-				ov := decodeOpaque(t, buf)
-				require.NotNil(t, ov.Decoded, "Decoded must not be nil for big.Rat %s", tc.want)
-				got, ok := ov.Decoded.(string)
-				require.True(t, ok, "Decoded should be a string, got %T", ov.Decoded)
-				assert.Equal(t, tc.want, got, "big.Rat %s: wrong decoded value", tc.want)
-			})
+		var items []item
+		for range 300 {
+			den := randInt()
+			if den.Sign() == 0 {
+				den.SetInt64(1)
+			}
+			r := new(big.Rat).SetFrac(randInt(), den)
+			items = append(items, item{OpaqueValue{DecodedBy: "math/big.Rat", Raw: mustGobEncode(t, r)}, r})
 		}
+		check(t, items)
 	})
-}
-
-// TestDecodeBigAuto_ExactLengthCheck verifies the tightened heuristic: a
-// big.Rat blob is accepted only when 5 + numLen <= len(data) (existing check)
-// AND 5 + numLen == len(data) when numLen == 0 would yield an empty denominator
-// (zero Rat). This test encodes crafted byte slices that would be
-// misidentified as big.Rat under a looser check.
-func TestDecodeBigAuto_ExactLengthCheck(t *testing.T) {
-	// A big.Int blob whose absolute value is [0x01, 0x00, 0x00, 0x00, 0x00]:
-	//   data = [0x02, 0x01, 0x00, 0x00, 0x00, 0x00]
-	//   len(data)-5 = 1
-	//   numLen = 0x01000000 = 16777216  →  16777216 <= 1? No → Int. ✓
-	data := []byte{0x02, 0x01, 0x00, 0x00, 0x00, 0x00}
-	got, err := decodeBigAuto(data)
-	require.NoError(t, err)
-	assert.Equal(t, "4294967296", got, "should decode as big.Int(2^32), not misrouted to Rat")
-
-	// A crafted big.Rat zero blob: [0x02, 0x00,0x00,0x00,0x00, 0x01]
-	//   numLen = 0, len(data)-5 = 1 → 0 <= 1 → routes to Rat → "0". ✓
-	ratZero := []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
-	got2, err2 := decodeBigAuto(ratZero)
-	require.NoError(t, err2)
-	assert.Equal(t, "0", got2, "big.Rat zero should decode as 0")
-}
-
-// — netip decoders ———————————————————————————————————————————————————————————
-
-func TestDecodeNetipAddr_IPv4(t *testing.T) {
-	// net/netip.Addr.MarshalBinary for an IPv4 address is 4 raw bytes.
-	raw := []byte{1, 2, 3, 4}
-	got, err := decodeNetipAddr(raw)
-	require.NoError(t, err)
-	assert.Equal(t, "1.2.3.4", got)
-}
-
-func TestDecodeNetipAddr_IPv6(t *testing.T) {
-	// 16 bytes = IPv6 ::1
-	raw := make([]byte, 16)
-	raw[15] = 1
-	got, err := decodeNetipAddr(raw)
-	require.NoError(t, err)
-	assert.Equal(t, "::1", got)
-}
-
-func TestDecodeNetipAddr_Invalid(t *testing.T) {
-	// An arbitrary non-4/non-16 byte count should fail (stdlib rejects it).
-	raw := []byte{1, 2, 3}
-	_, err := decodeNetipAddr(raw)
-	assert.Error(t, err)
-}
-
-func TestDecodeNetipPrefix_IPv4(t *testing.T) {
-	// Prefix.MarshalBinary appends the prefix length byte.
-	raw := []byte{10, 0, 0, 0, 24}
-	got, err := decodeNetipPrefix(raw)
-	require.NoError(t, err)
-	assert.Equal(t, "10.0.0.0/24", got)
-}
-
-func TestDecodeNetipAddrPort_IPv4(t *testing.T) {
-	// MarshalBinary for AddrPort appends 2 bytes of port in little-endian.
-	// 1.2.3.4:80 = addr bytes {1,2,3,4} + port 80 = 0x50, 0x00.
-	raw := []byte{1, 2, 3, 4, 0x50, 0x00}
-	got, err := decodeNetipAddrPort(raw)
-	require.NoError(t, err)
-	assert.Equal(t, "1.2.3.4:80", got)
+	t.Run("decimal", func(t *testing.T) {
+		var items []item
+		for range 300 {
+			coef, exp := randInt(), int32(rng.IntN(120)-60)
+			val := new(big.Rat).SetInt(coef)
+			scale := new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(max(exp, -exp))), nil))
+			if exp >= 0 {
+				val.Mul(val, scale)
+			} else {
+				val.Quo(val, scale)
+			}
+			raw := decimalRaw(t, coef, exp)
+			items = append(items, item{OpaqueValue{DecodedBy: "github.com/shopspring/decimal.Decimal", Raw: raw}, val})
+		}
+		check(t, items)
+	})
 }

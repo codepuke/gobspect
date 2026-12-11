@@ -1,409 +1,814 @@
 package gobspect
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"math"
 	"math/big"
+	"math/bits"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// internalToUnix is the offset in seconds from Go's internal time epoch
-// (Jan 1, year 1, 00:00:00 UTC) to the Unix epoch (Jan 1, 1970, 00:00:00 UTC).
-// Computed as -(1969*365 + 1969/4 - 1969/100 + 1969/400) * 86400.
-const internalToUnix int64 = -62135596800
+// — The built-in table ———————————————————————————————————————————————————————
 
-// parseTimeBytes parses a time.Time GobEncoder/BinaryMarshaler blob into its
-// components. Returns unixSec (seconds since Unix epoch), nsec (nanoseconds),
-// and offsetSec (timezone offset in seconds east of UTC; 0 = UTC).
-//
-// Wire format (version 1, 15 bytes):
-//
-//	version(1) | internalSec(8 BE) | nsec(4 BE) | offsetMin(2 BE int16)
-//
-// Version 2 appends one additional byte for sub-minute timezone offsets.
-// offsetMin == -1 is the sentinel for UTC.
-// internalSec is seconds since Jan 1, year 1 (not Unix epoch).
-func parseTimeBytes(data []byte) (unixSec int64, nsec int32, offsetSec int, err error) {
-	if len(data) < 15 {
-		return 0, 0, 0, fmt.Errorf("time.Time: too short: %d bytes", len(data))
-	}
-	version := data[0]
-	wantLen := 15
-	if version == 2 {
-		wantLen = 16
-	} else if version != 1 {
-		return 0, 0, 0, fmt.Errorf("time.Time: unsupported version %d", version)
-	}
-	if len(data) != wantLen {
-		return 0, 0, 0, fmt.Errorf("time.Time: invalid length %d for version %d", len(data), version)
-	}
-
-	sec := int64(data[1])<<56 | int64(data[2])<<48 | int64(data[3])<<40 | int64(data[4])<<32 |
-		int64(data[5])<<24 | int64(data[6])<<16 | int64(data[7])<<8 | int64(data[8])
-	nsec32 := int32(data[9])<<24 | int32(data[10])<<16 | int32(data[11])<<8 | int32(data[12])
-	// The encoder only produces normalized nanoseconds. Out-of-range values
-	// would render garbage like ".-000000001" — and the two time decoders
-	// would disagree, since time.Unix normalizes by borrowing seconds.
-	if nsec32 < 0 || nsec32 >= 1_000_000_000 {
-		return 0, 0, 0, fmt.Errorf("time.Time: nanoseconds %d out of range", nsec32)
-	}
-	offsetMin := int16(data[13])<<8 | int16(data[14])
-
-	// offsetMin == -1 is the sentinel for UTC; all others are minutes east of UTC.
-	offSec := 0
-	if offsetMin != -1 {
-		offSec = int(offsetMin) * 60
-	}
-	if version == 2 {
-		// Sub-minute timezone offsets (LMT entries for historical dates) may
-		// be negative; the encoder emits them as a signed int8. The stdlib's
-		// time.UnmarshalBinary reads this byte as uint8 and gets the wrong
-		// sign for values like 0xFE (see BUG_REPORT.md). We read it as int8
-		// here to recover the correct offset — our decoder is a clean-room
-		// reimplementation, so we deliberately diverge from the stdlib bug.
-		offSec += int(int8(data[15]))
-	}
-
-	// Convert from internal epoch (year 1) to Unix epoch (year 1970).
-	return sec + internalToUnix, nsec32, offSec, nil
+// builtin is one built-in opaque decoder. A built-in validates its input
+// strictly, accepting only what the real type's encoder can produce, so a
+// blob it does not recognize falls through to the next candidate.
+type builtin struct {
+	// name is the decoder's DecodedBy: the gob.Register name of the type's
+	// value form.
+	name string
+	// encoding is the OpaqueValue.Encoding the type's values arrive with.
+	encoding string
+	// wireName is the bare CommonType.Name gob sends for the type.
+	wireName string
+	// ifaceNames are further gob.Register names of the type: the pointer
+	// form, which gob spells with the short package name, and types of
+	// other packages that share the format.
+	ifaceNames []string
+	// sniff reports whether a blob no name identifies may be matched by
+	// content alone, and plausible, if set, is an extra check applied then.
+	sniff     bool
+	plausible func(raw []byte) bool
+	// render validates raw and renders it.
+	render func(raw []byte, timeLayout string) (string, error)
+	// compare orders two blobs of the type; nil when it has no order.
+	compare func(a, b []byte) (int, error)
 }
 
-// decodeTime decodes a time.Time blob and returns it formatted as RFC 3339 with
-// nanosecond precision. Use makeTimeDecoder for a custom layout.
-func decodeTime(data []byte) (any, error) {
-	unixSec, nsec, offsetSec, err := parseTimeBytes(data)
+// builtins lists the built-in decoders in the order sniffing tries them. The
+// formats are almost disjoint; where they overlap, the earlier wins: a
+// time.Time with a sub-minute zone offset can also parse as a big.Rat.
+var builtins = []*builtin{
+	{
+		name: "time.Time", encoding: "gob", wireName: "Time",
+		ifaceNames: []string{"*time.Time"},
+		sniff:      true, plausible: plausibleTime,
+		render: renderTime, compare: compareTime,
+	},
+	{
+		name: "github.com/shopspring/decimal.Decimal", encoding: "gob", wireName: "Decimal",
+		ifaceNames: []string{"*decimal.Decimal"},
+		sniff:      true, plausible: plausibleDecimal,
+		render: renderDecimal, compare: compareDecimal,
+	},
+	{
+		name: "math/big.Float", encoding: "gob", wireName: "Float",
+		ifaceNames: []string{"*big.Float"},
+		sniff:      true,
+		render:     renderBigFloat, compare: compareBigFloat,
+	},
+	{
+		name: "math/big.Int", encoding: "gob", wireName: "Int",
+		ifaceNames: []string{"*big.Int"},
+		sniff:      true,
+		render:     renderBigInt, compare: compareBigInt,
+	},
+	{
+		name: "math/big.Rat", encoding: "gob", wireName: "Rat",
+		ifaceNames: []string{"*big.Rat"},
+		sniff:      true,
+		render:     renderBigRat, compare: compareBigRat,
+	},
+	{
+		// Any 16 bytes are a valid UUID, so a sniffed UUID is only a guess:
+		// an IPv6 netip.Addr behind a pointer or a ULID looks the same.
+		name: "github.com/google/uuid.UUID", encoding: "binary", wireName: "UUID",
+		ifaceNames: []string{"*uuid.UUID", "github.com/gofrs/uuid.UUID", "github.com/gofrs/uuid/v5.UUID"},
+		sniff:      true,
+		render:     renderUUID,
+	},
+	// The netip formats are too generic to sniff: four bytes are an IPv4
+	// address, and many types marshal to four bytes.
+	{
+		name: "net/netip.Addr", encoding: "binary", wireName: "Addr",
+		ifaceNames: []string{"*netip.Addr"},
+		render:     renderAddr,
+	},
+	{
+		name: "net/netip.Prefix", encoding: "binary", wireName: "Prefix",
+		ifaceNames: []string{"*netip.Prefix"},
+		render:     renderPrefix,
+	},
+	{
+		name: "net/netip.AddrPort", encoding: "binary", wireName: "AddrPort",
+		ifaceNames: []string{"*netip.AddrPort"},
+		render:     renderAddrPort,
+	},
+}
+
+// Lookup tables over builtins. Like builtins, they never change.
+var (
+	builtinsByName  = indexBuiltins(func(b *builtin) []string { return []string{b.name} })
+	builtinsByIface = indexBuiltins(func(b *builtin) []string { return append([]string{b.name}, b.ifaceNames...) })
+	builtinsByWire  = indexBuiltins(func(b *builtin) []string { return []string{b.wireName} })
+)
+
+func indexBuiltins(keys func(*builtin) []string) map[string]*builtin {
+	m := make(map[string]*builtin)
+	for _, b := range builtins {
+		for _, k := range keys(b) {
+			m[k] = b
+		}
+	}
+	return m
+}
+
+// errImplausible rejects a blob that is valid for a built-in's format but
+// too unlikely a value to guess from content alone.
+var errImplausible = errors.New("implausible value for a guess")
+
+// decode runs the built-in on raw; guessed applies the sniffing check.
+func (b *builtin) decode(raw []byte, ins *Inspector, guessed bool) (any, error) {
+	if guessed && b.plausible != nil && !b.plausible(raw) {
+		return nil, errImplausible
+	}
+	s, err := b.render(raw, ins.timeLayout)
 	if err != nil {
 		return nil, err
-	}
-	return formatRFC3339(unixSec, nsec, offsetSec), nil
-}
-
-// makeTimeDecoder returns a [DecoderFunc] that parses a time.Time blob and
-// formats the result using the given layout. If layout is empty,
-// time.RFC3339Nano is used.
-func makeTimeDecoder(layout string) DecoderFunc {
-	if layout == "" {
-		layout = time.RFC3339Nano
-	}
-	return func(data []byte) (any, error) {
-		unixSec, nsec, offsetSec, err := parseTimeBytes(data)
-		if err != nil {
-			return nil, err
-		}
-		var loc *time.Location
-		if offsetSec == 0 {
-			loc = time.UTC
-		} else {
-			loc = time.FixedZone("", offsetSec)
-		}
-		t := time.Unix(unixSec, int64(nsec)).In(loc)
-		return t.Format(layout), nil
-	}
-}
-
-// formatRFC3339 formats a Unix timestamp as an RFC 3339 string with optional
-// nanosecond precision. offsetSec is the total timezone offset in seconds east
-// of UTC; 0 renders as "Z".
-func formatRFC3339(unixSec int64, nsec int32, offsetSec int) string {
-	y, mo, d, h, mi, s := secondsToCivil(unixSec + int64(offsetSec))
-
-	var tz string
-	if offsetSec == 0 {
-		tz = "Z"
-	} else {
-		sign := '+'
-		off := offsetSec
-		if off < 0 {
-			sign = '-'
-			off = -off
-		}
-		tz = fmt.Sprintf("%c%02d:%02d", sign, off/3600, (off%3600)/60)
-	}
-
-	if nsec == 0 {
-		return fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d%s", y, mo, d, h, mi, s, tz)
-	}
-	frac := strings.TrimRight(fmt.Sprintf("%09d", nsec), "0")
-	return fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d.%s%s", y, mo, d, h, mi, s, frac, tz)
-}
-
-// secondsToCivil converts a Unix timestamp (optionally pre-adjusted for a
-// timezone offset) to a civil date and time using the proleptic Gregorian
-// calendar algorithm by Howard Hinnant.
-func secondsToCivil(sec int64) (year, month, day, hour, min, second int) {
-	tod := sec % 86400
-	if tod < 0 {
-		tod += 86400
-	}
-	days := (sec - tod) / 86400
-
-	second = int(tod % 60)
-	min = int((tod / 60) % 60)
-	hour = int(tod / 3600)
-
-	// Civil date from days since 1970-01-01.
-	// Algorithm: https://howardhinnant.github.io/date_algorithms.html
-	z := days + 719468
-	var era int64
-	if z >= 0 {
-		era = z / 146097
-	} else {
-		era = (z - 146096) / 146097 // floor division for negative
-	}
-	doe := z - era*146097                                  // [0, 146096]
-	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365 // [0, 399]
-	y := yoe + era*400
-	doy := doe - (365*yoe + yoe/4 - yoe/100) // [0, 365]
-	mp := (5*doy + 2) / 153                  // [0, 11] (March = 0)
-	d := doy - (153*mp+2)/5 + 1              // [1, 31]
-	m := mp + 3
-	if m > 12 { // Jan and Feb belong to the next year in this scheme
-		m -= 12
-		y++
-	}
-	return int(y), int(m), int(d), hour, min, second
-}
-
-// decodeBigInt decodes a math/big.Int GobEncoder blob.
-//
-// Wire format: (version<<1 | negBit) followed by big-endian absolute value bytes.
-// Current version is 1. negBit=1 means the value is negative.
-// Leading zero bytes in the absolute value are stripped by the encoder.
-func decodeBigInt(data []byte) (any, error) {
-	if len(data) == 0 {
-		return "0", nil
-	}
-	b := data[0]
-	if b>>1 != 1 {
-		return nil, fmt.Errorf("big.Int: unsupported version %d", b>>1)
-	}
-	neg := b&1 != 0
-	abs := data[1:]
-	if len(abs) == 0 {
-		return "0", nil
-	}
-	s := bigEndianToDecimal(abs)
-	if neg {
-		return "-" + s, nil
 	}
 	return s, nil
 }
 
-// decodeBigRat decodes a math/big.Rat GobEncoder blob.
+// CompareOpaque orders two opaque values by the values they encode, for the
+// built-in types that define an order: math/big.Int, math/big.Rat,
+// math/big.Float and shopspring/decimal.Decimal numerically, and time.Time
+// by instant, then by zone offset. It works on the Raw bytes, never on the
+// rendered Decoded text, so 9 sorts before 10 and 5s before 5.5s.
 //
-// Wire format: (version<<1 | negBit) | uint32(numLen BE) | numAbs | denAbs.
-// negBit applies to the numerator. The denominator is always non-negative.
-func decodeBigRat(data []byte) (any, error) {
-	if len(data) < 5 {
-		return nil, fmt.Errorf("big.Rat: too short: %d bytes", len(data))
+// It reports ok only when a and b were decoded by the same built-in that
+// defines an order (their DecodedBy is equal) and both blobs are well
+// formed. Values that are equal but encoded differently, such as the
+// decimals 1.5 and 1.50 or a big.Float at two precisions, are ordered by
+// their Raw bytes, so cmp is 0 only for identical blobs. Comparing very
+// large rationals or decimals multiplies them, which costs time superlinear
+// in their size.
+func CompareOpaque(a, b OpaqueValue) (cmp int, ok bool) {
+	if a.DecodedBy == "" || a.DecodedBy != b.DecodedBy {
+		return 0, false
 	}
-	b := data[0]
-	if b>>1 != 1 {
-		return nil, fmt.Errorf("big.Rat: unsupported version %d", b>>1)
+	bi := builtinsByName[a.DecodedBy]
+	if bi == nil || bi.compare == nil {
+		return 0, false
 	}
-	neg := b&1 != 0
-	numLen := int(binary.BigEndian.Uint32(data[1:5]))
-	// On 32-bit platforms the uint32→int conversion can go negative, and
-	// 5+numLen can wrap; compare against len(data)-5 to avoid both.
-	if numLen < 0 || numLen > len(data)-5 {
-		return nil, fmt.Errorf("big.Rat: numerator length %d exceeds data", numLen)
+	c, err := bi.compare(a.Raw, b.Raw)
+	if err != nil {
+		return 0, false
 	}
-	numAbs := data[5 : 5+numLen]
-	denAbs := data[5+numLen:]
-
-	var num string
-	if len(numAbs) == 0 {
-		num = "0"
-	} else {
-		num = bigEndianToDecimal(numAbs)
-	}
-	if neg {
-		num = "-" + num
-	}
-
-	if len(denAbs) == 0 {
-		return num, nil // zero Rat or integer Rat
-	}
-	den := bigEndianToDecimal(denAbs)
-	if den == "1" {
-		return num, nil
-	}
-	return num + "/" + den, nil
+	return c, true
 }
 
-// decodeBigAuto dispatches between big.Int and big.Rat based on wire format.
-//
-// Both types have TypeName="" in the gob wire when encoded directly (pointer
-// receivers cause gob to emit an empty CommonType.Name). This function is
-// registered under the "" key and uses the following heuristic:
-//
-// big.Int strips leading zero bytes from the absolute value, so data[1] is
-// always non-zero for any non-zero value. For big.Rat, data[1:5] is a
-// big-endian uint32 numerator length, which is zero-padded and typically
-// small (data[1] == 0x00 for practical values). The formats are therefore
-// unambiguous in practice.
-func decodeBigAuto(data []byte) (any, error) {
-	if len(data) == 0 {
-		return "0", nil
+// — The rendering budget —————————————————————————————————————————————————————
+
+// Converting a big number to decimal takes time superlinear in its size, and
+// for a big.Float in its precision and exponent, all of which come off the
+// wire. Within these bounds a built-in renders exactly what the type's own
+// String or Text method would, at a cost of at most a few hundred
+// microseconds; past them it renders an exact or clearly marked bounded form
+// whose cost is linear in the blob, so a hostile blob decodes in
+// milliseconds.
+const (
+	// maxExactBits bounds the magnitude, in bits, of a big.Int, of each part
+	// of a big.Rat and of a decimal coefficient rendered in decimal: 4 KiB,
+	// about 9,860 digits. Larger ones render as boundedHex.
+	maxExactBits = 1 << 15
+	// maxDecimalExp bounds the decimal exponent a decimal renders in full.
+	// Past it the decimal renders as coefficient "e" exponent.
+	maxDecimalExp = 1 << 10
+	// maxFloatExp bounds the binary exponent of a big.Float rendered in
+	// decimal. It covers every value a float64 can hold.
+	maxFloatExp = 1100
+	// A big.Float of any precision up to minFloatPrec renders in decimal,
+	// and of up to maxFloatPrec when its blob carries that many mantissa
+	// bits. Higher precisions, or larger exponents, render in exact
+	// hexadecimal ('x' format).
+	minFloatPrec = 1 << 10
+	maxFloatPrec = 1 << 12
+	// boundedHexBytes is how many leading bytes of a magnitude a bounded
+	// form shows.
+	boundedHexBytes = 8
+)
+
+// bitLen returns the bit length of a canonical big-endian magnitude.
+func bitLen(abs []byte) int {
+	if len(abs) == 0 {
+		return 0
 	}
-	// Both big.Int and big.Rat use (version<<1)|negBit where version==1,
-	// so data[0] must be 0x02 (positive/zero) or 0x03 (negative).
-	// Reject any other value to avoid misinterpreting blobs from other
-	// GobEncoder types (e.g. big.Float) that also have TypeName="" in the wire.
-	if data[0] != 0x02 && data[0] != 0x03 {
-		return nil, fmt.Errorf("gob: auto-detect: unexpected version/sign byte 0x%02x; not big.Int or big.Rat", data[0])
+	return (len(abs)-1)*8 + bits.Len8(abs[0])
+}
+
+// formatMagnitude renders a signed canonical big-endian magnitude in
+// decimal, or past the budget as boundedHex.
+func formatMagnitude(neg bool, abs []byte) string {
+	var s string
+	if bitLen(abs) <= maxExactBits {
+		s = new(big.Int).SetBytes(abs).String()
+	} else {
+		s = boundedHex(abs)
 	}
-	if len(data) >= 5 {
-		numLen := int(binary.BigEndian.Uint32(data[1:5]))
-		if numLen >= 0 && numLen <= len(data)-5 {
-			return decodeBigRat(data)
+	if neg {
+		return "-" + s
+	}
+	return s
+}
+
+// boundedHex renders a magnitude too large for the budget: its leading bytes
+// in hexadecimal and its approximate number of decimal digits, as in
+// "0x9f3a5c0d4e2b1a08…(~9866 digits)".
+func boundedHex(abs []byte) string {
+	digits := int(float64(bitLen(abs))*math.Log10(2)) + 1
+	return "0x" + hex.EncodeToString(abs[:boundedHexBytes]) + "…(~" + strconv.Itoa(digits) + " digits)"
+}
+
+// compareMagnitudes compares two canonical big-endian magnitudes.
+func compareMagnitudes(a, b []byte) int {
+	if c := cmp.Compare(len(a), len(b)); c != 0 {
+		return c
+	}
+	return bytes.Compare(a, b)
+}
+
+// magnitudeSign returns the sign of a canonical signed magnitude.
+func magnitudeSign(neg bool, abs []byte) int {
+	switch {
+	case len(abs) == 0:
+		return 0
+	case neg:
+		return -1
+	}
+	return 1
+}
+
+// — time.Time ————————————————————————————————————————————————————————————————
+
+// internalToUnix is the offset in seconds from Go's internal time epoch
+// (January 1, year 1, 00:00:00 UTC) to the Unix epoch.
+const internalToUnix int64 = -62135596800
+
+// year10000 is the internal-epoch second at which year 10000 begins.
+const year10000 int64 = 315537897600
+
+// timeBlob is a parsed time.Time blob.
+type timeBlob struct {
+	sec    int64 // seconds since the internal epoch
+	nsec   int32
+	offset int  // zone offset in seconds east of UTC
+	utc    bool // the UTC location, as opposed to a zone with offset zero
+}
+
+// parseTime parses a time.Time blob, the output of time.Time.MarshalBinary:
+//
+//	version(1) | seconds since the internal epoch(8, int64) | nanoseconds(4, int32) |
+//	zone offset in minutes(2, int16; -1 means UTC) [| sub-minute offset seconds(1, int8)]
+//
+// all big-endian. Version 1 has no final byte; version 2 has it, and the
+// encoder uses it only for an offset that is not a whole number of minutes.
+// The seconds byte is signed: LMT offsets before standard time are often
+// negative. (go1.26's time.Time.UnmarshalBinary reads it unsigned, which is
+// why this parses the bytes itself.)
+func parseTime(raw []byte) (timeBlob, error) {
+	if len(raw) == 0 {
+		return timeBlob{}, errors.New("empty blob")
+	}
+	want := 0
+	switch raw[0] {
+	case 1:
+		want = 15
+	case 2:
+		want = 16
+	default:
+		return timeBlob{}, fmt.Errorf("unsupported version %d", raw[0])
+	}
+	if len(raw) != want {
+		return timeBlob{}, fmt.Errorf("length %d, want %d for version %d", len(raw), want, raw[0])
+	}
+	t := timeBlob{
+		sec:  int64(binary.BigEndian.Uint64(raw[1:9])),
+		nsec: int32(binary.BigEndian.Uint32(raw[9:13])),
+	}
+	if t.nsec < 0 || t.nsec >= 1e9 {
+		return timeBlob{}, fmt.Errorf("nanoseconds %d out of range", t.nsec)
+	}
+	offMin := int16(binary.BigEndian.Uint16(raw[13:15]))
+	switch {
+	case raw[0] == 1 && offMin == -1:
+		t.utc = true
+	case raw[0] == 1:
+		t.offset = int(offMin) * 60
+	default:
+		// The encoder splits the offset by truncating division, so both
+		// parts share its sign, and it cannot encode a -1 minute part.
+		offSec := int8(raw[15])
+		if offMin == -1 || offSec == 0 || (offMin > 0 && offSec < 0) || (offMin < 0 && offSec > 0) {
+			return timeBlob{}, fmt.Errorf("inconsistent zone offset %d min %d s", offMin, offSec)
+		}
+		t.offset = int(offMin)*60 + int(offSec)
+	}
+	if t.offset <= -86400 || t.offset >= 86400 {
+		return timeBlob{}, fmt.Errorf("zone offset %ds out of range", t.offset)
+	}
+	return t, nil
+}
+
+// plausibleTime limits guesses to years 1 through 9999.
+func plausibleTime(raw []byte) bool {
+	t, err := parseTime(raw)
+	return err == nil && t.sec >= 0 && t.sec < year10000
+}
+
+// renderTime renders a time.Time blob with layout, time.RFC3339Nano if
+// empty, exactly as time.Time.Format renders the decoded time. A blob carries
+// only an offset, never a zone name, so the location is UTC or an unnamed
+// fixed zone; it is never the local zone, so the output does not depend on
+// the machine.
+func renderTime(raw []byte, layout string) (string, error) {
+	t, err := parseTime(raw)
+	if err != nil {
+		return "", err
+	}
+	loc := time.UTC
+	if !t.utc {
+		loc = time.FixedZone("", t.offset)
+	}
+	if layout == "" {
+		layout = time.RFC3339Nano
+	}
+	// For the most extreme instants the addition wraps, and time.Unix's
+	// conversion back to the internal epoch unwraps it, so every instant
+	// round-trips exactly, as it does through time.Time.UnmarshalBinary.
+	return time.Unix(t.sec+internalToUnix, int64(t.nsec)).In(loc).Format(layout), nil
+}
+
+// compareTime orders time.Time blobs by instant, then by zone offset, with
+// UTC before a zone of offset zero.
+func compareTime(a, b []byte) (int, error) {
+	x, err := parseTime(a)
+	if err != nil {
+		return 0, err
+	}
+	y, err := parseTime(b)
+	if err != nil {
+		return 0, err
+	}
+	c := cmp.Or(cmp.Compare(x.sec, y.sec), cmp.Compare(x.nsec, y.nsec), cmp.Compare(x.offset, y.offset))
+	if c == 0 && x.utc != y.utc {
+		c = 1
+		if x.utc {
+			c = -1
 		}
 	}
-	return decodeBigInt(data)
+	return c, nil
 }
 
-// decodeBigFloat decodes a math/big.Float GobEncoder blob.
-//
-// Wire format (2-byte header + optional body):
-//
-//	byte 0: prec[12:8] (5 bits) | mode (3 bits)
-//	byte 1: prec[7:0] (8 low bits of precision)
-//
-// Together bytes 0–1 carry 13 meaningful bits: prec_high(5), mode(3),
-// acc(2), form(2), neg(1) packed into the 16-bit word alongside the low
-// precision byte. If form is finite (form==1), bytes 2–5 are a big-endian
-// int32 exponent followed by the mantissa words in big-endian order.
-//
-// Decoding is delegated to big.Float.GobDecode to avoid reimplementing the
-// full wire format; the result is returned as a fixed-point decimal string.
-func decodeBigFloat(data []byte) (any, error) {
-	var f big.Float
-	if err := f.GobDecode(data); err != nil {
-		return nil, fmt.Errorf("math/big.Float: %w", err)
+// — math/big.Int and math/big.Rat ————————————————————————————————————————————
+
+// parseBigInt parses a canonical math/big.Int blob: a byte holding the format
+// version (1) shifted left once with the sign in bit 0, then the magnitude,
+// big-endian with no leading zero byte. Zero is the version byte alone; the
+// encoder never marks zero negative.
+func parseBigInt(raw []byte) (neg bool, abs []byte, err error) {
+	if len(raw) == 0 {
+		return false, nil, errors.New("empty blob")
 	}
-	// Text('f', -1) materializes every digit down to the units place — about
-	// |exp|/3.3 characters — and the exponent comes off the wire, so a hostile
-	// blob could demand a multi-hundred-megabyte string. Fall back to
-	// scientific notation outside a generous magnitude range.
-	if exp := f.MantExp(nil); exp > 1<<16 || exp < -(1<<16) {
-		return f.Text('g', -1), nil
+	if raw[0]>>1 != 1 {
+		return false, nil, fmt.Errorf("unsupported version byte %#02x", raw[0])
 	}
-	return f.Text('f', -1), nil
+	neg, abs = raw[0]&1 == 1, raw[1:]
+	switch {
+	case len(abs) == 0 && neg:
+		return false, nil, errors.New("negative zero")
+	case len(abs) > 0 && abs[0] == 0:
+		return false, nil, errors.New("leading zero byte in magnitude")
+	}
+	return neg, abs, nil
 }
 
-// maxDecimalExp bounds the exponent accepted from a decimal.Decimal blob.
-// The exponent contributes |exp| zero characters to the rendered string, so
-// an unchecked hostile value could demand gigabytes (or, at math.MinInt32,
-// overflow negation and panic). Real exponents are tiny.
-const maxDecimalExp = 10000
-
-// decodeShopspringDecimal decodes a shopspring/decimal.Decimal binary blob.
-//
-// Wire format: the first 4 bytes are a big-endian int32 exponent, followed
-// by a math/big.Int encoded in the same format as decodeBigInt (sign/version
-// byte + big-endian absolute value). The decimal value is intValue × 10^exp.
-// GobEncode and MarshalBinary share this layout.
-func decodeShopspringDecimal(data []byte) (any, error) {
-	if len(data) < 4 {
-		return nil, fmt.Errorf("decimal.Decimal: too short: %d bytes", len(data))
-	}
-	exp := int32(binary.BigEndian.Uint32(data[:4]))
-	if exp > maxDecimalExp || exp < -maxDecimalExp {
-		return nil, fmt.Errorf("decimal.Decimal: exponent %d out of range", exp)
-	}
-
-	v, err := decodeBigInt(data[4:])
+// renderBigInt renders a math/big.Int blob as big.Int.String does.
+func renderBigInt(raw []byte, _ string) (string, error) {
+	neg, abs, err := parseBigInt(raw)
 	if err != nil {
-		return nil, fmt.Errorf("decimal.Decimal: %w", err)
+		return "", err
 	}
-	s := v.(string)
+	return formatMagnitude(neg, abs), nil
+}
 
-	if s == "0" {
+// compareBigInt orders math/big.Int blobs numerically.
+func compareBigInt(a, b []byte) (int, error) {
+	na, aa, err := parseBigInt(a)
+	if err != nil {
+		return 0, err
+	}
+	nb, ab, err := parseBigInt(b)
+	if err != nil {
+		return 0, err
+	}
+	sa, sb := magnitudeSign(na, aa), magnitudeSign(nb, ab)
+	if sa != sb {
+		return cmp.Compare(sa, sb), nil
+	}
+	return sa * compareMagnitudes(aa, ab), nil
+}
+
+// ratBlob is a parsed math/big.Rat blob. An empty den means 1.
+type ratBlob struct {
+	neg      bool
+	num, den []byte
+}
+
+// parseBigRat parses a canonical math/big.Rat blob: the big.Int version and
+// sign byte (the sign is the numerator's), a big-endian uint32 numerator
+// length, the numerator magnitude, then the denominator magnitude. A big.Rat
+// is always in lowest terms; its denominator is 1 for an integer, or absent
+// for the zero value.
+func parseBigRat(raw []byte) (ratBlob, error) {
+	if len(raw) < 5 {
+		return ratBlob{}, fmt.Errorf("length %d, want at least 5", len(raw))
+	}
+	if raw[0]>>1 != 1 {
+		return ratBlob{}, fmt.Errorf("unsupported version byte %#02x", raw[0])
+	}
+	n := binary.BigEndian.Uint32(raw[1:5])
+	if uint64(n) > uint64(len(raw)-5) {
+		return ratBlob{}, fmt.Errorf("numerator length %d exceeds the %d bytes left", n, len(raw)-5)
+	}
+	r := ratBlob{neg: raw[0]&1 == 1, num: raw[5 : 5+n], den: raw[5+n:]}
+	oneDen := len(r.den) == 1 && r.den[0] == 1
+	switch {
+	case len(r.num) > 0 && r.num[0] == 0:
+		return ratBlob{}, errors.New("leading zero byte in numerator")
+	case len(r.den) > 0 && r.den[0] == 0:
+		return ratBlob{}, errors.New("leading zero byte in denominator")
+	case len(r.num) == 0 && r.neg:
+		return ratBlob{}, errors.New("negative zero")
+	case len(r.num) == 0 && len(r.den) > 0 && !oneDen:
+		return ratBlob{}, errors.New("zero with a denominator other than 1")
+	case len(r.den) > 0 && !oneDen && !coprime(r.num, r.den):
+		return ratBlob{}, errors.New("not in lowest terms")
+	}
+	return r, nil
+}
+
+// coprime reports whether two magnitudes have no common factor. Past the
+// rendering budget the check costs too much and is skipped.
+func coprime(a, b []byte) bool {
+	if bitLen(a) > maxExactBits || bitLen(b) > maxExactBits {
+		return true
+	}
+	x, y := new(big.Int).SetBytes(a), new(big.Int).SetBytes(b)
+	return x.GCD(nil, nil, x, y).IsInt64() && x.Int64() == 1
+}
+
+// renderBigRat renders a math/big.Rat blob as big.Rat.RatString does.
+func renderBigRat(raw []byte, _ string) (string, error) {
+	r, err := parseBigRat(raw)
+	if err != nil {
+		return "", err
+	}
+	s := formatMagnitude(r.neg, r.num)
+	if len(r.den) == 0 || (len(r.den) == 1 && r.den[0] == 1) {
+		return s, nil
+	}
+	return s + "/" + formatMagnitude(false, r.den), nil
+}
+
+// compareBigRat orders math/big.Rat blobs numerically.
+func compareBigRat(a, b []byte) (int, error) {
+	x, err := parseBigRat(a)
+	if err != nil {
+		return 0, err
+	}
+	y, err := parseBigRat(b)
+	if err != nil {
+		return 0, err
+	}
+	sx, sy := magnitudeSign(x.neg, x.num), magnitudeSign(y.neg, y.num)
+	if sx != sy {
+		return cmp.Compare(sx, sy), nil
+	}
+	c := 0
+	if sx != 0 {
+		c = sx * compareFractions(x.num, x.den, y.num, y.den)
+	}
+	// Equal values: an integer with and without its denominator of 1.
+	return cmp.Or(c, bytes.Compare(a, b)), nil
+}
+
+// compareFractions compares the positive fractions an/ad and bn/bd, where
+// an empty denominator means 1.
+func compareFractions(an, ad, bn, bd []byte) int {
+	// log2(an/ad) lies strictly within 1 of bitLen(an)-bitLen(ad), so
+	// estimates 2 or more apart decide without multiplying.
+	ea, eb := bitLen(an)-bitLen(ad), bitLen(bn)-bitLen(bd)
+	if ea-eb >= 2 {
+		return 1
+	}
+	if eb-ea >= 2 {
+		return -1
+	}
+	x := new(big.Int).SetBytes(an)
+	y := new(big.Int).SetBytes(bn)
+	if len(bd) > 0 {
+		x.Mul(x, new(big.Int).SetBytes(bd))
+	}
+	if len(ad) > 0 {
+		y.Mul(y, new(big.Int).SetBytes(ad))
+	}
+	return x.Cmp(y)
+}
+
+// — math/big.Float ———————————————————————————————————————————————————————————
+
+// parseBigFloat validates a math/big.Float blob and decodes it with
+// big.Float.GobDecode. The layout is:
+//
+//	version(1) | mode(3 bits) acc(2) form(2) neg(1) | prec(4, uint32)
+//	[| exp(4, int32) | mantissa]
+//
+// all big-endian; the exponent and mantissa are present only for a finite
+// nonzero value (form 1). The mantissa is whole 64-bit words, most
+// significant first, normalized so its top bit is set, and no longer than
+// the precision needs.
+func parseBigFloat(raw []byte) (*big.Float, error) {
+	if len(raw) < 6 {
+		return nil, fmt.Errorf("length %d, want at least 6", len(raw))
+	}
+	if raw[0] != 1 {
+		return nil, fmt.Errorf("unsupported version %d", raw[0])
+	}
+	flags := raw[1]
+	if mode := flags >> 5; mode > byte(big.ToPositiveInf) {
+		return nil, fmt.Errorf("invalid rounding mode %d", mode)
+	}
+	if acc := (flags >> 3) & 3; acc > 2 {
+		return nil, fmt.Errorf("invalid accuracy %d", acc)
+	}
+	prec := binary.BigEndian.Uint32(raw[2:6])
+	switch form := (flags >> 1) & 3; form {
+	case 0, 2: // zero, infinity
+		if len(raw) != 6 {
+			return nil, fmt.Errorf("%d bytes after a zero or infinite value", len(raw)-6)
+		}
+	case 1: // finite
+		m := len(raw) - 10
+		switch {
+		case m < 8 || m%8 != 0:
+			return nil, fmt.Errorf("mantissa of %d bytes, want a positive multiple of 8", max(m, 0))
+		case raw[10]&0x80 == 0:
+			return nil, errors.New("mantissa not normalized")
+		case prec == 0:
+			return nil, errors.New("finite value with zero precision")
+		case uint64(m/8) > (uint64(prec)+63)/64:
+			return nil, fmt.Errorf("mantissa of %d words exceeds precision %d", m/8, prec)
+		}
+	default:
+		return nil, fmt.Errorf("invalid form %d", form)
+	}
+	f := new(big.Float)
+	if err := f.GobDecode(raw); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+// renderBigFloat renders a math/big.Float blob. Within the budget it renders
+// as Text('f', -1) does: fixed-point, with the fewest digits that identify
+// the value at its precision. Past it, it renders the exact value in
+// hexadecimal as Text('x', -1) does, or, for a mantissa beyond maxExactBits,
+// rounded to 16 hex digits and prefixed with "~".
+func renderBigFloat(raw []byte, _ string) (string, error) {
+	f, err := parseBigFloat(raw)
+	if err != nil {
+		return "", err
+	}
+	if f.IsInf() || f.Sign() == 0 {
+		return f.Text('f', -1), nil
+	}
+	exp := f.MantExp(nil)
+	words := (len(raw) - 10) / 8
+	precLimit := min(maxFloatPrec, max(minFloatPrec, 64*words))
+	switch {
+	case exp >= -maxFloatExp && exp <= maxFloatExp && f.Prec() <= uint(precLimit):
+		return f.Text('f', -1), nil
+	case f.MinPrec() <= maxExactBits:
+		return f.Text('x', -1), nil
+	}
+	return "~" + f.Text('x', 2*boundedHexBytes), nil
+}
+
+// compareBigFloat orders math/big.Float blobs numerically, with -0 before +0.
+func compareBigFloat(a, b []byte) (int, error) {
+	x, err := parseBigFloat(a)
+	if err != nil {
+		return 0, err
+	}
+	y, err := parseBigFloat(b)
+	if err != nil {
+		return 0, err
+	}
+	c := x.Cmp(y)
+	if c == 0 && x.Signbit() != y.Signbit() {
+		c = 1
+		if x.Signbit() {
+			c = -1
+		}
+	}
+	// Equal values: the same number at different precisions or modes.
+	return cmp.Or(c, bytes.Compare(a, b)), nil
+}
+
+// — shopspring/decimal.Decimal ———————————————————————————————————————————————
+
+// decimalBlob is a parsed decimal.Decimal blob: coefficient × 10^exp.
+type decimalBlob struct {
+	exp int32
+	neg bool
+	abs []byte
+}
+
+// parseDecimal parses a shopspring/decimal.Decimal blob, which GobEncode and
+// MarshalBinary share: a big-endian int32 exponent, then the coefficient as
+// a canonical math/big.Int blob. The zero Decimal{}, whose coefficient is
+// nil, encodes as four zero bytes.
+func parseDecimal(raw []byte) (decimalBlob, error) {
+	if len(raw) < 4 {
+		return decimalBlob{}, fmt.Errorf("length %d, want at least 4", len(raw))
+	}
+	d := decimalBlob{exp: int32(binary.BigEndian.Uint32(raw))}
+	if len(raw) == 4 {
+		if d.exp != 0 {
+			return decimalBlob{}, fmt.Errorf("exponent %d without a coefficient", d.exp)
+		}
+		return d, nil
+	}
+	neg, abs, err := parseBigInt(raw[4:])
+	if err != nil {
+		return decimalBlob{}, fmt.Errorf("coefficient: %w", err)
+	}
+	d.neg, d.abs = neg, abs
+	return d, nil
+}
+
+// plausibleDecimal limits guesses to exponents within ±2^24; real ones are
+// tiny.
+func plausibleDecimal(raw []byte) bool { return len(raw) > 0 && (raw[0] == 0 || raw[0] == 0xFF) }
+
+// renderDecimal renders a decimal.Decimal blob as decimal.Decimal.String
+// does: plain notation with trailing fractional zeros removed. A decimal
+// beyond the budget renders exactly as coefficient "e" exponent instead, such
+// as "1e10001", with the coefficient's trailing zeros moved into the
+// exponent when it is negative.
+func renderDecimal(raw []byte, _ string) (string, error) {
+	d, err := parseDecimal(raw)
+	if err != nil {
+		return "", err
+	}
+	if len(d.abs) == 0 {
 		return "0", nil
 	}
-
-	if exp >= 0 {
-		return s + strings.Repeat("0", int(exp)), nil
+	sign := ""
+	if d.neg {
+		sign = "-"
 	}
-
-	neg := false
-	digits := s
-	if s[0] == '-' {
-		neg = true
-		digits = s[1:]
+	if bitLen(d.abs) > maxExactBits {
+		return formatMagnitude(d.neg, d.abs) + "e" + strconv.Itoa(int(d.exp)), nil
 	}
-
-	e := int(-exp)
-	var result string
-	if e >= len(digits) {
-		result = "0." + strings.Repeat("0", e-len(digits)) + digits
-	} else {
-		result = digits[:len(digits)-e] + "." + digits[len(digits)-e:]
+	digits := new(big.Int).SetBytes(d.abs).String()
+	exp := int(d.exp)
+	if exp < 0 {
+		trimmed := strings.TrimRight(digits, "0")
+		exp += len(digits) - len(trimmed)
+		digits = trimmed
 	}
-
-	if neg {
-		return "-" + result, nil
+	switch {
+	case exp > maxDecimalExp || exp < -maxDecimalExp:
+		return sign + digits + "e" + strconv.Itoa(exp), nil
+	case exp >= 0:
+		return sign + digits + strings.Repeat("0", exp), nil
+	case len(digits) > -exp:
+		point := len(digits) + exp
+		return sign + digits[:point] + "." + digits[point:], nil
 	}
-	return result, nil
+	return sign + "0." + strings.Repeat("0", -exp-len(digits)) + digits, nil
 }
 
-// decodeNetipAddr decodes a net/netip.Addr BinaryMarshaler blob.
-//
-// The wire format is the stdlib's MarshalBinary output: 4 bytes for IPv4, 16
-// bytes for IPv6, or 16 bytes plus a zone identifier for IPv6 with zone.
-// Decoding is delegated to netip.Addr.UnmarshalBinary so we track the stdlib
-// exactly; the decoded value is the canonical string form. The netip type
-// itself never enters OpaqueValue.Decoded — only its string.
-func decodeNetipAddr(data []byte) (any, error) {
+// compareDecimal orders decimal.Decimal blobs numerically.
+func compareDecimal(a, b []byte) (int, error) {
+	x, err := parseDecimal(a)
+	if err != nil {
+		return 0, err
+	}
+	y, err := parseDecimal(b)
+	if err != nil {
+		return 0, err
+	}
+	sx, sy := magnitudeSign(x.neg, x.abs), magnitudeSign(y.neg, y.abs)
+	if sx != sy {
+		return cmp.Compare(sx, sy), nil
+	}
+	c := 0
+	if sx != 0 {
+		c = sx * compareScaled(x.abs, int64(x.exp), y.abs, int64(y.exp))
+	}
+	// Equal values: the same number at different scales, such as 1.5 and 1.50.
+	return cmp.Or(c, bytes.Compare(a, b)), nil
+}
+
+// compareScaled compares the positive values a×10^ea and b×10^eb.
+func compareScaled(a []byte, ea int64, b []byte, eb int64) int {
+	// log10(a×10^ea) lies in [(bits-1)·log10(2)+ea, bits·log10(2)+ea).
+	// Ranges more than one apart decide without exact arithmetic, and
+	// otherwise the exponents differ by little more than the coefficients'
+	// digit counts, so scaling one coefficient costs no more than the input.
+	const log10of2 = 0.30102999566398120
+	la, lb := float64(bitLen(a)), float64(bitLen(b))
+	loA, hiA := (la-1)*log10of2+float64(ea), la*log10of2+float64(ea)
+	loB, hiB := (lb-1)*log10of2+float64(eb), lb*log10of2+float64(eb)
+	switch {
+	case hiA+1 < loB:
+		return -1
+	case hiB+1 < loA:
+		return 1
+	}
+	x, y := new(big.Int).SetBytes(a), new(big.Int).SetBytes(b)
+	ten := big.NewInt(10)
+	if d := ea - eb; d > 0 {
+		x.Mul(x, new(big.Int).Exp(ten, big.NewInt(d), nil))
+	} else if d < 0 {
+		y.Mul(y, new(big.Int).Exp(ten, big.NewInt(-d), nil))
+	}
+	return x.Cmp(y)
+}
+
+// — UUID ————————————————————————————————————————————————————————————————————
+
+// renderUUID renders a 16-byte UUID blob, the MarshalBinary output of
+// github.com/google/uuid and github.com/gofrs/uuid, in the canonical
+// 8-4-4-4-12 hexadecimal form.
+func renderUUID(raw []byte, _ string) (string, error) {
+	if len(raw) != 16 {
+		return "", fmt.Errorf("length %d, want 16", len(raw))
+	}
+	var buf [36]byte
+	hex.Encode(buf[0:8], raw[0:4])
+	hex.Encode(buf[9:13], raw[4:6])
+	hex.Encode(buf[14:18], raw[6:8])
+	hex.Encode(buf[19:23], raw[8:10])
+	hex.Encode(buf[24:], raw[10:])
+	buf[8], buf[13], buf[18], buf[23] = '-', '-', '-', '-'
+	return string(buf[:]), nil
+}
+
+// — net/netip ———————————————————————————————————————————————————————————————
+
+// The netip decoders delegate to the stdlib's UnmarshalBinary to track its
+// format exactly, after rejecting the lengths no valid value has (the zero
+// Addr, for one, marshals to nothing); only the String form enters the AST.
+
+// renderAddr renders a netip.Addr blob: 4 bytes for IPv4, 16 for IPv6, then
+// any IPv6 zone.
+func renderAddr(raw []byte, _ string) (string, error) {
+	if len(raw) != 4 && len(raw) < 16 {
+		return "", fmt.Errorf("length %d, want 4, 16 or more", len(raw))
+	}
 	var a netip.Addr
-	if err := a.UnmarshalBinary(data); err != nil {
-		return nil, fmt.Errorf("netip.Addr: %w", err)
+	if err := a.UnmarshalBinary(raw); err != nil {
+		return "", err
 	}
 	return a.String(), nil
 }
 
-// decodeNetipPrefix decodes a net/netip.Prefix BinaryMarshaler blob.
-// Delegates to netip.Prefix.UnmarshalBinary; the decoded value is the
-// canonical string form (e.g. "10.0.0.0/24").
-func decodeNetipPrefix(data []byte) (any, error) {
+// renderPrefix renders a netip.Prefix blob: the address without its zone,
+// then one byte of prefix length.
+func renderPrefix(raw []byte, _ string) (string, error) {
+	if len(raw) != 5 && len(raw) != 17 {
+		return "", fmt.Errorf("length %d, want 5 or 17", len(raw))
+	}
 	var p netip.Prefix
-	if err := p.UnmarshalBinary(data); err != nil {
-		return nil, fmt.Errorf("netip.Prefix: %w", err)
+	if err := p.UnmarshalBinary(raw); err != nil {
+		return "", err
+	}
+	if !p.IsValid() {
+		return "", fmt.Errorf("prefix length %d out of range", raw[len(raw)-1])
 	}
 	return p.String(), nil
 }
 
-// decodeNetipAddrPort decodes a net/netip.AddrPort BinaryMarshaler blob.
-// Delegates to netip.AddrPort.UnmarshalBinary; the decoded value is the
-// canonical string form (e.g. "1.2.3.4:80", "[fe80::1]:8080").
-func decodeNetipAddrPort(data []byte) (any, error) {
+// renderAddrPort renders a netip.AddrPort blob: the address, then a 2-byte
+// little-endian port.
+func renderAddrPort(raw []byte, _ string) (string, error) {
+	if len(raw) != 6 && len(raw) < 18 {
+		return "", fmt.Errorf("length %d, want 6, 18 or more", len(raw))
+	}
 	var ap netip.AddrPort
-	if err := ap.UnmarshalBinary(data); err != nil {
-		return nil, fmt.Errorf("netip.AddrPort: %w", err)
+	if err := ap.UnmarshalBinary(raw); err != nil {
+		return "", err
 	}
 	return ap.String(), nil
-}
-
-// decodeUUID decodes a UUID BinaryMarshaler blob (16 raw bytes, RFC 4122 layout).
-// Applies to github.com/google/uuid and github.com/gofrs/uuid.
-func decodeUUID(data []byte) (any, error) {
-	if len(data) != 16 {
-		return nil, fmt.Errorf("uuid.UUID: expected 16 bytes, got %d", len(data))
-	}
-	h := hex.EncodeToString(data)
-	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32], nil
-}
-
-// bigEndianToDecimal converts a big-endian unsigned integer (as bytes) to a
-// decimal string. Delegates to math/big, whose conversion is sub-quadratic —
-// blob length is attacker-controlled, so a hand-rolled O(n²) division loop
-// would be a CPU DoS on large inputs.
-func bigEndianToDecimal(b []byte) string {
-	if len(b) == 0 {
-		return "0"
-	}
-	return new(big.Int).SetBytes(b).String()
 }

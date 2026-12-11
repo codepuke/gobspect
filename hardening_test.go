@@ -345,27 +345,22 @@ func TestHostile_TrailingBytesAfterValue(t *testing.T) {
 	assert.Contains(t, err.Error(), "trailing")
 }
 
-// TestHostile_OpaqueDecoderPanicContained registers an anonymous decoder that
+// TestHostile_OpaqueDecoderPanicContained registers an unnamed decoder that
 // panics and confirms the stream still decodes (the value falls back to raw
-// bytes) instead of the panic escaping to the caller. A directly-encoded
-// GobEncoder has an empty wire type name, so it is routed to the anonymous
-// decoder list.
+// bytes, with the panic in DecodeErr) instead of the panic escaping to the
+// caller. A directly-encoded pointer-receiver GobEncoder has an empty wire
+// type name, so it is routed to the unnamed decoders.
 func TestHostile_OpaqueDecoderPanicContained(t *testing.T) {
-	ins := New()
-	ins.RegisterUnnamedDecoder(func([]byte) (any, error) { panic("boom") })
+	ins := New(WithUnnamedDecoder(func(OpaqueInfo, []byte) (any, error) { panic("boom") }))
 
 	var buf bytes.Buffer
 	require.NoError(t, gob.NewEncoder(&buf).Encode(&namedGobEncoder{payload: "data"}))
 	vals, err := ins.Stream(&buf).Collect()
 	require.NoError(t, err, "a panicking decoder must not escape as an error/panic")
 	require.Len(t, vals, 1)
-}
-
-// TestSafeDecode_RecoversPanic is a focused unit test on the recover wrapper.
-func TestSafeDecode_RecoversPanic(t *testing.T) {
-	_, err := safeDecode(func([]byte) (any, error) { panic("kaboom") }, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "panicked")
+	ov, ok := vals[0].(OpaqueValue)
+	require.True(t, ok)
+	assert.Contains(t, ov.DecodeErr, "panicked")
 }
 
 // — small gob wire-construction helpers ————————————————————————————————————

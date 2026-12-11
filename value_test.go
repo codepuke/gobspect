@@ -311,14 +311,13 @@ func TestDecode_TextMarshaler(t *testing.T) {
 }
 
 func TestDecode_OpaqueWithRegisteredDecoder(t *testing.T) {
-	// When a GobEncoder is encoded directly (not via interface), gob sends an
-	// empty CommonType.Name in the wireType. The OpaqueValue.TypeName is therefore
-	// ""; register an unnamed decoder to handle these opaques.
+	// gobEncoderType's GobEncode has a pointer receiver, so gob sends an empty
+	// CommonType.Name for it: the OpaqueValue.TypeName is "", and an unnamed
+	// decoder handles it.
 	buf := gobEncode(t, &gobEncoderType{S: "decoded"})
-	ins := gobspect.New()
-	ins.RegisterUnnamedDecoder(func(data []byte) (any, error) {
+	ins := gobspect.New(gobspect.WithUnnamedDecoder(func(_ gobspect.OpaqueInfo, data []byte) (any, error) {
 		return "got:" + string(data), nil
-	})
+	}))
 	vals, err := ins.Stream(buf).Collect()
 	require.NoError(t, err)
 	require.Len(t, vals, 1)
