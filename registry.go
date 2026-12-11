@@ -36,13 +36,15 @@ type OpaqueInfo struct {
 // It should validate raw and return an error for bytes it does not
 // recognize, so that decoding falls through to the next candidate. Returning
 // (nil, nil) declines the blob the same way, without an error. A decoder must
-// not retain raw, must not panic (a panic is recovered and treated as an
-// error) and must be safe for concurrent use.
+// not retain raw, must not panic and must be safe for concurrent use. A
+// panic, in the decoder or in the Error or String method of what it
+// returns, is recovered and treated as an error.
 //
 // The result is stored in [OpaqueValue.Decoded], which holds only strings,
-// bools and values of the predeclared integer and float types. A value of a
-// defined type with one of those underlying types is converted to it, and
-// any other value is stored as its fmt.Sprint text.
+// bools and values of the predeclared integer and float types. A pointer is
+// followed to the value it points to. A value of a defined type with one of
+// those underlying types is converted to it, and any other value is stored
+// as its fmt.Sprint text.
 type DecoderFunc func(info OpaqueInfo, raw []byte) (any, error)
 
 // WithDecoder registers fn for opaque blobs whose type is named name: either
@@ -59,10 +61,10 @@ type DecoderFunc func(info OpaqueInfo, raw []byte) (any, error)
 //     wire name;
 //  2. for a blob with an empty wire name, the caller's unnamed decoders, in
 //     the order given;
-//  3. unless [WithoutBuiltins] is given, the built-in decoders: the one for
-//     the interface name, then the one for the wire name, then, when no
-//     name identifies the type, every built-in whose format the blob's
-//     content matches.
+//  3. unless [WithoutBuiltins] is given, the built-in decoders: when the
+//     interface name is a built-in type's, that built-in alone; otherwise
+//     the one for the wire name; otherwise, for a blob with no wire name,
+//     every built-in whose format the blob's content matches, as a guess.
 //
 // The caller's decoders therefore take precedence over the built-ins, and a
 // caller's decoder that fails leaves the blob to the built-ins.
@@ -126,14 +128,14 @@ func (ins *Inspector) decodeOpaque(ov *OpaqueValue, iface string) {
 	// built-ins tried only by sniffing are not kept: a blob of a type
 	// nothing knows fails every sniffer, and those errors say nothing.
 	try := func(by string, guessed bool, decode func() (any, error)) bool {
-		v, err := safeDecode(decode)
-		if err != nil {
+		v, errText := runDecoder(decode)
+		if errText != "" {
 			if !guessed {
-				lastErr = by + ": " + err.Error()
+				lastErr = by + ": " + errText
 			}
 			return false
 		}
-		if v = normalizeDecoded(v); v == nil {
+		if v == nil {
 			return false
 		}
 		ov.Decoded, ov.DecodedBy, ov.Guessed, ov.DecodeErr = v, by, guessed, ""
@@ -186,89 +188,173 @@ type candidate struct {
 }
 
 // builtinCandidates returns the built-ins to try for a blob, in order, each
-// at most once and each only for the encoding its type uses:
+// only for the encoding its type uses:
 //
-//  1. the built-in for the interface name;
-//  2. the built-in for the bare wire name, unless the interface name is a
-//     qualified form of the wire name for some other type, such as
-//     "myapp.Addr" for "Addr", which shows the bare name is a collision;
-//  3. when the wire name is empty and no interface name identifies a type
-//     other than a built-in, every sniffable built-in, as a guess.
+//  1. When the interface name is one of a built-in's gob.Register names,
+//     that built-in alone. The name is reliable, so if the built-in rejects
+//     the blob, no other built-in gets it.
+//  2. Otherwise, the built-in for the bare wire name, unless the interface
+//     name is a qualified form of the wire name for some other type, such
+//     as "myapp.Addr" for "Addr", which shows the bare name is a collision.
+//  3. Otherwise, when the wire name is empty, every sniffable built-in, as a
+//     guess. An interface name no built-in has does not prevent this: the
+//     blob is guessed as it would be in a pointer field.
 func builtinCandidates(info OpaqueInfo) []candidate {
-	var out []candidate
-	add := func(b *builtin, guessed bool) {
-		if b == nil || b.encoding != info.Encoding {
-			return
+	if b := builtinsByIface[info.InterfaceName]; info.InterfaceName != "" && b != nil {
+		if b.encoding != info.Encoding {
+			return nil
 		}
-		for _, c := range out {
-			if c.b == b {
-				return
-			}
+		return []candidate{{b, false}}
+	}
+	if info.WireName != "" {
+		b := builtinsByWire[info.WireName]
+		if b == nil || b.encoding != info.Encoding || strings.HasSuffix(info.InterfaceName, "."+info.WireName) {
+			return nil
 		}
-		out = append(out, candidate{b, guessed})
+		return []candidate{{b, false}}
 	}
-	ifaceBuiltin := builtinsByIface[info.InterfaceName]
-	if info.InterfaceName != "" {
-		add(ifaceBuiltin, false)
-	}
-	collision := info.InterfaceName != "" && ifaceBuiltin == nil &&
-		strings.HasSuffix(info.InterfaceName, "."+info.WireName)
-	if info.WireName != "" && !collision {
-		add(builtinsByWire[info.WireName], false)
-	}
-	if info.WireName == "" && (info.InterfaceName == "" || ifaceBuiltin != nil) {
-		for _, b := range builtins {
-			if b.sniff {
-				add(b, true)
-			}
-		}
-	}
-	return out
+	return sniffers[info.Encoding]
 }
 
-// safeDecode runs an opaque decoder, converting a panic into an error.
-// Wire-supplied names route blobs to decoders, so a hostile stream can feed
-// any decoder arbitrary bytes; a decoder tripping over such input must
-// degrade to raw-bytes display, not take the process down.
-func safeDecode(decode func() (any, error)) (decoded any, err error) {
+// sniffers holds, for each encoding, the built-ins that may be guessed from
+// a blob's content, in the order builtins lists them. It never changes.
+var sniffers = func() map[OpaqueEncoding][]candidate {
+	m := make(map[OpaqueEncoding][]candidate)
+	for _, b := range builtins {
+		if b.sniff {
+			m[b.encoding] = append(m[b.encoding], candidate{b, true})
+		}
+	}
+	return m
+}()
+
+// runDecoder runs an opaque decoder and normalizes what it returns. It
+// returns the normalized value, or the text of the error the decoder
+// returned or of the panic it raised. A decoder sees bytes a hostile stream
+// chose, and a caller's decoder is code gobspect does not control, so
+// nothing it does may escape: neither a panic in the decoder, nor one in the
+// Error method of the error it returns or in the formatting of its result,
+// nor one in formatting the panic value itself.
+func runDecoder(decode func() (any, error)) (v any, errText string) {
 	defer func() {
 		if p := recover(); p != nil {
-			err = fmt.Errorf("decoder panicked: %v", p)
+			v, errText = nil, "decoder panicked: "+panicText(p)
 		}
 	}()
-	return decode()
+	v, err := decode()
+	if err != nil {
+		return nil, err.Error()
+	}
+	if v, err = normalizeDecoded(v); err != nil {
+		return nil, err.Error()
+	}
+	return v, ""
 }
+
+// panicText describes a recovered panic value. fmt recovers a panic in the
+// value's Error or String method, but not a second panic while it formats
+// the first one's value, so that is recovered here.
+func panicText(p any) (s string) {
+	defer func() {
+		if recover() != nil {
+			s = fmt.Sprintf("a %T value whose formatting panics", p)
+		}
+	}()
+	return fmt.Sprint(p)
+}
+
+// maxPointerHops bounds how many pointers normalizeDecoded follows, so that
+// a pointer cycle (type P *P) ends.
+const maxPointerHops = 64
 
 // normalizeDecoded enforces the rule that Decoded holds only strings, bools
 // and predeclared integer and float values, so the AST never carries a type
-// its reader would have to import. A value of a defined type with one of
-// those underlying kinds is converted to the predeclared type; any other
-// value becomes its fmt.Sprint text. A nil value, including a nil pointer,
-// map or slice, comes back nil.
-func normalizeDecoded(v any) any {
+// its reader would have to import, nor a pointer whose address would make
+// the output differ from run to run. Pointers are followed to what they
+// point to. A value with a string, bool, integer or float underlying type
+// is converted to the predeclared type (int64, uint64 or float64 for the
+// numbers, unless it already has a predeclared type); any other value
+// becomes its fmt.Sprint text, taken through the last pointer, if any, so
+// that a *big.Int formats with its String method. A nil value, including a
+// nil pointer, map or slice, comes back nil.
+//
+// It never panics: a panic while formatting v becomes the error.
+func normalizeDecoded(v any) (any, error) {
+	if x, ok := predeclared(v); ok {
+		return x, nil
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Pointer {
+		for hops := 0; rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface; hops++ {
+			if rv.IsNil() {
+				return nil, nil
+			}
+			if hops == maxPointerHops {
+				return nil, fmt.Errorf("more than %d pointers to follow in a %T", maxPointerHops, v)
+			}
+			// The text of a value is taken through the pointer to it, where
+			// its pointer-receiver methods are, and the text of an
+			// interface's value from the value itself.
+			ptr := rv.Kind() == reflect.Pointer
+			if ptr {
+				v = rv.Interface()
+			}
+			rv = rv.Elem()
+			if !ptr {
+				v = rv.Interface()
+			}
+		}
+		if x, ok := predeclared(rv.Interface()); ok {
+			return x, nil
+		}
+	}
+	switch rv.Kind() {
+	case reflect.String:
+		return rv.String(), nil
+	case reflect.Bool:
+		return rv.Bool(), nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return rv.Int(), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return rv.Uint(), nil
+	case reflect.Float32, reflect.Float64:
+		return rv.Float(), nil
+	case reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		if rv.IsNil() {
+			return nil, nil
+		}
+	}
+	return sprint(v)
+}
+
+// predeclared returns v and true if v is nil or of a type Decoded may hold.
+func predeclared(v any) (any, bool) {
 	switch v.(type) {
 	case nil, string, bool,
 		int, int8, int16, int32, int64,
 		uint, uint8, uint16, uint32, uint64, uintptr,
 		float32, float64:
-		return v
+		return v, true
 	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.String:
-		return rv.String()
-	case reflect.Bool:
-		return rv.Bool()
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return rv.Int()
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return rv.Uint()
-	case reflect.Float32, reflect.Float64:
-		return rv.Float()
-	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
-		if rv.IsNil() {
-			return nil
+	return nil, false
+}
+
+// sprint returns fmt.Sprint(v), or an error if formatting v panics. fmt
+// turns a panic in a method of a value it formats into text, so v's own
+// Error or String method is called here, where its panic is an error
+// instead, as fmt.Sprint would call it.
+func sprint(v any) (s string, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			s, err = "", fmt.Errorf("formatting a %T panicked: %s", v, panicText(p))
 		}
+	}()
+	switch x := v.(type) {
+	case fmt.Formatter:
+	case error:
+		return x.Error(), nil
+	case fmt.Stringer:
+		return x.String(), nil
 	}
-	return fmt.Sprint(v)
+	return fmt.Sprint(v), nil
 }

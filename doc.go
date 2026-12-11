@@ -77,7 +77,8 @@
 //   - time.Time
 //   - math/big.Int, math/big.Rat and math/big.Float
 //   - github.com/shopspring/decimal.Decimal
-//   - UUID types from github.com/google/uuid and github.com/gofrs/uuid
+//   - UUID types from github.com/google/uuid, github.com/gofrs/uuid and
+//     github.com/satori/go.uuid
 //   - net/netip.Addr, Prefix and AddrPort
 //
 // Gob names opaque types unreliably, and never names a pointer, so a

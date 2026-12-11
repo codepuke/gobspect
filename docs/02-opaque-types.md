@@ -41,9 +41,9 @@ So:
 
 1. **Your decoders, by name:** the one registered with `WithDecoder` for the enclosing interface's name, then the one for the wire name.
 2. **Your unnamed decoders,** in the order you gave them, when the wire name is empty.
-3. **The built-in decoder for the interface name,** such as `time.Time` or `*big.Int`.
-4. **The built-in decoder for the wire name,** such as `Time` or `Decimal`. This step is skipped when the interface name is a qualified name for some other type that happens to share the bare name: a value registered as `myapp.Addr` arrives with the wire name `Addr`, but it is not a `netip.Addr`.
-5. **Content sniffing,** only when the wire name is empty and no interface name identifies a type that is not a built-in: each built-in whose format can be recognized tries the blob, in this order: `time.Time`, `decimal.Decimal`, `big.Float`, `big.Int`, `big.Rat`, UUID. A decoder found this way is a guess, and is marked as one (`Guessed`).
+3. **The built-in decoder for the interface name,** such as `time.Time`, `*big.Int`, or `github.com/gofrs/uuid.UUID`, whose format the UUID built-in shares. An interface name is reliable, so when it is a built-in type's name, that built-in is the only one tried: if it rejects the blob, `DecodeErr` says why, and no other built-in gets a turn.
+4. **Otherwise, the built-in decoder for the wire name,** such as `Time` or `Decimal`. This step is skipped when the interface name is a qualified name for some other type that happens to share the bare name: a value registered as `myapp.Addr` arrives with the wire name `Addr`, but it is not a `netip.Addr`. A wire name is the only name such a blob has, so if the built-in rejects it, `DecodeErr` says why, and nothing is guessed.
+5. **Otherwise, content sniffing,** when the wire name is empty: each built-in whose format can be recognized tries the blob, in this order: `time.Time`, `decimal.Decimal`, `big.Float`, `big.Int`, `big.Rat`, UUID. A decoder found this way is a guess, and is marked as one (`Guessed`). An interface name that is no built-in type's does not prevent a guess, so an unnamed blob is guessed alike in a pointer field and in an interface: a `*myapp.ID` whose type embeds a `uuid.UUID`, and so marshals as one, is shown as a guessed UUID either way.
 
 A built-in is only tried for the encoding its type uses: a UUID decoder never sees a `GobEncoder` blob, and a `time.Time` decoder never sees a `BinaryMarshaler` blob. Every built-in validates strictly, accepting only bytes the real type's encoder can produce, so a blob it does not recognize falls through to the next candidate. A blob nothing recognizes keeps `Decoded == nil` and is shown as hex.
 
@@ -93,7 +93,7 @@ Each built-in renders exactly what the real type's own `String` (or `Format`, or
 | `math/big.Rat` | `Rat` | gob | `r.RatString()`, e.g. `355/113` or `7` | yes |
 | `math/big.Float` | `Float` | gob | `f.Text('f', -1)`, e.g. `3.141592653589793` | yes |
 | `github.com/shopspring/decimal.Decimal` | `Decimal` | gob | `d.String()`, e.g. `123.45` | yes |
-| `github.com/google/uuid.UUID`, `github.com/gofrs/uuid.UUID` | `UUID` | binary | `550e8400-e29b-41d4-a716-446655440000` | yes |
+| `github.com/google/uuid.UUID`, `github.com/gofrs/uuid.UUID`, `github.com/satori/go.uuid.UUID` | `UUID` | binary | `550e8400-e29b-41d4-a716-446655440000` | yes |
 | `net/netip.Addr` | `Addr` | binary | `a.String()`, e.g. `fe80::1%eth0` | no |
 | `net/netip.Prefix` | `Prefix` | binary | `p.String()`, e.g. `10.0.0.0/24` | no |
 | `net/netip.AddrPort` | `AddrPort` | binary | `ap.String()`, e.g. `[::1]:80` | no |
@@ -155,7 +155,7 @@ The rendering matches `Decimal.String`: plain notation, with trailing zeros afte
 
 ### UUID
 
-`github.com/google/uuid.UUID` and `github.com/gofrs/uuid.UUID` both implement `BinaryMarshaler` with exactly 16 bytes in RFC 4122 order, and both arrive with the wire name `UUID`. Rendered in the standard 8-4-4-4-12 form.
+`github.com/google/uuid.UUID`, `github.com/gofrs/uuid.UUID` (and its `/v5` module) and `github.com/satori/go.uuid.UUID` all implement `BinaryMarshaler` with exactly 16 bytes in RFC 4122 order, and all arrive with the wire name `UUID`. All three packages are named `uuid`, so their pointers share the interface name `*uuid.UUID`. Rendered in the standard 8-4-4-4-12 form.
 
 ### net/netip.Addr, Prefix, AddrPort
 
@@ -193,8 +193,8 @@ A decoder receives an `OpaqueInfo` with the blob's wire name, the name of the in
 The rules a `DecoderFunc` must follow:
 
 - **Validate, and return an error for bytes you do not recognize.** Unnamed decoders see blobs of every unnamed type in the stream, and name-matched ones see whatever a stream claims is that type. An error, or a `(nil, nil)` result, passes the blob on to the next decoder, and finally to the built-ins.
-- **Return a simple value.** `Decoded` holds a string, a bool, or a predeclared integer or float. A value of a defined type with one of those underlying types (a `type Level int`) is converted to it, and anything else (a map, a struct, a `time.Time`) is stored as its `fmt.Sprint` text.
-- **Do not retain `raw`,** do not panic, and be safe for concurrent use. A panic is recovered and treated as an error, so a hostile stream cannot crash the program through your decoder.
+- **Return a simple value.** `Decoded` holds a string, a bool, or a predeclared integer or float. A pointer is followed to the value it points to, so a `*string` is stored as the string, never as an address. A value of a defined type with one of those underlying types (a `type Level int`) is converted to it, and anything else (a map, a struct, a `time.Time`) is stored as its `fmt.Sprint` text, taken through the pointer when you return one, so a `*big.Int` is stored as its `String`.
+- **Do not retain `raw`,** do not panic, and be safe for concurrent use. A panic, in your decoder or in the `Error` or `String` method of what it returns, is recovered and treated as an error, so a hostile stream cannot crash the program through your decoder.
 
 Your decoders run before the built-ins, so a `WithDecoder` under a built-in's name (`time.Time`, `Time`) replaces it for that name, and if your decoder fails, the built-in still gets its turn. A later `WithDecoder` for the same name replaces an earlier one. The order of options does not matter otherwise.
 

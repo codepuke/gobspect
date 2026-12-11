@@ -338,7 +338,12 @@ func (e *jsonEncoder) opaque(v OpaqueValue) {
 // normalizes it, and reports whether it wrote a string as base64 because it
 // was not valid UTF-8.
 func (e *jsonEncoder) decoded(d any) (base64ed bool) {
-	switch d := normalizeDecoded(d).(type) {
+	d, err := normalizeDecoded(d)
+	if err != nil {
+		// Only a hand-built value can hold a Decoded that does not format.
+		d = nil
+	}
+	switch d := d.(type) {
 	case nil:
 		e.buf = append(e.buf, "null"...)
 	case string:

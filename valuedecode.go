@@ -81,7 +81,7 @@ func (d *decoder) decodeNamedValue(typeID int, iface string, c *cursor) (Value, 
 	if d.depth >= d.ins.maxDepth {
 		return nil, fmt.Errorf("value nesting exceeds %d levels", d.ins.maxDepth)
 	}
-	// Nothing below panics (opaque decoders run under safeDecode), so the
+	// Nothing below panics (opaque decoders run under runDecoder), so the
 	// depth is restored without a defer.
 	d.depth++
 	v, err := d.decodeTyped(typeID, iface, c)

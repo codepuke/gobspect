@@ -323,7 +323,7 @@ The following types are decoded automatically when encountered in a stream, each
 | `math/big.Rat` | `GobEncoder` | `numerator/denominator`, or an integer |
 | `math/big.Float` | `GobEncoder` | `Text('f', -1)` |
 | `github.com/shopspring/decimal.Decimal` | `GobEncoder` | `String()`, e.g. `123.45` |
-| `github.com/google/uuid.UUID`, `github.com/gofrs/uuid.UUID` | `BinaryMarshaler` | Standard UUID string |
+| `github.com/google/uuid.UUID`, `github.com/gofrs/uuid.UUID`, `github.com/satori/go.uuid.UUID` | `BinaryMarshaler` | Standard UUID string |
 | `net/netip.Addr`, `Prefix`, `AddrPort` | `BinaryMarshaler` | `String()` |
 | Any `TextMarshaler` (pre-Go 1.26 streams) | `TextMarshaler` | UTF-8 string as-is |
 

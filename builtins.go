@@ -79,11 +79,14 @@ var builtins = []*builtin{
 	},
 	{
 		// Any 16 bytes are a valid UUID, so a sniffed UUID is only a guess:
-		// an IPv6 netip.Addr behind a pointer or a ULID looks the same.
+		// an IPv6 netip.Addr behind a pointer or a ULID looks the same. The
+		// gofrs and satori UUIDs marshal to the same 16 bytes, and all three
+		// packages are named uuid, so their pointers share "*uuid.UUID".
 		name: "github.com/google/uuid.UUID", encoding: EncodingBinary, wireName: "UUID",
-		ifaceNames: []string{"*uuid.UUID", "github.com/gofrs/uuid.UUID", "github.com/gofrs/uuid/v5.UUID"},
-		sniff:      true,
-		render:     renderUUID,
+		ifaceNames: []string{"*uuid.UUID", "github.com/gofrs/uuid.UUID", "github.com/gofrs/uuid/v5.UUID",
+			"github.com/satori/go.uuid.UUID"},
+		sniff:  true,
+		render: renderUUID,
 	},
 	// The netip formats are too generic to sniff: four bytes are an IPv4
 	// address, and many types marshal to four bytes.

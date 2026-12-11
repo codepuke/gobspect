@@ -53,7 +53,7 @@ Types that implement `GobEncoder`, `BinaryMarshaler`, or `TextMarshaler` appear 
 | Type | Rendered as |
 |---|---|
 | `time.Time` | `Format(time.RFC3339Nano)` (customizable via `WithTimeFormat`) |
-| UUID (`google/uuid`, `gofrs/uuid`) | `8-4-4-4-12` hex |
+| UUID (`google/uuid`, `gofrs/uuid`, `satori/go.uuid`) | `8-4-4-4-12` hex |
 | `big.Int` / `big.Rat` | Decimal string; `big.Rat` as `num/den` or an integer |
 | `big.Float` | `Text('f', -1)`, or exact hex past the rendering budget |
 | `shopspring/decimal.Decimal` | `String()`, e.g. `123.45` |
@@ -67,7 +67,7 @@ Types that implement `GobEncoder`, `BinaryMarshaler`, or `TextMarshaler` appear 
 Two caveats worth knowing:
 
 - **Go 1.26 removed `TextMarshaler` support from gob.** Streams written by older Go versions may still contain `TextMarshalerT` blobs — gobspect decodes them as UTF-8 strings automatically — but streams from Go 1.26+ encode those types as plain structs instead.
-- **Gob names opaque types unreliably.** The wire name is the bare type name (`"Time"`, `"UUID"`, `"Decimal"`) or nothing: gob sends no name for a pointer, nor, once a process has encoded a type through a top-level pointer, for any later value of it. Only an interface carries a dependable name, the `gob.Register` one. gobspect looks a decoder up by the interface name, then the wire name, and recognizes an unnamed built-in type by validating its content, which it records in `OpaqueValue.Guessed`. Every built-in rejects bytes the real type could not have produced, and renders within a budget, so a hostile blob decodes in milliseconds.
+- **Gob names opaque types unreliably.** The wire name is the bare type name (`"Time"`, `"UUID"`, `"Decimal"`) or nothing: gob sends no name for a pointer, nor, once a process has encoded a type through a top-level pointer, for any later value of it. Only an interface carries a dependable name, the `gob.Register` one. gobspect looks a decoder up by the interface name, which alone decides when it names a built-in, then the wire name, and recognizes an unnamed built-in type by validating its content, which it records in `OpaqueValue.Guessed`. Every built-in rejects bytes the real type could not have produced, and renders within a budget, so a hostile blob decodes in milliseconds.
 
 Pass your own decoders to `New` with `WithDecoder`, keyed by name, or `WithUnnamedDecoder`. They run before the built-ins, which `WithoutBuiltins` turns off. An `Inspector` is immutable once built, so it can decode many streams concurrently:
 

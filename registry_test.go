@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/big"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -183,8 +184,25 @@ func TestOpaqueLookup_Builtins(t *testing.T) {
 			opaqueResult{}},
 		{"netip is never sniffed", opaqueStream(wireBinary, "", []byte{1, 2, 3, 4}), opaqueResult{}},
 		{"a named type of the user's is not sniffed", opaqueStream(wireGob, "SessionToken", intRaw), opaqueResult{}},
-		{"an unnamed type identified by its interface is not sniffed",
-			ifaceOpaqueStream("*myapp.Tok", wireGob, "", intRaw), opaqueResult{}},
+		// An interface name no built-in has does not stop a guess: the
+		// same blob in a pointer field is guessed too.
+		{"an unnamed blob in an interface of another type is guessed",
+			ifaceOpaqueStream("*myapp.Tok", wireGob, "", intRaw),
+			opaqueResult{"12345", "math/big.Int", true}},
+		{"a qualified interface name that is not the wire name's leaves the wire name",
+			ifaceOpaqueStream("myapp.Stamp", wireGob, "Time", timeRaw),
+			opaqueResult{"2024-06-01T12:00:00.000000005Z", "time.Time", false}},
+		{"gofrs uuid by interface name", ifaceOpaqueStream("github.com/gofrs/uuid.UUID", wireBinary, "UUID", uuidRaw),
+			opaqueResult{"02000000-0000-4000-8000-00000000abcd", "github.com/google/uuid.UUID", false}},
+		{"gofrs v5 uuid by interface name", ifaceOpaqueStream("github.com/gofrs/uuid/v5.UUID", wireBinary, "UUID", uuidRaw),
+			opaqueResult{"02000000-0000-4000-8000-00000000abcd", "github.com/google/uuid.UUID", false}},
+		{"satori uuid by interface name", ifaceOpaqueStream("github.com/satori/go.uuid.UUID", wireBinary, "UUID", uuidRaw),
+			opaqueResult{"02000000-0000-4000-8000-00000000abcd", "github.com/google/uuid.UUID", false}},
+		{"an interface name decides over a different wire name",
+			ifaceOpaqueStream("*big.Int", wireGob, "Time", intRaw),
+			opaqueResult{"12345", "math/big.Int", false}},
+		{"an interface name of a built-in with the other encoding",
+			ifaceOpaqueStream("time.Time", wireBinary, "Time", timeRaw), opaqueResult{}},
 		{"a time blob sent as a BinaryMarshaler", opaqueStream(wireBinary, "Time", timeRaw), opaqueResult{}},
 		{"TextMarshaler blob", opaqueStream(wireText, "Regexp", []byte("a+b")),
 			opaqueResult{"a+b", "encoding.TextMarshaler", false}},
@@ -211,6 +229,16 @@ func TestOpaqueLookup_DecodeErr(t *testing.T) {
 		{"named time that is not a time", opaqueStream(wireGob, "Time", []byte{9, 9}), "time.Time: unsupported version 9"},
 		{"interface-named big.Int that is not canonical", ifaceOpaqueStream("*big.Int", wireGob, "", []byte{0x02, 0x00, 0x01}),
 			"math/big.Int: leading zero byte in magnitude"},
+		// The interface name is reliable, so a blob it does not fit is not
+		// guessed to be something else.
+		{"interface-named big.Int holding a time is not sniffed",
+			ifaceOpaqueStream("*big.Int", wireGob, "", mustMarshalTime(t, time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC))),
+			"math/big.Int: unsupported version byte 0x01"},
+		{"interface-named big.Int with a time wire name",
+			ifaceOpaqueStream("*big.Int", wireGob, "Time", mustMarshalTime(t, time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC))),
+			"math/big.Int: unsupported version byte 0x01"},
+		{"interface-named UUID of the wrong length", ifaceOpaqueStream("github.com/satori/go.uuid.UUID", wireBinary, "", []byte{1, 2}),
+			"github.com/google/uuid.UUID: length 2, want 16"},
 		{"unnamed blob no sniffer matches", opaqueStream(wireGob, "", []byte{0x7f, 1, 2}), ""},
 		{"named blob no built-in knows", opaqueStream(wireGob, "Token", []byte{0x7f}), ""},
 	}
@@ -368,11 +396,24 @@ type stringerValue struct{ s string }
 
 func (s stringerValue) String() string { return "S(" + s.s + ")" }
 
+type ptrStringer struct{ n int }
+
+func (p *ptrStringer) String() string { return "P" + strconv.Itoa(p.n) }
+
+// cyclic is a pointer type that can point to itself.
+type cyclic *cyclic
+
 // TestNormalizeDecoded checks that whatever a caller's decoder returns,
-// Decoded holds only strings, bools and predeclared numbers.
+// Decoded holds only strings, bools and predeclared numbers, and never an
+// address.
 func TestNormalizeDecoded(t *testing.T) {
 	t.Parallel()
 	var nilMap map[string]int
+	str, n, u8, c := "s", 7, uint8(9), cents(5)
+	ps, pn := &str, &n
+	var iface any = &ptrStringer{3}
+	var loop cyclic
+	loop = &loop
 	cases := []struct {
 		name string
 		in   any
@@ -392,13 +433,30 @@ func TestNormalizeDecoded(t *testing.T) {
 		{"nil", nil, nil},
 		{"nil map", nilMap, nil},
 		{"nil pointer", (*big.Int)(nil), nil},
+		{"pointer to string", ps, "s"},
+		{"pointer to pointer to int", &pn, 7},
+		{"pointer to uint8", &u8, uint8(9)},
+		{"pointer to defined int", &c, int64(5)},
+		{"pointer with a String method", big.NewInt(42), "42"},
+		{"pointer to pointer with a String method", new(big.NewInt(-1)), "-1"},
+		{"pointer-receiver String through an interface", &iface, "P3"},
+		{"pointer to struct", &struct{ A int }{4}, "&{4}"},
+		{"pointer to nil pointer", new((*int)(nil)), nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tc.want, normalizeDecoded(tc.in))
+			got, err := normalizeDecoded(tc.in)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
 		})
 	}
+	t.Run("pointer cycle", func(t *testing.T) {
+		t.Parallel()
+		got, err := normalizeDecoded(loop)
+		assert.Nil(t, got)
+		assert.ErrorContains(t, err, "pointers to follow")
+	})
 }
 
 // TestOpaqueLookup_NormalizesUserOutput checks normalization end to end.
@@ -407,14 +465,83 @@ func TestOpaqueLookup_NormalizesUserOutput(t *testing.T) {
 	ins := New(WithDecoder("Token", func(OpaqueInfo, []byte) (any, error) { return big.NewInt(42), nil }))
 	ov := firstOpaque(t, ins, opaqueStream(wireGob, "Token", []byte("x")))
 	assert.Equal(t, "42", ov.Decoded)
+
+	// A *string used to be stored as its address, which differs between runs.
+	ins = New(WithDecoder("Token", func(_ OpaqueInfo, raw []byte) (any, error) { return new(string(raw)), nil }))
+	ov = firstOpaque(t, ins, opaqueStream(wireGob, "Token", []byte("x")))
+	assert.Equal(t, "x", ov.Decoded)
 }
 
-// TestSafeDecode_RecoversPanic is a focused unit test on the recover wrapper.
-func TestSafeDecode_RecoversPanic(t *testing.T) {
+// panicky is a value whose String and Error methods panic with value.
+type panicky struct{ value any }
+
+func (p panicky) String() string { panic(p.value) }
+func (p panicky) Error() string  { panic(p.value) }
+
+// errorPanic is an error whose Error method panics with a value whose own
+// Error method panics: fmt recovers the first panic but not the second.
+type errorPanic struct{}
+
+func (errorPanic) Error() string { panic(panicky{"inner"}) }
+
+// TestOpaqueLookup_PanicsAreContained checks that nothing a caller's decoder
+// does escapes decoding: a panic in the decoder, in the Error method of its
+// error, in formatting its result, or in formatting the panic value.
+func TestOpaqueLookup_PanicsAreContained(t *testing.T) {
 	t.Parallel()
-	_, err := safeDecode(func() (any, error) { panic("kaboom") })
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "panicked")
+	cases := []struct {
+		name    string
+		fn      DecoderFunc
+		wantErr string
+	}{
+		{"panic", func(OpaqueInfo, []byte) (any, error) { panic("boom") },
+			"Token: decoder panicked: boom"},
+		{"panic with a value whose Error panics", func(OpaqueInfo, []byte) (any, error) { panic(errorPanic{}) },
+			"Token: decoder panicked: a gobspect.errorPanic value whose formatting panics"},
+		{"error whose Error panics", func(OpaqueInfo, []byte) (any, error) { return nil, panicky{"e"} },
+			"Token: decoder panicked: e"},
+		{"result whose String panics", func(OpaqueInfo, []byte) (any, error) { return stringerOf(panicky{"s"}), nil },
+			"Token: formatting a gobspect.panickyStringer panicked: s"},
+		{"result whose String panics with a value whose Error panics",
+			func(OpaqueInfo, []byte) (any, error) { return stringerOf(panicky{errorPanic{}}), nil },
+			"Token: formatting a gobspect.panickyStringer panicked: a gobspect.errorPanic value whose formatting panics"},
+		{"result whose Error panics", func(OpaqueInfo, []byte) (any, error) { return panicky{"r"}, nil },
+			"Token: formatting a gobspect.panicky panicked: r"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ins := New(WithDecoder("Token", tc.fn))
+			var ov OpaqueValue
+			require.NotPanics(t, func() { ov = firstOpaque(t, ins, opaqueStream(wireGob, "Token", []byte("x"))) })
+			assert.Nil(t, ov.Decoded)
+			assert.Empty(t, ov.DecodedBy)
+			assert.Equal(t, tc.wantErr, ov.DecodeErr)
+		})
+	}
+}
+
+// panickyStringer is a fmt.Stringer, not an error, whose String panics.
+type panickyStringer struct{ p panicky }
+
+func (s panickyStringer) String() string { return s.p.String() }
+
+func stringerOf(p panicky) panickyStringer { return panickyStringer{p} }
+
+// TestRunDecoder is a focused unit test on the recovering wrapper.
+func TestRunDecoder(t *testing.T) {
+	t.Parallel()
+	v, errText := runDecoder(func() (any, error) { panic("kaboom") })
+	assert.Nil(t, v)
+	assert.Equal(t, "decoder panicked: kaboom", errText)
+
+	v, errText = runDecoder(func() (any, error) { return cents(3), nil })
+	assert.Equal(t, int64(3), v)
+	assert.Empty(t, errText)
+
+	v, errText = runDecoder(func() (any, error) { return "partial", errors.New("bad") })
+	assert.Nil(t, v)
+	assert.Equal(t, "bad", errText)
 }
 
 // TestTextMarshalerWire decodes TextMarshalerT values built byte by byte, as
