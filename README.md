@@ -202,7 +202,7 @@ The name is the one the type was registered under with `gob.Register` when the v
 
 ### JSON output
 
-Individual values can be serialized with `gobspect.ToJSON(v)` (compact) or `gobspect.ToJSONIndent(v, "", "  ")` (pretty-printed).
+Individual values can be serialized with `gobspect.ToJSON(v)` (compact) or `gobspect.ToJSONIndent(v, "", "  ")` (pretty-printed), or written straight to an `io.Writer` with `gobspect.ToJSONTo(w, v)`.
 
 ```go
 type Point struct{ X, Y int }

@@ -61,8 +61,10 @@ type RenderOptions struct {
 	// output.
 	FormatOptions []gobspect.FormatOption
 
-	// JSONOptions are passed through to [gobspect.ToJSON] and
-	// [gobspect.ToJSONIndent] for JSON output.
+	// JSONOptions are passed through to [gobspect.ToJSONTo] for JSON
+	// output. Leave [gobspect.WithJSONIndent] out: Render sets the
+	// indentation from Format and Compact, and an indented JSONL record
+	// would span several lines.
 	JSONOptions []gobspect.JSONOption
 }
 
@@ -70,33 +72,18 @@ type RenderOptions struct {
 // newline.
 func Render(w io.Writer, v gobspect.Value, o RenderOptions) error {
 	switch o.Format {
-	case FormatJSON:
-		var out []byte
-		var err error
-		if o.Compact {
-			out, err = gobspect.ToJSON(v, o.JSONOptions...)
-		} else {
-			out, err = gobspect.ToJSONIndent(v, "", "  ", o.JSONOptions...)
+	case FormatJSON, FormatJSONL:
+		// FormatJSONL is one compact JSON object per line, always.
+		opts := o.JSONOptions
+		if o.Format == FormatJSON && !o.Compact {
+			// Full-slice expression so the append cannot scribble on spare
+			// capacity in the caller's options slice across calls.
+			opts = append(opts[:len(opts):len(opts)], gobspect.WithJSONIndent("", "  "))
 		}
-		if err != nil {
-			return fmt.Errorf("encoding JSON: %w", err)
-		}
-		if _, err := w.Write(out); err != nil {
+		if err := gobspect.ToJSONTo(w, v, opts...); err != nil {
 			return err
 		}
-		_, err = fmt.Fprintln(w)
-		return err
-
-	case FormatJSONL:
-		// One compact JSON object per line, always — no multi-line indentation.
-		out, err := gobspect.ToJSON(v, o.JSONOptions...)
-		if err != nil {
-			return fmt.Errorf("encoding JSONL: %w", err)
-		}
-		if _, err := w.Write(out); err != nil {
-			return err
-		}
-		_, err = fmt.Fprintln(w)
+		_, err := fmt.Fprintln(w)
 		return err
 
 	default: // FormatPretty

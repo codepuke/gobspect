@@ -334,9 +334,14 @@ When `TextLength` is 0, single-line values are replaced by fill characters match
 ```go
 func ToJSON(v Value, opts ...JSONOption) ([]byte, error)
 func ToJSONIndent(v Value, prefix, indent string, opts ...JSONOption) ([]byte, error)
+func ToJSONTo(w io.Writer, v Value, opts ...JSONOption) error
 
+func WithJSONIndent(prefix, indent string) JSONOption
 func WithNonFiniteAsNull(b bool) JSONOption
+func WithLargeIntsAsStrings(b bool) JSONOption
 ```
+
+`ToJSONTo` writes the same document to an `io.Writer` in chunks as it is produced, instead of building it in memory first, and returns the first write error. `ToJSONIndent(v, prefix, indent)` is `ToJSON` with `WithJSONIndent(prefix, indent)`, which indents as `encoding/json.MarshalIndent` does. All three stream the output as they walk the tree, without recursion, so a value as deep as the decoder accepts serializes fine; `encoding/json`'s own 10000-level nesting limit does not apply, though a consumer may have one. Keys within each object are in sorted order, and strings are escaped as `encoding/json` escapes them, `<`, `>` and `&` included.
 
 :::examples to-json
 
@@ -345,11 +350,11 @@ Field mapping per kind:
 | Kind | Extra JSON fields |
 |------|-------------------|
 | `struct` | `typeName`, `typeId`, `fields: [{name, value}]` |
-| `map` | `typeName`, `typeId`, `keyType`, `elemType`, `entries: [{key, value}]` |
-| `slice` | `typeName`, `typeId`, `elemType`, `elems: [value]` |
-| `array` | `typeName`, `typeId`, `elemType`, `len`, `elems: [value]` |
-| `int` | `v` (number) |
-| `uint` | `v` (number) |
+| `map` | `typeName`, `typeId`, `keyType`, `keyTypeId`, `elemType`, `elemTypeId`, `entries: [{key, value}]` |
+| `slice` | `typeName`, `typeId`, `elemType`, `elemTypeId`, `elems: [value]` |
+| `array` | `typeName`, `typeId`, `elemType`, `elemTypeId`, `len`, `elems: [value]` |
+| `int` | `v` (number; see large-integer note) |
+| `uint` | `v` (number; see large-integer note) |
 | `float` | `v` (number; see non-finite note) |
 | `complex` | `real`, `imag` (numbers; see non-finite note) |
 | `bool` | `v` (bool) |
@@ -359,10 +364,15 @@ Field mapping per kind:
 | `interface` | `typeName`, `value` |
 | `opaque` | `typeName`, `typeId`, `encoding`, `raw` (base64), `decoded`; `decodedBy`, `guessed` and `decodeErr` only when set |
 
-Two edge cases keep the output lossless and valid:
+`keyTypeId` and `elemTypeId` are the `KeyTypeID` and `ElemTypeID` fields of the node: the stream-scoped type IDs behind the `keyType` and `elemType` labels. `decoded` is the opaque value's `Decoded`: a string, number or boolean, or `null` when nothing decoded it.
 
-- **Non-finite floats.** JSON has no number representation for `NaN` or infinities, so by default they are emitted as the strings `"NaN"`, `"+Inf"`, and `"-Inf"` — including the real and imaginary parts of complex values. Pass `WithNonFiniteAsNull(true)` to emit JSON `null` instead, for consumers that expect `v` to never hold a string.
-- **Non-UTF-8 strings.** Gob strings are arbitrary byte sequences, and `encoding/json` would silently corrupt invalid UTF-8. Such strings are emitted as base64 with an `"encoding": "base64"` marker, the same treatment `bytes` gets.
+A few edge cases keep the output lossless and valid:
+
+- **Non-finite floats.** JSON has no number representation for `NaN` or infinities, so by default they are emitted as the strings `"NaN"`, `"+Inf"`, and `"-Inf"`: in `float` values, in the real and imaginary parts of `complex` values, and in a float `decoded`. Pass `WithNonFiniteAsNull(true)` to emit JSON `null` instead, for consumers that expect numbers to never be strings.
+- **Large integers.** Every integer is a JSON number by default, exact for Go, jq and any consumer with 64-bit integers. JavaScript's `JSON.parse` rounds integers beyond ±(2^53−1). Pass `WithLargeIntsAsStrings(true)` to emit those as decimal strings, such as `"18446744073709551615"`, in an `int` or `uint` value's `v` and in an integer `decoded`; smaller integers stay numbers.
+- **Non-UTF-8 strings.** Gob strings are arbitrary byte sequences, and JSON strings must be UTF-8. Such strings are emitted as base64 with an `"encoding": "base64"` marker, the same treatment `bytes` gets.
+- **Non-UTF-8 names and text.** The same holds for names from the stream and for opaque text: a `typeName`, field `name`, `keyType`, `elemType`, `decodedBy`, `decodeErr` or `encoding` that is not valid UTF-8 is written as base64, followed by a marker key named after it with the value `"base64"`: `typeNameEncoding`, `nameEncoding`, `keyTypeEncoding`, `elemTypeEncoding`, `decodedByEncoding`, `decodeErrEncoding` or `encodingEncoding`. A string `decoded` that is not valid UTF-8 gets the marker `"decodedEncoding": "base64"`. Valid text never gets a marker, so a marker always means base64.
+- **Go nil values.** A Go nil `Value`, which only a hand-built tree can hold (as the root, an interface's `Value`, a field's `Value`, an element or a map key or value), is written as a `nil` node, as `Unwrap` treats it.
 
 ## Schema extraction
 

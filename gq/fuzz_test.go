@@ -4,13 +4,13 @@ package gq
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/codepuke/gobspect"
+	"github.com/codepuke/gobspect/internal/jsoncheck"
 	"github.com/codepuke/gobspect/query"
 	"github.com/codepuke/gobspect/sortval"
 )
@@ -76,7 +76,7 @@ func FuzzRender(f *testing.F) {
 					t.Fatalf("Render output missing trailing newline: %q", out)
 				}
 				if o.Format == FormatJSON || o.Format == FormatJSONL {
-					if !json.Valid(out) {
+					if !jsoncheck.Valid(out) { // json.Valid stops at 10000 levels
 						t.Fatalf("Render produced invalid JSON: %q", out)
 					}
 				}

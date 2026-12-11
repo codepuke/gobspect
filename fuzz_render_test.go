@@ -4,11 +4,11 @@ package gobspect_test
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
 	"testing"
 
 	"github.com/codepuke/gobspect"
+	"github.com/codepuke/gobspect/internal/jsoncheck"
 )
 
 // renderCase is one named bundle of formatting options.
@@ -131,14 +131,15 @@ func FuzzRender(f *testing.F) {
 
 // assertValidJSON fails the test if fn succeeds but returns bytes that are not
 // valid JSON. An error return is acceptable — silently emitting malformed JSON
-// is not.
+// is not. ToJSON output for a deep value nests deeper than json.Valid
+// accepts, so validity is checked without a depth limit.
 func assertValidJSON(t *testing.T, label string, fn func() ([]byte, error)) {
 	t.Helper()
 	out, err := fn()
 	if err != nil {
 		return
 	}
-	if !json.Valid(out) {
+	if !jsoncheck.Valid(out) {
 		t.Fatalf("%s produced invalid JSON: %q", label, out)
 	}
 }

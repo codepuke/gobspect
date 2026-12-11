@@ -37,7 +37,7 @@ The renderer writes straight to its writer. The only lookahead is the decision w
 
 Formatting is not the only consumer of the AST. The same `Value` tree feeds several other output surfaces, all covered in depth on the API Guide page:
 
-- **JSON** — `ToJSON` and `ToJSONIndent` render a `Value` as JSON.
+- **JSON** — `ToJSON`, `ToJSONIndent` and `ToJSONTo` render a `Value` as JSON, streaming it out over `Walk` rather than building an intermediate document.
 - **Schema** — `Stream.Schema` drains a stream and returns every type definition it declares, formatted as a `Schema`.
 - **Stats** — `Stream.Stats` accumulates per-type and per-field statistics across a whole stream.
 - **Comparison** — `Equal`, `CompareValues`, and the configurable `Comparer` compare two `Value` trees structurally, which is also what powers the diff subpackage.
