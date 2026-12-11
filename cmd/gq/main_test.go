@@ -804,3 +804,40 @@ func TestRun_CSVSafe(t *testing.T) {
 	assert.Equal(t, 2, exitCode)
 	assert.Contains(t, stderr.String(), "-csv-safe has no effect with -format pretty")
 }
+
+// TestRun_RootReadmeExamples runs the gq examples from the repository
+// README. Two of them used to fail: "gq --schema data.gob" took the file
+// name for a query, and ".Orders.*.ID orders.gob" passed two positionals.
+func TestRun_RootReadmeExamples(t *testing.T) {
+	type order struct{ ID int }
+	type doc struct {
+		Header map[string]string
+		Orders []order
+	}
+	path := writeTempGob(t, doc{Header: map[string]string{"v": "1"}, Orders: []order{{ID: 7}, {ID: 9}}})
+
+	tests := []struct {
+		args  []string
+		stdin bool
+		want  string
+	}{
+		{args: []string{"-schema", "-f", path}, want: "type doc struct"},
+		{args: []string{"-f", path, ".Orders.*.ID"}, want: "7\n9\n"},
+		{args: []string{"-format", "json", ".Header"}, stdin: true, want: `"kind": "map"`},
+	}
+	for _, tt := range tests {
+		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
+			var stdin io.Reader = strings.NewReader("")
+			if tt.stdin {
+				f, err := os.Open(path)
+				require.NoError(t, err)
+				t.Cleanup(func() { f.Close() })
+				stdin = f
+			}
+			var stdout, stderr bytes.Buffer
+			exitCode := run(tt.args, stdin, &stdout, &stderr)
+			require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
+			assert.Contains(t, stdout.String(), tt.want)
+		})
+	}
+}

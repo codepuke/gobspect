@@ -368,7 +368,7 @@ gq -offset 20 -limit 10 -f data.gob .Orders.*
 
 When `-sort-drop-missing` is false (the default), rows that are missing all sort keys sort as if the key were `nil` (lowest rank in ascending order). When true, those rows are excluded from output entirely.
 
-When `-sort-fold` is true, string comparisons use Go's Unicode case-folding tables. This is not locale-aware.
+When `-sort-fold` is true, strings are compared after lowercasing both sides with Go's `strings.ToLower`. That covers Unicode letters, but it is simple lowercasing rather than full Unicode case folding (`ß` and `SS` stay distinct), and it is not locale-aware.
 
 ### Kind-order total ordering
 

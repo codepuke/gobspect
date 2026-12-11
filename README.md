@@ -8,9 +8,9 @@
 
 ```sh
 go install github.com/codepuke/gobspect/cmd/gq@latest
-gq --schema data.gob          # print the Go-style type schema
-gq .Orders.*.ID orders.gob    # navigate to a field across all slice elements
-cat data.gob | gq --format json .Header
+gq -schema -f data.gob            # print the Go-style type schema
+gq -f orders.gob '.Orders.*.ID'   # navigate to a field across all slice elements
+cat data.gob | gq -format json .Header
 ```
 
 See the [gq README](cmd/gq/README.md) for the full flag reference, query syntax, and examples.

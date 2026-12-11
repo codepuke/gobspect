@@ -63,7 +63,7 @@ Sorting works with every output format and on match sets produced by both direct
 
 Two more flags tune comparison behavior:
 
-- `-sort-fold` makes string comparison case-insensitive, using Unicode case folding. This is not locale-aware — it folds characters by Unicode rules, not by any language's collation order.
+- `-sort-fold` makes string comparison case-insensitive by lowercasing both sides (Go's `strings.ToLower`) before comparing. That handles Unicode letters, but it is simple lowercasing, not full Unicode case folding — `ß` and `SS` stay distinct — and it is not locale-aware: characters compare by code point, not by any language's collation order.
 - `-sort-drop-missing` excludes rows that are missing **all** sort keys. By default such rows are kept and sort as if the key were nil — the lowest rank, so they come first in ascending order and last in descending order.
 
 ```sh
