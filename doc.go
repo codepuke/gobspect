@@ -105,3 +105,7 @@
 // magic-byte sniffing (decompress), and the full query-run engine behind the
 // gq command — pipeline, rendering, aggregation — as a library (gq).
 package gobspect
+
+// The fixtures in testdata are written by the nested module in testdata/gen,
+// which also holds the differential tests against the real opaque types.
+//go:generate go -C testdata/gen run .

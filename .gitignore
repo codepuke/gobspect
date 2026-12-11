@@ -8,6 +8,7 @@
 /gq
 !/gq/
 /cmd/gq/gq
+/testdata/gen/gen
 
 # Ignore everything in dist/
 /dist/*
