@@ -71,7 +71,7 @@ Key points:
 
 - **Negative type IDs signal type definitions. Positive type IDs signal values.**
 - **Type IDs are session-scoped.** They are assigned by the encoder in the order types are first sent, so the same Go type can have different IDs in different streams. A decoder builds a fresh type registry per stream.
-- **User-defined type IDs start at 64.** IDs below 64 are reserved for the builtin and bootstrap types. gobspect rejects a stream that tries to define a reserved ID, or that defines the same ID twice — errors of the form `type definition for reserved ID …` or `duplicate definition for type ID …` indicate a corrupt (or hostile) stream.
+- **User-defined type IDs start at 64.** IDs below 64 are reserved for the builtin and bootstrap types. gobspect rejects a stream that tries to define a reserved ID, or that defines the same ID twice — errors of the form `type definition for reserved ID …` or `duplicate definition for type ID …` indicate a corrupt (or hostile) stream. Type IDs are `int32`s, as in the standard library, so an ID outside that range is rejected too (`type ID … out of range`).
 - **A type-definition message holds one definition and nothing else.** The grammar would let a message carry several delimited definitions before its value, but the standard library decoder rejects any bytes after a top-level definition (`extra data in buffer`), and so does gobspect. Only inside an interface value may a definition be followed by more data (see Interface Encoding).
 
 Each call to `Encoder.Encode` on the producing side emits the type definitions the value needs (only those not already sent) followed by a value message. A stream of many encoded values is therefore front-loaded with type definitions and then settles into compact value messages (interface values are the one case where a single `Encode` spans several messages — see the Interface Encoding section):
@@ -219,7 +219,7 @@ gobspect enforces hard bounds while decoding, matching or tightening the standar
 | Slice, array, or map element count | 2³⁰ |
 | String, `[]byte`, or opaque blob length | 2³⁰ bytes |
 | Interface concrete type name | 1,024 bytes |
-| Value nesting depth | 10,000 levels |
+| Value nesting depth | 10,000 levels by default; see `WithMaxDepth` |
 
 Wire-supplied lengths are also validated against the bytes actually remaining in the message before any allocation, so a fabricated length cannot force a large up-front allocation. Counts that can't be checked that way are not trusted for allocation either. A slice, array, or map pre-allocates at most 64 elements, drawn from a budget of one element per byte of the value's message that all nesting levels share, and then grows as elements actually arrive. A message body is read in 1 MiB chunks, so a length prefix promising 64 MiB costs at most 1 MiB until the bytes turn up. Independently of these per-item bounds, `WithReadLimit` caps the total bytes read from a stream.
 

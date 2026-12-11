@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 )
 
 // readUint reads a gob-encoded unsigned integer from r, a byte at a time. It
@@ -104,6 +105,17 @@ func (c *cursor) int() (int64, error) {
 		x = ^x
 	}
 	return x, nil
+}
+
+// typeID reads a type ID. gob type IDs are int32s, so a wider value can
+// only come from a corrupt stream, and is rejected as the standard library
+// rejects it.
+func (c *cursor) typeID() (int64, error) {
+	id, err := c.int()
+	if err == nil && (id < math.MinInt32 || id > math.MaxInt32) {
+		err = fmt.Errorf("type ID %d out of range", id)
+	}
+	return id, err
 }
 
 // span returns the next n bytes without copying them. The length comes off
@@ -261,6 +273,18 @@ func (sr *structReader) int() int64 {
 	return v
 }
 
+// typeID reads a type ID field; see cursor.typeID.
+func (sr *structReader) typeID() int {
+	if sr.err != nil {
+		return 0
+	}
+	v, err := sr.c.typeID()
+	if err != nil {
+		sr.err = err
+	}
+	return int(v)
+}
+
 func (sr *structReader) string() string {
 	if sr.err != nil {
 		return ""
@@ -301,7 +325,7 @@ func decodeCommonType(c *cursor) (wireCommonType, error) {
 		case 1:
 			ct.Name = sr.string()
 		case 2:
-			ct.ID = int(sr.int())
+			ct.ID = sr.typeID()
 		default:
 			sr.skipUnknownField()
 		}
@@ -321,7 +345,7 @@ func decodeWireArrayType(c *cursor) (*wireArrayType, error) {
 				return nil, err
 			}
 		case 2:
-			t.Elem = int(sr.int())
+			t.Elem = sr.typeID()
 		case 3:
 			t.Len = int(sr.int())
 		default:
@@ -343,7 +367,7 @@ func decodeWireSliceType(c *cursor) (*wireSliceType, error) {
 				return nil, err
 			}
 		case 2:
-			t.Elem = int(sr.int())
+			t.Elem = sr.typeID()
 		default:
 			sr.skipUnknownField()
 		}
@@ -363,9 +387,9 @@ func decodeWireMapType(c *cursor) (*wireMapType, error) {
 				return nil, err
 			}
 		case 2:
-			t.Key = int(sr.int())
+			t.Key = sr.typeID()
 		case 3:
-			t.Elem = int(sr.int())
+			t.Elem = sr.typeID()
 		default:
 			sr.skipUnknownField()
 		}
@@ -381,7 +405,7 @@ func decodeWireFieldType(c *cursor) (wireFieldType, error) {
 		case 1:
 			ft.Name = sr.string()
 		case 2:
-			ft.ID = int(sr.int())
+			ft.ID = sr.typeID()
 		default:
 			sr.skipUnknownField()
 		}

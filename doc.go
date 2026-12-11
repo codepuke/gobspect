@@ -114,10 +114,11 @@
 // The decoder never panics on malformed input. Every error a [Stream]
 // returns is a [*DecodeError] carrying the message index, the byte offset
 // where decoding stopped and the path to the failing item; a stream cut off
-// partway through a message matches [io.ErrUnexpectedEOF]. Framing errors and
-// bad type definitions are fatal and sticky: every later call on the Stream
-// returns the same error. A Stream is single-use, and reading one again
-// returns [ErrStreamConsumed].
+// partway through a message matches [io.ErrUnexpectedEOF]. Framing errors,
+// bad type definitions and messages for types the stream never defined are
+// fatal and sticky: every later call on the Stream returns the same error
+// (see [Stream] for the full list). A Stream is single-use, and reading one
+// again returns [ErrStreamConsumed].
 //
 // # Decoding limits
 //

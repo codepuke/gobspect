@@ -373,7 +373,7 @@ ins := gobspect.New(gobspect.WithReadLimit(4 * 1024 * 1024)) // 4 MiB
 
 `WithReadLimit` caps the total bytes read across the entire stream. Zero means no limit.
 
-Hard limits are always enforced regardless of options: 64 MiB per message, 65536 struct fields, 2^30 elements in slices, maps, and arrays, and 10,000 levels of value nesting. Memory follows the bytes actually present rather than the counts a stream announces, so a short hostile stream cannot make the decoder allocate gigabytes.
+Hard limits are always enforced regardless of options: 64 MiB per message, 65536 struct fields, 2^30 elements in slices, maps, and arrays, and 10,000 levels of value nesting (`WithMaxDepth` raises it, at a cost in goroutine stack). Memory follows the bytes actually present rather than the counts a stream announces, so a short hostile stream cannot make the decoder allocate gigabytes.
 
 ## Error handling
 
@@ -381,7 +381,7 @@ The decoder does not panic on malformed input. All errors are returned. `Stream.
 
 Every stream decoding error is a `*gobspect.DecodeError` carrying the message index, the byte offset where decoding stopped, and a path to the failing item (`.Lines[1].Qty`). A stream truncated partway through a message matches `io.ErrUnexpectedEOF` under `errors.Is`; a stream that ends cleanly between messages just ends the iteration.
 
-Framing errors, read-limit errors, and bad type definitions are fatal and sticky: once a `Stream` has returned one, every later call returns the same error rather than reading on from a position it can no longer trust. A single value that fails to decode is not fatal; `WithSkipCorruptValues` skips such values and keeps going.
+Framing errors, read-limit errors, bad type definitions, and messages for types the stream never defined are fatal and sticky: once a `Stream` has returned one, every later call returns the same error rather than reading on from a position it can no longer trust. A single value that fails to decode is not fatal; `WithSkipCorruptValues` skips such values and keeps going.
 
 ## Query
 

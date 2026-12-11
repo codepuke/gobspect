@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"fmt"
 	"io"
-	"math"
 	"slices"
 )
 
@@ -79,6 +78,7 @@ type settings struct {
 	noBuiltins        bool                   // WithoutBuiltins
 	timeLayout        string                 // WithTimeFormat; empty means time.RFC3339Nano
 	maxBytes          int64
+	maxDepth          int // WithMaxDepth; set to defaultMaxDepth by New when not positive
 	skipCorruptValues bool
 }
 
@@ -87,13 +87,32 @@ func WithReadLimit(n int64) Option {
 	return func(s *settings) { s.maxBytes = n }
 }
 
+// WithMaxDepth sets how deeply a value may nest: every struct, map, slice,
+// array and interface value, and every element, field, key and concrete
+// value inside one, is a level. A value nested deeper fails to decode.
+// Default: 10,000. n <= 0 keeps the default.
+//
+// The limit guards the goroutine stack. Decoding a value, and walking it
+// recursively afterwards (Format, Comparer, CanonicalKey, the diff and
+// query packages), takes stack in proportion to its depth: roughly a
+// kilobyte per level for the hungriest of them. A stack that outgrows Go's
+// maximum (1 GB on 64-bit systems, see runtime/debug.SetMaxStack) kills the
+// process with a fatal error that cannot be recovered, and a hostile stream
+// gains a level per byte. So raise the limit only as far as the data needs,
+// and on untrusted input together with a [WithReadLimit] that keeps the
+// depth such a stream can reach within it.
+func WithMaxDepth(n int) Option {
+	return func(s *settings) { s.maxDepth = n }
+}
+
 // WithSkipCorruptValues configures the inspector to continue past individual
 // value-message decode failures instead of aborting the stream. Each skipped
-// message is counted and available via [Stream.SkipCount]. Framing errors and
-// errors in type-definition messages remain fatal, even when an interface
-// value pulls the definition in from a later message: they would leave the
-// decoder out of step with the stream, or the type registry inconsistent and
-// subsequent values undecodable.
+// value is counted and available via [Stream.SkipCount]. The errors
+// [Stream] documents as fatal stay fatal: framing errors, bad type
+// definitions wherever they appear, and messages that begin with a type ID
+// the stream never defined. They would leave the decoder out of step with
+// the stream, the type registry inconsistent and later values undecodable,
+// or the rest of a broken value read as values of its own.
 //
 // Enable this when inspecting archived logs that may contain occasional bad
 // records; leave it off for strict validation.
@@ -117,6 +136,9 @@ func New(opts ...Option) *Inspector {
 	s := settings{decoders: make(map[string]DecoderFunc)}
 	for _, o := range opts {
 		o(&s)
+	}
+	if s.maxDepth <= 0 {
+		s.maxDepth = defaultMaxDepth
 	}
 	return &Inspector{settings: s}
 }
@@ -151,8 +173,9 @@ type decoder struct {
 	skipCount   int
 
 	// fatal is set once a failure has left the stream impossible to resume:
-	// a framing or I/O error, an unreadable type ID, or a bad type
-	// definition. Skip mode never skips past it, and next turns it into err.
+	// a framing or I/O error, a message whose type ID is unreadable, out of
+	// range or undefined, or a bad type definition. Skip mode never skips
+	// past it, and next turns it into err.
 	fatal bool
 	// err is the fatal error, returned again by every later call to next.
 	err error
@@ -190,15 +213,6 @@ const maxMessageLen = 1 << 26
 // prefix comes off the wire, so a longer body is read a chunk at a time and
 // its buffer grows only as bytes actually arrive.
 const msgChunk = 1 << 20
-
-// typeDefID converts the negated raw wire ID of a type definition to an int
-// type ID, guarding against the negation overflowing on math.MinInt64.
-func typeDefID(rawID int64) (int, error) {
-	if rawID == math.MinInt64 {
-		return 0, fmt.Errorf("type definition ID %d out of range", rawID)
-	}
-	return int(-rawID), nil
-}
 
 // — The message loop ————————————————————————————————————————————————————————
 
@@ -250,7 +264,7 @@ func (d *decoder) step() (record, error) {
 		return record{}, err
 	}
 	rec := record{kind: recordFrame, info: info}
-	rawID, err := d.msg.int()
+	rawID, err := d.msg.typeID()
 	if err != nil {
 		d.fatal = true
 		return rec, d.decodeError(fmt.Errorf("reading type ID: %w", err))
@@ -263,6 +277,9 @@ func (d *decoder) step() (record, error) {
 			d.fatal = true
 			return rec, d.decodeError(err)
 		}
+	case !d.defined(int(rawID)):
+		d.fatal = true
+		return rec, d.decodeError(undefinedTypeError(rawID))
 	default:
 		v, err := d.decodeValueMessage(rawID, &d.msg)
 		if err != nil {
@@ -378,12 +395,29 @@ func (d *decoder) decodeError(err error) *DecodeError {
 	return &DecodeError{Message: d.msg.index, Offset: d.msg.offset(), Path: path, Err: err}
 }
 
-// processTypeDef decodes the wireType for rawID from c and registers it.
-func (d *decoder) processTypeDef(rawID int64, c *cursor) error {
-	id, err := typeDefID(rawID)
-	if err != nil {
-		return err
+// defined reports whether values of type id can be decoded: id is a
+// builtin type or the stream has defined it.
+func (d *decoder) defined(id int) bool {
+	if _, ok := builtinTypeName(id); ok {
+		return true
 	}
+	_, ok := d.registry[id]
+	return ok
+}
+
+// undefinedTypeError is the error for a message that begins with the ID of
+// a type the stream never defined. The encoder defines every type before the
+// first message that uses it, so such a message is either corrupt or the
+// middle of a value whose start failed to decode. Either way the stream can
+// no longer be read reliably, and the error is fatal.
+func undefinedTypeError(id int64) error {
+	return fmt.Errorf("message for undefined type ID %d", id)
+}
+
+// processTypeDef decodes the wireType for rawID, the negated type ID, from c
+// and registers it.
+func (d *decoder) processTypeDef(rawID int64, c *cursor) error {
+	id := int(-rawID) // a type ID is an int32, so this cannot overflow
 	def, err := decodeWireType(c)
 	if err != nil {
 		return fmt.Errorf("decoding wireType for type ID %d: %w", id, err)

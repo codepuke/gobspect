@@ -20,6 +20,7 @@ Options configure decoding behavior. Their order does not matter, except that a 
 
 ```go
 func WithReadLimit(n int64) Option                     // cap total bytes read; 0 = no limit
+func WithMaxDepth(n int) Option                        // cap value nesting; default 10,000
 func WithSkipCorruptValues(b bool) Option              // skip corrupt value messages instead of aborting
 func WithTimeFormat(layout string) Option              // layout for time.Time values; default time.RFC3339Nano
 func WithDecoder(name string, fn DecoderFunc) Option   // decode opaque blobs of the type named name
@@ -33,7 +34,9 @@ func WithoutBuiltins() Option                          // disable the built-in o
 ins := gobspect.New(gobspect.WithReadLimit(10 << 20)) // 10 MiB
 ```
 
-`WithSkipCorruptValues` makes the inspector continue past individual value messages that fail to decode — useful for archived logs with occasional bad records. Each skipped value is counted once and available via `Stream.SkipCount`. Framing errors (a bad length prefix, a truncated stream) and errors in type-definition messages remain fatal, even when an interface value pulls the definition in from a later message, because they would leave the decoder out of step with the stream or the type registry inconsistent.
+`WithMaxDepth` sets how deeply a value may nest before it fails to decode, counting every struct, map, slice, array and interface level. The default, 10,000, protects the goroutine stack: decoding a value, and every recursive walk over it afterwards (`Format`, `Comparer`, `CanonicalKey`, `diff`, `query`), takes roughly a kilobyte of stack per level, and a stack that outgrows Go's maximum (1 GB on 64-bit systems) kills the process with an unrecoverable fatal error. A hostile stream gains a level per byte, so raise the limit only as far as your data needs, and on untrusted input pair it with a `WithReadLimit` small enough to keep the depth a stream can reach within it.
+
+`WithSkipCorruptValues` makes the inspector continue past individual value messages that fail to decode — useful for archived logs with occasional bad records. Each skipped value is counted once and available via `Stream.SkipCount`. The [fatal errors](#errors) stay fatal: framing errors (a bad length prefix, a truncated stream), every bad type definition, whether in a message of its own or spliced into a value's, and any message that begins with the ID of a type the stream never defined. They would leave the decoder out of step with the stream or the type registry inconsistent, or have it read the rest of a broken value as values of their own.
 
 ### Decoding opaque types
 
@@ -144,7 +147,7 @@ This is a cheap way to profile per-message sizes or locate message boundaries. `
 func (s *Stream) SkipCount() int
 ```
 
-Reports how many corrupt values have been skipped so far under `WithSkipCorruptValues`; a skipped value counts once, however many continuation messages it spanned. Always zero in strict mode.
+Reports how many corrupt values have been skipped so far under `WithSkipCorruptValues`; a skipped value counts once, however many continuation messages it spanned. A value that fails before reading all of its continuation messages leaves the next one beginning with a type the stream never defined, which is fatal rather than a second skip. Always zero in strict mode.
 
 ### Errors
 
@@ -166,7 +169,7 @@ func (e *DecodeError) Unwrap() error
 
 Use `errors.AsType[*gobspect.DecodeError]` (or `errors.As`) to read the position, and `errors.Is` to match the cause. A stream that ends partway through a message — including in the middle of a value whose interface fields continue into a later message — matches `io.ErrUnexpectedEOF`. A stream that ends cleanly between messages simply ends the iteration, so no error ever matches `io.EOF`.
 
-Some errors are **fatal**: framing errors (a bad length prefix, a truncated stream, an I/O error, the `WithReadLimit` cap), a message whose type ID can't be read, and a bad type definition, whether it arrives between values or inside one. After a fatal error the decoder can no longer tell where the next message starts or which types later values use, so the error is sticky: every later call on the `Stream` — `Values`, `Messages`, `Collect`, `Schema`, `Stats` — returns that same error instead of reading on. A value that fails to decode inside an intact message is not fatal: `Values` stops with its error, but the stream stands at the next message, and `Collect` carries on from there. `WithSkipCorruptValues` skips exactly these non-fatal failures.
+Some errors are **fatal**: framing errors (a bad length prefix, a truncated stream, an I/O error, the `WithReadLimit` cap); a message whose type ID can't be read, lies outside gob's int32 range or names a type the stream never defined, including a continuation message an interface value reads; and a bad type definition, whether it arrives in a message of its own or spliced into a value's. After a fatal error the decoder can no longer tell where the next message starts, which types later values use, or whether the next message begins a value or continues one, so the error is sticky: every later call on the `Stream` — `Values`, `Messages`, `Collect`, `Schema`, `Stats` — returns that same error instead of reading on. A value that fails to decode inside an intact message is not fatal: `Values` stops with its error, but the stream stands at the next message, and `Collect` carries on from there. `WithSkipCorruptValues` skips exactly these non-fatal failures.
 
 The one error that isn't a `*DecodeError` is `ErrStreamConsumed`, which reports misuse rather than bad data.
 

@@ -6,11 +6,12 @@ import (
 	"math/bits"
 )
 
-// maxDecodeDepth bounds value nesting. A hostile stream can define a
-// self-referential type graph whose value encoding recurses once per input
-// byte; without a bound that exhausts the goroutine stack, which is a fatal,
-// unrecoverable runtime error rather than a panic.
-const maxDecodeDepth = 10000
+// defaultMaxDepth bounds value nesting unless WithMaxDepth says otherwise.
+// A hostile stream can define a self-referential type graph whose value
+// encoding recurses once per input byte; without a bound that exhausts the
+// goroutine stack, which is a fatal, unrecoverable runtime error rather than
+// a panic.
+const defaultMaxDepth = 10000
 
 // maxPrealloc caps how many elements one container pre-allocates from its
 // wire-supplied count. Past it, append grows the container as elements
@@ -77,8 +78,8 @@ func (d *decoder) decodeFieldValue(typeID int, c *cursor) (Value, error) {
 // value of an interface named iface. Only an opaque blob uses the name, to
 // pick its decoder; it does not pass to values nested inside this one.
 func (d *decoder) decodeNamedValue(typeID int, iface string, c *cursor) (Value, error) {
-	if d.depth >= maxDecodeDepth {
-		return nil, fmt.Errorf("value nesting exceeds %d levels", maxDecodeDepth)
+	if d.depth >= d.ins.maxDepth {
+		return nil, fmt.Errorf("value nesting exceeds %d levels", d.ins.maxDepth)
 	}
 	// Nothing below panics (opaque decoders run under safeDecode), so the
 	// depth is restored without a defer.
@@ -393,10 +394,14 @@ func (d *decoder) decodeInterface(c *cursor) (Value, error) {
 //   - A definition written inside an enclosing interface's value is followed
 //     by the length prefix of the next delimited chunk, which is skipped.
 //
-// Failures reading a continuation message, or in a type-definition message
-// it reads, mark the stream fatal, just as they would at the top level.
+// Every bad type definition marks the stream fatal, whether it arrives in a
+// message of its own or spliced into the value's: the encoder counts the
+// type as sent, so later values would use a type the registry lacks, and the
+// rest of this value would be read as records of its own. A continuation
+// message is held to the rules of a message at the top level: failing to
+// read it, failing to read its type ID, or finding the ID of a type the
+// stream never defined is fatal too.
 func (d *decoder) decodeTypeSequence(c *cursor) (int, error) {
-	defMsg := false // reading a type-definition message pulled in as a continuation
 	for {
 		fresh := c.len() == 0
 		if fresh {
@@ -404,18 +409,20 @@ func (d *decoder) decodeTypeSequence(c *cursor) (int, error) {
 				return 0, err
 			}
 		}
-		id, err := c.int()
+		id, err := c.typeID()
 		if err != nil {
+			d.fatal = d.fatal || fresh
 			return 0, fmt.Errorf("reading interface type ID: %w", err)
 		}
 		if id >= 0 {
+			if fresh && !d.defined(int(id)) {
+				d.fatal = true
+				return 0, undefinedTypeError(id)
+			}
 			return int(id), nil
 		}
-		defMsg = defMsg || fresh
 		if err := d.processTypeDef(id, c); err != nil {
-			if defMsg {
-				d.fatal = true
-			}
+			d.fatal = true
 			return 0, err
 		}
 		if c.len() > 0 {

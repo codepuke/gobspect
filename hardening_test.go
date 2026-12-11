@@ -51,9 +51,9 @@ func frame(body []byte) []byte {
 // hostileStreams returns every hostile stream the tests in this file build,
 // for seeding fuzz targets (see export_test.go).
 func hostileStreams() [][]byte {
-	depth := maxDecodeDepth - 10
+	depth := defaultMaxDepth - 10
 	return [][]byte{
-		selfSliceStream(maxDecodeDepth+100, 1),
+		selfSliceStream(defaultMaxDepth+100, 1),
 		selfSliceStream(depth, 4096),
 		selfSliceStream(depth, 64),
 		selfMapStream(depth, 64),
@@ -118,7 +118,7 @@ func allocDuring(f func()) uint64 {
 // itself is rejected by the depth guard instead of exhausting the goroutine
 // stack (an unrecoverable fatal error).
 func TestHostile_SelfReferentialSliceType(t *testing.T) {
-	err := decodeStreamErr(t, selfSliceStream(maxDecodeDepth+100, 1))
+	err := decodeStreamErr(t, selfSliceStream(defaultMaxDepth+100, 1))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "nesting")
 }
@@ -128,7 +128,7 @@ func TestHostile_SelfReferentialSliceType(t *testing.T) {
 // once per level used to build a 300 KB message with 10,000 "gob:" prefixes,
 // and the quadratic string building allocated gigabytes.
 func TestHostile_DepthLimitErrorIsSmall(t *testing.T) {
-	stream := selfSliceStream(maxDecodeDepth+100, 1)
+	stream := selfSliceStream(defaultMaxDepth+100, 1)
 	var err error
 	alloc := allocDuring(func() { err = decodeStreamErr(t, stream) })
 
@@ -171,7 +171,7 @@ func manyFieldsStream() []byte {
 // lengths promise far more than the input holds, and checks that decoding
 // allocates in proportion to the input rather than to the promises.
 func TestHostile_AllocationBounded(t *testing.T) {
-	depth := maxDecodeDepth - 10
+	depth := defaultMaxDepth - 10
 	tests := []struct {
 		name   string
 		stream []byte
@@ -290,6 +290,45 @@ func variantStream(two bool) []byte {
 	}
 	value := frame(append(gobInt(65), append(gobUint(1), append(gobInt(7), 0)...)...))
 	return append(frame(append(gobInt(-65), wireType...)), value...)
+}
+
+// sliceDefStream returns a stream defining type id as a slice with element
+// type elem, then a value message of type valueID holding an empty slice.
+func sliceDefStream(id, elem, valueID int64) []byte {
+	common := structBody(fieldEntry(1, gobStr("s")), fieldEntry(2, gobInt(id)))
+	sliceT := structBody(fieldEntry(1, common), fieldEntry(2, gobInt(elem)))
+	wireType := structBody(fieldEntry(2, sliceT))
+	value := append(gobInt(valueID), gobUint(0)...)
+	value = append(value, gobUint(0)...)
+	return append(frame(append(gobInt(-id), wireType...)), frame(value)...)
+}
+
+// TestHostile_TypeIDOutOfRange checks that type IDs beyond the int32 range
+// gob's type IDs have are rejected wherever they appear, as the standard
+// library rejects them, instead of being accepted as 64-bit IDs. Each is
+// fatal, so skip mode stops too.
+func TestHostile_TypeIDOutOfRange(t *testing.T) {
+	const big = 1<<31 + 65 // past MaxInt32
+	tests := []struct {
+		name   string
+		stream []byte
+	}{
+		{"value message", sliceDefStream(65, 2, big)},
+		{"type definition", sliceDefStream(big, 2, big)},
+		{"element type", sliceDefStream(65, big, 65)},
+	}
+	require.NoError(t, decodeStreamErr(t, sliceDefStream(65, 2, 65)), "the well-formed stream decodes")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, skip := range []bool{false, true} {
+				s := New(WithSkipCorruptValues(skip)).Stream(bytes.NewReader(tt.stream))
+				vals, err := s.Collect()
+				require.Error(t, err, "skip=%v", skip)
+				assert.Contains(t, err.Error(), "out of range", "skip=%v", skip)
+				assert.Empty(t, vals, "skip=%v", skip)
+			}
+		})
+	}
 }
 
 // TestHostile_WireTypeVariantCount ensures a type definition must set

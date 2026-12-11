@@ -16,10 +16,15 @@ import (
 // A Stream is single-use. Values, Messages or Stats on a Stream that has
 // already been read, and Collect or Schema after Messages, return
 // [ErrStreamConsumed] instead of reading. Once a Stream has returned a fatal
-// error (a framing, I/O or read-limit failure, an unreadable type ID, or a
-// bad type definition), every later call returns that same error: the decoder can no longer tell
-// where the next message starts, or which types later values use. A value
-// that merely fails to decode is not fatal; see [Stream.Values].
+// error, every later call returns that same error. The fatal errors are
+// framing, I/O and read-limit failures; a message, including a continuation
+// message an interface value reads, whose type ID cannot be read, is out of
+// gob's int32 range or names a type the stream never defined; and a bad
+// type definition, whether in a message of its own or spliced into a
+// value's. After any of them the decoder can no longer tell where the next
+// message starts, which types later values use, or whether the next message
+// begins a value or continues one. A value that merely fails to decode is
+// not fatal; see [Stream.Values].
 //
 // A Stream is not safe for concurrent use. It does not own its reader: the
 // caller is responsible for closing the underlying io.Reader if needed.
@@ -200,7 +205,9 @@ func (s *Stream) Types() []TypeInfo {
 
 // SkipCount reports the number of values silently skipped so far because
 // [WithSkipCorruptValues] is enabled and they failed to decode. A skipped
-// value counts once, however many continuation messages it spanned. When
+// value counts once, however many continuation messages it spanned: if it
+// failed before reading them all, the next one begins with a type the
+// stream never defined, which is fatal rather than another skip. When
 // WithSkipCorruptValues is disabled this is always zero.
 func (s *Stream) SkipCount() int { return s.d.skipCount }
 
