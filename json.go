@@ -23,7 +23,8 @@ type jsonConfig struct {
 // and float opaque decoded values. JSON has no representation for them as
 // numbers, so by default they are emitted as the strings "NaN", "+Inf", and
 // "-Inf". Pass true to emit JSON null instead, for consumers that expect
-// numbers to never be strings.
+// numbers to never be strings. A node's "kind", or for a decoded value its
+// "decodedType", says the string or null stands for a float.
 func WithNonFiniteAsNull(b bool) JSONOption {
 	return func(c *jsonConfig) { c.nonFiniteAsNull = b }
 }
@@ -311,15 +312,19 @@ func (e *jsonEncoder) opaque(v OpaqueValue) {
 		e.nameKey("decodeErr", "decodeErrEncoding", v.DecodeErr)
 	}
 	// "decodedBy" sorts between "decoded" and "decodedEncoding", so the
-	// decoded value's marker is written after it.
+	// decoded value's markers are written after it.
 	e.key("decoded")
-	decodedBase64 := e.decoded(v.Decoded)
+	decodedBase64, decodedType := e.decoded(v.Decoded)
 	if v.DecodedBy != "" {
 		e.nameKey("decodedBy", "decodedByEncoding", v.DecodedBy)
 	}
 	if decodedBase64 {
 		e.key("decodedEncoding")
 		e.string("base64")
+	}
+	if decodedType != "" {
+		e.key("decodedType")
+		e.text(decodedType)
 	}
 	e.nameKey("encoding", "encodingEncoding", string(v.Encoding))
 	if v.Guessed {
@@ -334,9 +339,12 @@ func (e *jsonEncoder) opaque(v OpaqueValue) {
 }
 
 // decoded writes an opaque value's Decoded, normalized as decoding
-// normalizes it, and reports whether it wrote a string as base64 because it
-// was not valid UTF-8.
-func (e *jsonEncoder) decoded(d any) (base64ed bool) {
+// normalizes it. It reports whether it wrote a string as base64 because it
+// was not valid UTF-8, and, for a number, the name of its Go type, which the
+// caller writes as the "decodedType" marker: a number may be written as a
+// string ("NaN", or a large integer under WithLargeIntsAsStrings) or as
+// null, and the marker tells it from a decoded string or a failed decode.
+func (e *jsonEncoder) decoded(d any) (base64ed bool, goType string) {
 	d, err := normalizeDecoded(d)
 	if err != nil {
 		// Only a hand-built value can hold a Decoded that does not format.
@@ -348,42 +356,55 @@ func (e *jsonEncoder) decoded(d any) (base64ed bool) {
 	case string:
 		if !utf8.ValidString(d) {
 			e.base64(d)
-			return true
+			return true, ""
 		}
 		e.string(d)
 	case bool:
 		e.buf = strconv.AppendBool(e.buf, d)
 	case int:
 		e.int(int64(d))
+		return false, "int"
 	case int8:
 		e.int(int64(d))
+		return false, "int8"
 	case int16:
 		e.int(int64(d))
+		return false, "int16"
 	case int32:
 		e.int(int64(d))
+		return false, "int32"
 	case int64:
 		e.int(d)
+		return false, "int64"
 	case uint:
 		e.uint(uint64(d))
+		return false, "uint"
 	case uint8:
 		e.uint(uint64(d))
+		return false, "uint8"
 	case uint16:
 		e.uint(uint64(d))
+		return false, "uint16"
 	case uint32:
 		e.uint(uint64(d))
+		return false, "uint32"
 	case uint64:
 		e.uint(d)
+		return false, "uint64"
 	case uintptr:
 		e.uint(uint64(d))
+		return false, "uintptr"
 	case float32:
 		e.float(float64(d), 32)
+		return false, "float32"
 	case float64:
 		e.float(d, 64)
+		return false, "float64"
 	default:
 		// normalizeDecoded leaves no other type.
 		e.buf = append(e.buf, "null"...)
 	}
-	return false
+	return false, ""
 }
 
 // elemType writes the "elemType" label and "elemTypeId" of a composite.

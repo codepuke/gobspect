@@ -76,17 +76,7 @@ func valueFromJSON(x any) (gobspect.Value, error) {
 			DecodedBy: nameFromJSON(m, "decodedBy"),
 			Guessed:   m["guessed"] == true,
 			DecodeErr: nameFromJSON(m, "decodeErr"),
-		}
-		switch d := m["decoded"].(type) {
-		case json.Number:
-			ov.Decoded = numberFromJSON(d)
-		case string:
-			if m["decodedEncoding"] == "base64" {
-				d = unbase64(d)
-			}
-			ov.Decoded = d
-		default:
-			ov.Decoded = d // nil or a bool
+			Decoded:   decodedFromJSON(m),
 		}
 		return ov, nil
 	case "struct":
@@ -188,20 +178,43 @@ func floatFromJSON(x any) float64 {
 	return f
 }
 
-// numberFromJSON turns an opaque's decoded number back into a Go number:
-// an int64 or uint64 when it is an integer in range, a float64 otherwise.
-func numberFromJSON(n json.Number) any {
-	if i, err := strconv.ParseInt(n.String(), 10, 64); err == nil {
-		return i
+// decodedFromJSON rebuilds an opaque's Decoded from the object m: a number
+// of the Go type its "decodedType" marker names, whether it was written as
+// a number, as a string ("NaN", or a large integer), or as null (a
+// non-finite float under WithNonFiniteAsNull, rebuilt as NaN); otherwise a
+// string, decoded from base64 under the "decodedEncoding" marker, a bool or
+// nil.
+func decodedFromJSON(m map[string]any) any {
+	d := m["decoded"]
+	goType, _ := m["decodedType"].(string)
+	switch goType {
+	case "":
+		if s, ok := d.(string); ok && m["decodedEncoding"] == "base64" {
+			return unbase64(s)
+		}
+		return d
+	case "float32", "float64":
+		f := math.NaN()
+		if d != nil {
+			f = floatFromJSON(d)
+		}
+		if goType == "float32" {
+			return float32(f)
+		}
+		return f
+	case "uint", "uint8", "uint16", "uint32", "uint64", "uintptr":
+		u, err := strconv.ParseUint(numberText(d), 10, 64)
+		if err != nil {
+			panic(err)
+		}
+		return map[string]any{"uint": uint(u), "uint8": uint8(u), "uint16": uint16(u), "uint32": uint32(u),
+			"uint64": u, "uintptr": uintptr(u)}[goType]
 	}
-	if u, err := strconv.ParseUint(n.String(), 10, 64); err == nil {
-		return u
-	}
-	f, err := n.Float64()
+	n, err := strconv.ParseInt(numberText(d), 10, 64)
 	if err != nil {
 		panic(err)
 	}
-	return f
+	return map[string]any{"int": int(n), "int8": int8(n), "int16": int16(n), "int32": int32(n), "int64": n}[goType]
 }
 
 // assertJSONRoundTrip checks that ToJSON(v) is valid JSON from which v can
@@ -278,6 +291,13 @@ func TestToJSON_RoundTripHostile(t *testing.T) {
 		vals = append(vals, gobspect.FloatValue{V: f}, gobspect.ComplexValue{Real: f, Imag: -f})
 	}
 	vals = append(vals, gobspect.FloatValue{V: math.NaN()}, gobspect.ComplexValue{Real: math.NaN(), Imag: 1})
+	// A decoded value of every type Decoded may hold, and strings that read
+	// like the strings some numbers are written as.
+	for _, d := range []any{int(-5), int8(-8), int16(16), int32(-32), uint(5), uint8(8), uint16(16), uint32(32), uintptr(7),
+		float32(1.5), float32(0.1), float32(math.Inf(-1)), float32(math.NaN()), 0.1, math.Inf(1), math.NaN(), true, false,
+		"NaN", "+Inf", "1.5", "18446744073709551615", "-9223372036854775808"} {
+		vals = append(vals, gobspect.OpaqueValue{Decoded: d, DecodedBy: "d"})
+	}
 	for _, v := range vals {
 		assertJSONRoundTrip(t, v)
 		assertJSONRoundTrip(t, v, gobspect.WithLargeIntsAsStrings(true))
@@ -403,6 +423,41 @@ func TestToJSON_OpaqueDecodedNonFinite(t *testing.T) {
 		out, err = gobspect.ToJSON(gobspect.OpaqueValue{Decoded: d})
 		require.NoError(t, err)
 		assert.Contains(t, string(out), fmt.Sprintf(`"decoded":%q,`, strings.Replace(fmt.Sprint(d), "Inf", "Inf", 1)))
+	}
+}
+
+// TestToJSON_OpaqueDecodedType checks that a decoded number carries the
+// "decodedType" marker, so that it never reads like a decoded string: a NaN
+// float was written exactly as the string "NaN" was, and under
+// WithLargeIntsAsStrings a large uint exactly as its digits were.
+func TestToJSON_OpaqueDecodedType(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		decoded any
+		opts    []gobspect.JSONOption
+		want    string
+	}{
+		{"NaN", math.NaN(), nil, `"decoded":"NaN","decodedType":"float64",`},
+		{"the string NaN", "NaN", nil, `"decoded":"NaN","encoding"`},
+		{"infinity as null", float32(math.Inf(1)), []gobspect.JSONOption{gobspect.WithNonFiniteAsNull(true)},
+			`"decoded":null,"decodedType":"float32",`},
+		{"large uint as a string", uint64(math.MaxUint64), []gobspect.JSONOption{gobspect.WithLargeIntsAsStrings(true)},
+			`"decoded":"18446744073709551615","decodedType":"uint64",`},
+		{"the string of its digits", "18446744073709551615", []gobspect.JSONOption{gobspect.WithLargeIntsAsStrings(true)},
+			`"decoded":"18446744073709551615","encoding"`},
+		{"an int", int8(-3), nil, `"decoded":-3,"decodedType":"int8",`},
+		{"a float that is an integer", 3.0, nil, `"decoded":3,"decodedType":"float64",`},
+		{"a bool", true, nil, `"decoded":true,"encoding"`},
+		{"nothing decoded", nil, nil, `"decoded":null,"encoding"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out, err := gobspect.ToJSON(gobspect.OpaqueValue{Decoded: tc.decoded}, tc.opts...)
+			require.NoError(t, err)
+			assert.Contains(t, string(out), tc.want)
+		})
 	}
 }
 

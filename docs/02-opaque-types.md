@@ -76,7 +76,7 @@ Each `OpaqueValue` records how it was decoded:
 | `Guessed` | `bool` | The decoder was chosen by content alone, not by a name. |
 | `DecodeErr` | `string` | When no decoder succeeded, the error from the last decoder that a name selected or that you registered, prefixed with its `DecodedBy` name. Sniffing failures are not reported: a blob of a type nothing knows fails every sniffer. |
 
-`ToJSON` adds `decodedBy`, `guessed`, and `decodeErr` keys to an opaque node only when they are set.
+`ToJSON` adds `decodedBy`, `guessed`, and `decodeErr` keys to an opaque node only when they are set, and a `decodedType` key, naming the Go type, when `Decoded` is a number.
 
 `Decoded` only ever holds a string, a bool, or a value of a predeclared integer or float type. It never holds a `time.Time`, `big.Int`, `uuid.UUID`, or other wrapper type, so reading the AST never requires importing the original types. Every built-in produces a string.
 
