@@ -327,7 +327,7 @@ The following types are decoded automatically when encountered in a stream, each
 | `net/netip.Addr`, `Prefix`, `AddrPort` | `BinaryMarshaler` | `String()` |
 | Any `TextMarshaler` (pre-Go 1.26 streams) | `TextMarshaler` | UTF-8 string as-is |
 
-Gob often sends these types without a name (always for pointers), so gobspect also recognizes all but the `netip` types by validating their content; such a decode sets `OpaqueValue.Guessed`. Numbers too large to render cheaply (beyond about 9,860 digits, or a `big.Float` of extreme precision or exponent) render in a bounded form instead, so a hostile stream cannot stall decoding. `gobspect.CompareOpaque` orders two decoded numbers or times by value. `WithoutBuiltins()` turns all of this off.
+Gob often sends these types without a name (always for pointers), so gobspect also recognizes all but the `netip` types by validating their content; such a decode sets `OpaqueValue.Guessed`. Numbers too large to render cheaply (beyond about 9,860 digits, a `big.Float` of extreme precision or exponent, or a decimal whose exponent is large for its size) render in a bounded form instead, so a hostile stream cannot stall decoding or inflate it. `gobspect.CompareOpaque` orders two decoded numbers or times by value. `WithoutBuiltins()` turns all of this off.
 
 Unknown `GobEncoder` and `BinaryMarshaler` types are stored as `OpaqueValue` with `Decoded = nil` and rendered as `(TypeName) <hex>`.
 

@@ -268,20 +268,29 @@ func TestSniff_LargeIntIsNotARat(t *testing.T) {
 func TestRenderBigFloat(t *testing.T) {
 	t.Parallel()
 	sqrt2 := func(prec uint) *big.Float { return new(big.Float).SetPrec(prec).Sqrt(big.NewFloat(2)) }
+	// atExp returns mant × 2^exp at precision prec, in an 18-byte blob.
+	atExp := func(prec uint, mant float64, exp int) *big.Float {
+		return new(big.Float).SetMantExp(big.NewFloat(mant), exp).SetPrec(prec)
+	}
 	pi, _, err := big.ParseFloat("3.14159265358979323846264338327950288419716939937510", 10, 200, big.ToNearestEven)
 	require.NoError(t, err)
 	within := []*big.Float{
 		big.NewFloat(1.5), big.NewFloat(-2.25), big.NewFloat(0), big.NewFloat(math.Copysign(0, -1)),
 		big.NewFloat(math.Inf(1)), big.NewFloat(math.Inf(-1)), big.NewFloat(1e300), big.NewFloat(-1e-300),
 		big.NewFloat(math.SmallestNonzeroFloat64), big.NewFloat(math.MaxFloat64), pi,
-		big.NewFloat(1.5).SetPrec(minFloatPrec), sqrt2(maxFloatPrec), new(big.Float).SetMode(big.AwayFromZero).SetFloat64(0.1),
+		big.NewFloat(1.5).SetPrec(1024), sqrt2(maxFloatPrec), new(big.Float).SetMode(big.AwayFromZero).SetFloat64(0.1),
+		// Any 64-bit precision at the extreme exponents, in an 18-byte blob.
+		atExp(64, -0.75, -maxFloatExp), atExp(64, 0.75, maxFloatExp), atExp(1400, 0.75, maxFloatExp),
 	}
 	for _, f := range within {
 		assert.Equal(t, f.Text('f', -1), requireRender(t, renderBigFloat, mustGobEncode(t, f)), "prec %d", f.Prec())
 	}
 	// Past the budget: exact hexadecimal.
 	beyond := []*big.Float{
-		big.NewFloat(1.5).SetPrec(minFloatPrec + 1), // precision the mantissa does not carry
+		big.NewFloat(1.5).SetPrec(2048),  // precision the mantissa does not carry
+		atExp(1024, -0.75, -maxFloatExp), // 130µs for 18 bytes before
+		atExp(100, -0.75, -maxFloatExp),
+		atExp(2800, 0.75, maxFloatExp),
 		sqrt2(maxFloatPrec + 64),
 		new(big.Float).SetMantExp(big.NewFloat(0.75), maxFloatExp+1),
 		new(big.Float).SetMantExp(big.NewFloat(-0.75), -maxFloatExp-1),
@@ -350,7 +359,9 @@ func decimalRaw(t *testing.T, coef *big.Int, exp int32) []byte {
 // library itself.
 func TestRenderDecimal(t *testing.T) {
 	t.Parallel()
-	zeros := strings.Repeat("0", maxDecimalExp)
+	// The plain-notation limit for a one-byte coefficient, in a six-byte blob.
+	const limit = decimalExpPerByte*6 + decimalExpBase
+	zeros := strings.Repeat("0", 200)
 	cases := []struct {
 		coef string
 		exp  int32
@@ -369,13 +380,20 @@ func TestRenderDecimal(t *testing.T) {
 		{"5", -10, "0.0000000005"},
 		{"-5", -10, "-0.0000000005"},
 		{"123456789012345678901234567890123456789", -9, "123456789012345678901234567890.123456789"},
-		{"1", maxDecimalExp, "1" + zeros},
-		{"1", maxDecimalExp + 1, "1e1025"},
+		{"1", limit, "1" + zeros[:limit]},
+		{"1", limit + 1, "1e113"},
+		{"1", 1024, "1e1024"},   // 1,025 characters from six bytes before
 		{"1", 10001, "1e10001"}, // rejected outright before
 		{"-7", math.MaxInt32, "-7e2147483647"},
-		{"1", -maxDecimalExp, "0." + zeros[1:] + "1"},
-		{"1", -maxDecimalExp - 1, "1e-1025"},
-		{"1500", -maxDecimalExp - 3, "15e-1025"},
+		{"1", -limit, "0." + zeros[:limit-1] + "1"},
+		{"1", -limit - 1, "1e-113"},
+		{"10", -limit - 2, "1e-113"}, // trailing zeros move into the exponent first
+		// A larger coefficient allows a larger exponent, 8 more per byte:
+		// 1500 takes seven bytes, and 4294967295 nine.
+		{"1500", -122, "0." + zeros[:118] + "15"},
+		{"1500", -123, "15e-121"},
+		{"4294967295", -136, "0." + zeros[:126] + "4294967295"},
+		{"4294967295", -137, "4294967295e-137"},
 		{"3", math.MinInt32, "3e-2147483648"},
 	}
 	for _, tc := range cases {
@@ -596,7 +614,8 @@ func TestBuiltins_HostileBlobsDecodeFast(t *testing.T) {
 		{"float exp -2^16", floatBlob(finite, 64, -(1 << 16), word...), "Float"},
 		{"float exp max", floatBlob(finite, math.MaxUint32, math.MaxInt32, word...), ""},
 		{"float exp min", floatBlob(finite, math.MaxUint32, math.MinInt32, word...), ""},
-		{"float at the edge of the budget", floatBlob(finite, minFloatPrec, -maxFloatExp, word...), "Float"},
+		{"float at the edge of the budget", floatBlob(finite, 64, -maxFloatExp, word...), "Float"},
+		{"float past the edge of the budget", floatBlob(finite, 1024, -maxFloatExp, word...), "Float"},
 		{"full float mantissa at the edge of the budget", floatBlob(finite, maxFloatPrec, -maxFloatExp, fullMantissa...), "Float"},
 		{"16 MiB big.Int", bigMag(1 << 24), "Int"},
 		{"4 MiB big.Int unnamed", bigMag(1 << 22), ""},
@@ -780,4 +799,161 @@ func TestCompareOpaque_Property(t *testing.T) {
 		}
 		check(t, items)
 	})
+}
+
+// TestCompareOpaque_Budget mixes values within and beyond the comparison
+// budget and checks that CompareOpaque is still a total order: sorted, every
+// earlier value compares below every later one. It also checks the order
+// it promises: by sign, then, within a sign, values within the budget
+// exactly, and positive values beyond the budget after them (negative ones
+// before).
+func TestCompareOpaque_Budget(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(3, 4))
+	// randMag returns a random positive magnitude of about the given bits.
+	randMag := func(bits int) *big.Int {
+		b := make([]byte, bits/8+1)
+		for i := range b {
+			b[i] = byte(rng.Uint32())
+		}
+		b[0] |= 1
+		return new(big.Int).SetBytes(b)
+	}
+	bitsOf := func() int {
+		if rng.IntN(3) == 0 {
+			return maxExactBits + rng.IntN(64)
+		}
+		return rng.IntN(64)
+	}
+	type item struct {
+		ov     OpaqueValue
+		sign   int
+		beyond bool
+		val    *big.Rat // the exact value, for those within the budget
+	}
+	randRat := func() item {
+		num, den := randMag(bitsOf()), randMag(bitsOf())
+		if rng.IntN(2) == 0 {
+			num.Neg(num)
+		}
+		beyond := num.BitLen() > maxExactBits || den.BitLen() > maxExactBits
+		// big.Rat would reduce the fraction at a cost this test does not
+		// need to pay; the blob need not be in lowest terms to compare.
+		raw := slices.Concat([]byte{0x02 | byte(num.Sign()>>1&1)},
+			binary.BigEndian.AppendUint32(nil, uint32(len(num.Bytes()))), num.Bytes(), den.Bytes())
+		return item{OpaqueValue{DecodedBy: "math/big.Rat", Raw: raw}, num.Sign(), beyond, new(big.Rat).SetFrac(num, den)}
+	}
+	randDecimal := func() item {
+		coef, exp := randMag(bitsOf()), int32(rng.IntN(40000)-20000)
+		if rng.IntN(2) == 0 {
+			coef.Neg(coef)
+		}
+		var val *big.Rat
+		beyond := coef.BitLen() > maxExactBits
+		if !beyond {
+			val = new(big.Rat).SetInt(coef)
+			scale := new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(max(exp, -exp))), nil))
+			if exp >= 0 {
+				val.Mul(val, scale)
+			} else {
+				val.Quo(val, scale)
+			}
+		}
+		raw := decimalRaw(t, coef, exp)
+		return item{OpaqueValue{DecodedBy: "github.com/shopspring/decimal.Decimal", Raw: raw}, coef.Sign(), beyond, val}
+	}
+	for name, gen := range map[string]func() item{"big.Rat": randRat, "decimal": randDecimal} {
+		// The values are drawn here, from the one generator, before the
+		// subtests run in parallel.
+		items := make([]item, 60)
+		for i := range items {
+			items[i] = gen()
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			compare := func(a, b item) int {
+				c, ok := CompareOpaque(a.ov, b.ov)
+				require.True(t, ok)
+				return c
+			}
+			slices.SortFunc(items, compare)
+			for i := range items {
+				for j := i + 1; j < len(items); j++ {
+					a, b := items[i], items[j]
+					require.Equal(t, -1, compare(a, b), "%d before %d", i, j)
+					require.Equal(t, 1, compare(b, a), "%d after %d", j, i)
+					require.LessOrEqual(t, a.sign, b.sign)
+					if a.sign != b.sign {
+						continue
+					}
+					if a.beyond != b.beyond {
+						assert.Equal(t, a.sign > 0, b.beyond, "%d and %d", i, j)
+					}
+					if !a.beyond && !b.beyond {
+						assert.LessOrEqual(t, a.val.Cmp(b.val), 0, "%d and %d", i, j)
+					}
+				}
+			}
+		})
+	}
+	t.Run("4 MiB parts", func(t *testing.T) {
+		t.Parallel()
+		mag := bytes.Repeat([]byte{0xA5}, 1<<22)
+		rat := func(den byte) OpaqueValue {
+			raw := slices.Concat([]byte{0x02}, binary.BigEndian.AppendUint32(nil, uint32(len(mag))), mag, mag[:len(mag)-1], []byte{den})
+			return OpaqueValue{DecodedBy: "math/big.Rat", Raw: raw}
+		}
+		dec := func(exp int32) OpaqueValue {
+			return OpaqueValue{DecodedBy: "github.com/shopspring/decimal.Decimal",
+				Raw: slices.Concat(binary.BigEndian.AppendUint32(nil, uint32(exp)), []byte{0x02}, mag)}
+		}
+		ratA, ratB, decA, decB := rat(0xA5), rat(0xA7), dec(-5), dec(-6)
+		start := time.Now()
+		// Beyond the budget, values whose leading bytes agree order by Raw.
+		c, ok := CompareOpaque(ratA, ratB) // took 10s each
+		assert.True(t, ok)
+		assert.Equal(t, -1, c)
+		c, ok = CompareOpaque(ratB, ratA)
+		assert.True(t, ok)
+		assert.Equal(t, 1, c)
+		c, ok = CompareOpaque(decA, decB)
+		assert.True(t, ok)
+		assert.Equal(t, 1, c)
+		assert.Less(t, time.Since(start), time.Second)
+	})
+}
+
+// TestBuiltins_DecodedTextIsBounded checks that no blob decodes to text
+// more than a small multiple of its own length: a six-byte decimal used to
+// become 1,025 characters, so a 64 MiB message could hold gigabytes of
+// decoded text. It tries each format at the edges of its limits.
+func TestBuiltins_DecodedTextIsBounded(t *testing.T) {
+	t.Parallel()
+	const factor = 24
+	ins := New()
+	var blobs [][]byte
+	for _, exp := range []int32{-1 << 20, -2000, -137, -120, -113, -112, -100, 100, 112, 113, 120, 2000, 1 << 20} {
+		for _, coef := range []int64{1, 7, -9, 255, 1500, 1 << 40, -1 << 62} {
+			blobs = append(blobs, decimalRaw(t, big.NewInt(coef), exp))
+		}
+	}
+	for _, prec := range []uint32{1, 24, 53, 64, 83, 84, 200, 1024, 1400, 4096} {
+		for _, exp := range []int32{-maxFloatExp - 1, -maxFloatExp, -500, -1, 1, 500, maxFloatExp, maxFloatExp + 1} {
+			for _, words := range []int{1, 2, 4, 16, 64} {
+				if uint32(words-1)*64 >= prec {
+					continue
+				}
+				mant := bytes.Repeat([]byte{0xA5}, 8*words)
+				mant[0] |= 0x80
+				blobs = append(blobs, floatBlob(finite, prec, exp, mant...))
+			}
+		}
+	}
+	for _, raw := range blobs {
+		ov := OpaqueValue{Encoding: EncodingGob, Raw: raw}
+		ins.decodeOpaque(&ov, "")
+		s, ok := ov.Decoded.(string)
+		require.True(t, ok, "raw %x: %s", raw, ov.DecodeErr)
+		assert.LessOrEqual(t, len(s), factor*len(raw), "raw %x renders as %.60s…", raw, s)
+	}
 }

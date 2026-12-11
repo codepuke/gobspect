@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/big"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -37,8 +38,21 @@ var register = sync.OnceFunc(func() {
 var ins = gobspect.New()
 
 // checkRendering encodes each value through an interface and compares the
-// decoded form with want(value).
-func checkRendering[T any](t *testing.T, builtin string, values []T, want func(T) string) {
+// decoded form with want(value, raw), raw being the value's blob.
+func checkRendering[T any](t *testing.T, builtin string, values []T, want func(v T, raw []byte) string) {
+	t.Helper()
+	for i, ov := range decodeInInterfaces(t, values) {
+		if !assert.Equal(t, want(values[i], ov.Raw), ov.Decoded, "value %d, raw %x: %s", i, ov.Raw, ov.DecodeErr) {
+			continue
+		}
+		assert.Equal(t, builtin, ov.DecodedBy)
+		assert.False(t, ov.Guessed)
+	}
+}
+
+// decodeInInterfaces encodes each value through an interface and returns
+// the opaque values gobspect decodes them to.
+func decodeInInterfaces[T any](t *testing.T, values []T) []gobspect.OpaqueValue {
 	t.Helper()
 	register()
 	var buf bytes.Buffer
@@ -49,15 +63,18 @@ func checkRendering[T any](t *testing.T, builtin string, values []T, want func(T
 	vals, err := ins.Stream(&buf).Collect()
 	require.NoError(t, err)
 	require.Len(t, vals, len(values))
+	ovs := make([]gobspect.OpaqueValue, len(vals))
 	for i, v := range vals {
 		ov, _, ok := findOpaque(v, "")
 		require.True(t, ok)
-		if !assert.Equal(t, want(values[i]), ov.Decoded, "value %d, raw %x: %s", i, ov.Raw, ov.DecodeErr) {
-			continue
-		}
-		assert.Equal(t, builtin, ov.DecodedBy)
-		assert.False(t, ov.Guessed)
+		ovs[i] = ov
 	}
+	return ovs
+}
+
+// ignoreRaw adapts a rendering function that does not depend on the blob.
+func ignoreRaw[T any](render func(T) string) func(T, []byte) string {
+	return func(v T, _ []byte) string { return render(v) }
 }
 
 func newRand(t *testing.T) *rand.Rand {
@@ -118,7 +135,7 @@ func TestDifferential_Time(t *testing.T) {
 		}
 		values = append(values, tm)
 	}
-	checkRendering(t, "time.Time", values, func(tm time.Time) string { return tm.Format(time.RFC3339Nano) })
+	checkRendering(t, "time.Time", values, ignoreRaw(func(tm time.Time) string { return tm.Format(time.RFC3339Nano) }))
 }
 
 // The zone offsets, in seconds, that time.Time.MarshalBinary can encode:
@@ -146,7 +163,7 @@ func TestDifferential_BigInt(t *testing.T) {
 	for range 2000 {
 		values = append(values, randInt(rng, 600))
 	}
-	checkRendering(t, "math/big.Int", values, (*big.Int).String)
+	checkRendering(t, "math/big.Int", values, ignoreRaw((*big.Int).String))
 }
 
 func TestDifferential_BigRat(t *testing.T) {
@@ -160,7 +177,7 @@ func TestDifferential_BigRat(t *testing.T) {
 		}
 		values = append(values, new(big.Rat).SetFrac(randInt(rng, 40), den))
 	}
-	checkRendering(t, "math/big.Rat", values, (*big.Rat).RatString)
+	checkRendering(t, "math/big.Rat", values, ignoreRaw((*big.Rat).RatString))
 }
 
 func TestDifferential_BigFloat(t *testing.T) {
@@ -178,16 +195,41 @@ func TestDifferential_BigFloat(t *testing.T) {
 		}
 		values = append(values, big.NewFloat(f))
 	}
+	// Every float64 renders in decimal, as the documentation promises.
+	checkRendering(t, "math/big.Float", values, ignoreRaw(func(f *big.Float) string { return f.Text('f', -1) }))
+
+	values = values[:0]
 	for range 1000 {
-		// Within the rendering budget: up to 1024 bits of precision and
-		// binary exponents within ±1100.
-		prec := 1 + uint(rng.IntN(1024))
-		mant := randInt(rng, int(prec/8)+1)
+		// Precisions up to and past the 4096-bit limit, exponents up to and
+		// past ±1100, and mantissas of any length the precision allows.
+		prec := 1 + uint(rng.IntN(4200))
+		mant := randInt(rng, rng.IntN(int(prec/8)+2))
 		f := new(big.Float).SetPrec(prec).SetMode(modes[rng.IntN(len(modes))]).SetInt(mant)
-		f.SetMantExp(f, rng.IntN(2000)-1000-f.MantExp(nil))
+		f.SetMantExp(f, rng.IntN(2400)-1200-f.MantExp(nil))
 		values = append(values, f)
 	}
-	checkRendering(t, "math/big.Float", values, func(f *big.Float) string { return f.Text('f', -1) })
+	checkRendering(t, "math/big.Float", values, func(f *big.Float, raw []byte) string {
+		if floatInDecimal(f, len(raw)) {
+			return f.Text('f', -1)
+		}
+		return f.Text('x', -1)
+	})
+}
+
+// floatInDecimal is the rule docs/02-opaque-types.md gives for rendering a
+// big.Float in decimal rather than in hexadecimal: an exponent within ±1100,
+// a precision of at most 4096 bits, and, with f = prec - exp, a work
+// estimate f × max(prec, f) of at most 77,824 per byte of the blob.
+func floatInDecimal(x *big.Float, blobLen int) bool {
+	if x.IsInf() || x.Sign() == 0 {
+		return true
+	}
+	prec, exp := int(x.Prec()), x.MantExp(nil)
+	work := 0
+	if f := prec - exp; f > 0 {
+		work = f * max(prec, f)
+	}
+	return exp >= -1100 && exp <= 1100 && prec <= 4096 && work <= 77824*blobLen
 }
 
 func TestDifferential_UUID(t *testing.T) {
@@ -201,7 +243,7 @@ func TestDifferential_UUID(t *testing.T) {
 		}
 		values = append(values, u)
 	}
-	checkRendering(t, "github.com/google/uuid.UUID", values, uuid.UUID.String)
+	checkRendering(t, "github.com/google/uuid.UUID", values, ignoreRaw(uuid.UUID.String))
 }
 
 // TestDifferential_UUIDGuesses decodes random UUIDs that gob leaves unnamed
@@ -243,7 +285,9 @@ func TestDifferential_Decimal(t *testing.T) {
 	t.Parallel()
 	rng := newRand(t)
 	values := []decimal.Decimal{{}, decimal.Zero, decimal.New(0, -5), decimal.New(-1500, -1), decimal.New(1, 1024),
-		decimal.New(-1, -1024), decimal.RequireFromString("123.4500"), decimal.NewFromFloat(0.1)}
+		decimal.New(-1, -1024), decimal.RequireFromString("123.4500"), decimal.NewFromFloat(0.1),
+		decimal.New(1, 112), decimal.New(-1, -112), decimal.New(1, 113), decimal.New(-1, -113), decimal.New(1500, -123),
+		decimal.NewFromFloat(math.SmallestNonzeroFloat64), decimal.NewFromFloat(math.MaxFloat64)}
 	for range 2000 {
 		var d decimal.Decimal
 		exp := int32(rng.IntN(240) - 120)
@@ -257,5 +301,34 @@ func TestDifferential_Decimal(t *testing.T) {
 		}
 		values = append(values, d)
 	}
-	checkRendering(t, "github.com/shopspring/decimal.Decimal", values, decimal.Decimal.String)
+	for i, ov := range decodeInInterfaces(t, values) {
+		d := values[i]
+		require.Equal(t, "github.com/shopspring/decimal.Decimal", ov.DecodedBy, "value %d, raw %x: %s", i, ov.Raw, ov.DecodeErr)
+		got, ok := ov.Decoded.(string)
+		require.True(t, ok)
+		// Within its limit a decimal renders as String does, and past it in
+		// exponent form; either way, the text is the decimal's value.
+		if decimalInPlain(d, len(ov.Raw)) {
+			assert.Equal(t, d.String(), got, "value %d, raw %x", i, ov.Raw)
+		} else {
+			assert.Contains(t, got, "e", "value %d, raw %x", i, ov.Raw)
+		}
+		parsed, err := decimal.NewFromString(got)
+		if assert.NoError(t, err, "value %d renders as %q", i, got) {
+			assert.True(t, parsed.Equal(d), "value %d: %s renders as %s", i, d, got)
+		}
+	}
+}
+
+// decimalInPlain is the rule docs/02-opaque-types.md gives for rendering a
+// decimal in plain notation: an exponent, once any trailing zeros of the
+// coefficient are moved into a negative one, within ±(8 × the blob's length
+// + 64).
+func decimalInPlain(d decimal.Decimal, blobLen int) bool {
+	exp := int(d.Exponent())
+	if digits := d.Coefficient().String(); exp < 0 && d.Sign() != 0 {
+		exp += len(digits) - len(strings.TrimRight(digits, "0"))
+	}
+	limit := 8*blobLen + 64
+	return d.Sign() == 0 || (exp >= -limit && exp <= limit)
 }

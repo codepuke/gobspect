@@ -84,7 +84,7 @@ The enclosing interface name is not a field of `OpaqueValue`: it is the `TypeNam
 
 ## Built-in Decoders
 
-Each built-in renders exactly what the real type's own `String` (or `Format`, or `Text`) method renders, within a rendering budget that keeps hostile input cheap. Beyond the budget, a value renders in an exact or clearly marked bounded form whose cost is linear in the blob's size.
+Each built-in renders exactly what the real type's own `String` (or `Format`, or `Text`) method renders, within a rendering budget that keeps hostile input cheap. Beyond the budget, a value renders in an exact or clearly marked bounded form whose cost is linear in the blob's size. The budget is tied to the blob's size where the text or the time would otherwise not be: no blob decodes to text more than a couple of dozen times its own length, nor takes more than a few microseconds per byte, so a stream's decoded form stays within a constant multiple of the stream.
 
 | Type | Wire name | Encoding | Rendered as | Sniffed |
 |---|---|---|---|---|
@@ -147,13 +147,19 @@ Within the budget (each magnitude up to 2¹⁵ bits, 4 KiB or about 9,860 digits
 
 The decoder validates every field the real type's `GobDecode` leaves unchecked: a rounding mode of 7 makes `GobDecode` itself panic later. The mantissa may not have more words than the precision needs.
 
-`Text('f', -1)` takes time that grows with the precision and the exponent, both of which come off the wire: a 49-byte stream took more than 8 seconds, and some blobs ran for minutes. The decoder renders `Text('f', -1)` when the binary exponent is within ±1100 (every float64 qualifies) and the precision is at most 1024 bits, or up to 4096 bits when the blob carries that many mantissa bits. Beyond that it renders the exact hexadecimal form `Text('x', -1)`, such as `0x1.8p+2000`, and beyond the 2¹⁵-bit mantissa budget a bounded hex form prefixed with `~`.
+`Text('f', -1)` takes time that grows with the precision and the exponent, both of which come off the wire: a 49-byte stream took more than 8 seconds, some blobs ran for minutes, and even an 18-byte blob of 1024-bit precision took 130 µs. To find the shortest decimal, `Text` works with the value's neighbours at its precision, which have f = prec − exp fractional bits (exp being the binary exponent `MantExp` reports), and its time grows as f × max(prec, f). The decoder renders `Text('f', -1)` when:
+
+- the binary exponent is within ±1100,
+- the precision is at most 4096 bits, and
+- f × max(prec, f) is at most 77,824 for each byte of the blob.
+
+Every value of up to 64 bits of precision within ±1100 qualifies, so every float64 does, and the most a blob can cost is a few microseconds per byte. Beyond that the decoder renders the exact hexadecimal form `Text('x', -1)`, such as `0x1.8p+2000` or `0x1p+00` for a 1 held at 2048 bits of precision, and beyond the 2¹⁵-bit mantissa budget a bounded hex form prefixed with `~`.
 
 ### shopspring/decimal.Decimal
 
 `GobEncode` calls `MarshalBinary`: a 4-byte big-endian int32 exponent, then the coefficient encoded as a `big.Int`. The value is coefficient × 10^exponent. The zero `Decimal{}` encodes as four zero bytes with no coefficient.
 
-The rendering matches `Decimal.String`: plain notation, with trailing zeros after the decimal point removed (`-123.4500` renders as `-123.45`). An exponent outside ±1024, which `String` would expand to a thousand or more digits, renders as coefficient `e` exponent instead, such as `1e10001`. A coefficient beyond the 2¹⁵-bit budget renders bounded, as for `big.Int`.
+The rendering matches `Decimal.String`: plain notation, with trailing zeros after the decimal point removed (`-123.4500` renders as `-123.45`). Plain notation spells out a zero for each unit of the exponent, so a six-byte blob holding 1 × 10¹⁰²⁴ would become 1,025 characters. An exponent beyond ±(8 × the blob's length + 64) therefore renders as coefficient `e` exponent instead, such as `1e1024`: ±112 for a one-byte coefficient, ±136 for a four-byte one, enough for money and measurements but not for every `NewFromFloat` result (`5e-324` stays `5e-324`). The exponent is the one after the coefficient's trailing zeros are moved into a negative exponent, as `String` moves them: `1500` × 10⁻¹²³ renders as `15e-121`. A coefficient beyond the 2¹⁵-bit budget renders bounded, as for `big.Int`.
 
 ### UUID
 
@@ -166,6 +172,8 @@ These arrive as `BinaryMarshalerT` and are decoded by the standard library's own
 ## Comparing Opaque Values
 
 `CompareOpaque(a, b OpaqueValue) (cmp int, ok bool)` orders two values decoded by the same built-in, by the values they encode rather than by their text: `big.Int`, `big.Rat`, `big.Float`, and `decimal.Decimal` numerically (so `9` sorts before `10` and `-2` before `-1`), and `time.Time` by instant, then by zone offset, with UTC before an offset of zero. It reports `ok == false` for values decoded by different decoders, by a decoder with no order (UUID, netip, your own), or not decoded at all. Values that are equal but encoded differently, such as the decimals `1.5` and `1.50`, are ordered by their raw bytes, so `cmp` is 0 only for identical blobs.
+
+Comparing two `big.Rat` values or two decimals exactly means multiplying them, which takes time that grows faster than their size: two rationals with 4 MiB parts took 10 seconds. So comparison has the same 2¹⁵-bit budget as rendering. A `big.Rat` with a numerator or denominator beyond it, or a decimal with a coefficient beyond it, sorts after every value of its sign within the budget (before them, if negative), and among such values by approximate magnitude, computed from the length and leading bytes, then by raw bytes. Where each value falls depends on that value alone, so the order is still total and consistent, and `cmp` is still 0 only for identical blobs; it is just not exactly numeric for numbers of more than about 9,860 digits. Every comparison takes at most about a hundred microseconds, or time linear in the blobs' size beyond the budget.
 
 ## Adding Your Own Decoders
 

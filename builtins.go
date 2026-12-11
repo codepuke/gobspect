@@ -148,11 +148,20 @@ func (b *builtin) decode(raw []byte, ins *Inspector, guessed bool) (any, error) 
 //
 // It reports ok only when a and b were decoded by the same built-in that
 // defines an order (their DecodedBy is equal) and both blobs are well
-// formed. Values that are equal but encoded differently, such as the
+// formed; it does not repeat the costliest check, that a big.Rat is in
+// lowest terms. Values that are equal but encoded differently, such as the
 // decimals 1.5 and 1.50 or a big.Float at two precisions, are ordered by
-// their Raw bytes, so cmp is 0 only for identical blobs. Comparing very
-// large rationals or decimals multiplies them, which costs time superlinear
-// in their size.
+// their Raw bytes, so cmp is 0 only for identical blobs.
+//
+// Comparing two big.Rat values, or two decimals, exactly means multiplying
+// them, at a cost that grows faster than their size. So a big.Rat with a
+// numerator or denominator of more than 2^15 bits, or a decimal with a
+// coefficient that large, is beyond the comparison budget: it sorts after
+// every value of its sign within the budget (before them, if negative), and
+// among such values by approximate magnitude, then by Raw. Each value's
+// place in that order depends on the value alone, so the order stays total
+// and consistent, and every comparison takes time linear in the blobs'
+// size, or at most about a hundred microseconds within the budget.
 func CompareOpaque(a, b OpaqueValue) (cmp int, ok bool) {
 	if a.DecodedBy == "" || a.DecodedBy != b.DecodedBy {
 		return 0, false
@@ -180,24 +189,61 @@ func CompareOpaque(a, b OpaqueValue) (cmp int, ok bool) {
 const (
 	// maxExactBits bounds the magnitude, in bits, of a big.Int, of each part
 	// of a big.Rat and of a decimal coefficient rendered in decimal: 4 KiB,
-	// about 9,860 digits. Larger ones render as boundedHex.
+	// about 9,860 digits. Larger ones render as boundedHex, and CompareOpaque
+	// does not multiply them.
 	maxExactBits = 1 << 15
-	// maxDecimalExp bounds the decimal exponent a decimal renders in full.
-	// Past it the decimal renders as coefficient "e" exponent.
-	maxDecimalExp = 1 << 10
-	// maxFloatExp bounds the binary exponent of a big.Float rendered in
-	// decimal. It covers every value a float64 can hold.
-	maxFloatExp = 1100
-	// A big.Float of any precision up to minFloatPrec renders in decimal,
-	// and of up to maxFloatPrec when its blob carries that many mantissa
-	// bits. Higher precisions, or larger exponents, render in exact
-	// hexadecimal ('x' format).
-	minFloatPrec = 1 << 10
-	maxFloatPrec = 1 << 12
+	// A decimal renders in plain notation when its exponent is within
+	// ±(decimalExpPerByte × the blob's length + decimalExpBase), ±112 for a
+	// one-byte coefficient; past it, as coefficient "e" exponent. Plain
+	// notation spells out a zero per unit of exponent, so tying the bound
+	// to the blob's size keeps the text within a small multiple of the
+	// bytes that carried it: a six-byte blob once became 1,025 characters.
+	decimalExpPerByte = 8
+	decimalExpBase    = 64
+	// A big.Float renders in decimal when its binary exponent is within
+	// ±maxFloatExp, its precision is at most maxFloatPrec, and floatWork is
+	// at most floatWorkPerByte per byte of its blob; otherwise in exact
+	// hexadecimal ('x' format). The bounds admit every value of up to 64
+	// bits of precision within ±maxFloatExp, and so every float64, and cost
+	// at most a few microseconds per byte of the blob, and a millisecond
+	// in all.
+	maxFloatExp      = 1100
+	maxFloatPrec     = 1 << 12
+	floatWorkPerByte = 76 << 10
 	// boundedHexBytes is how many leading bytes of a magnitude a bounded
 	// form shows.
 	boundedHexBytes = 8
 )
+
+// floatWork estimates the work of rendering a big.Float of precision prec
+// and binary exponent exp with Text('f', -1). The shortest-decimal search
+// works with the value's bounds at precision prec, which have f = prec - exp
+// fractional bits; converting them to decimal takes time proportional to f
+// times the length of the decimal, which is proportional to max(prec, f).
+func floatWork(prec, exp int) int {
+	f := prec - exp
+	if f <= 0 {
+		return 0
+	}
+	return f * max(prec, f)
+}
+
+// approxLog2 returns about log2 of a canonical big-endian magnitude, from its
+// length and leading bytes, or 0 for zero. It orders values beyond the
+// comparison budget: it is a function of the magnitude alone, so it orders
+// them consistently, though values that agree in their leading 64 bits may
+// order differently than their exact values would.
+func approxLog2(abs []byte) float64 {
+	n := min(len(abs), 8)
+	var top uint64
+	for _, b := range abs[:n] {
+		top = top<<8 | uint64(b)
+	}
+	if top == 0 {
+		return 0
+	}
+	return math.Log2(float64(top)) + float64(8*(len(abs)-n))
+}
 
 // bitLen returns the bit length of a canonical big-endian magnitude.
 func bitLen(abs []byte) int {
@@ -434,6 +480,25 @@ type ratBlob struct {
 // is always in lowest terms; its denominator is 1 for an integer, or absent
 // for the zero value.
 func parseBigRat(raw []byte) (ratBlob, error) {
+	r, err := parseRatShape(raw)
+	if err == nil && len(r.den) > 0 && !r.oneDen() && !coprime(r.num, r.den) {
+		return ratBlob{}, errors.New("not in lowest terms")
+	}
+	return r, err
+}
+
+// oneDen reports whether r's denominator is spelled out as 1.
+func (r ratBlob) oneDen() bool { return len(r.den) == 1 && r.den[0] == 1 }
+
+// beyondBudget reports whether either part of r is too large for
+// CompareOpaque to multiply.
+func (r ratBlob) beyondBudget() bool {
+	return bitLen(r.num) > maxExactBits || bitLen(r.den) > maxExactBits
+}
+
+// parseRatShape is parseBigRat without the check that the value is in
+// lowest terms, which is the costly one.
+func parseRatShape(raw []byte) (ratBlob, error) {
 	if len(raw) < 5 {
 		return ratBlob{}, fmt.Errorf("length %d, want at least 5", len(raw))
 	}
@@ -445,7 +510,6 @@ func parseBigRat(raw []byte) (ratBlob, error) {
 		return ratBlob{}, fmt.Errorf("numerator length %d exceeds the %d bytes left", n, len(raw)-5)
 	}
 	r := ratBlob{neg: raw[0]&1 == 1, num: raw[5 : 5+n], den: raw[5+n:]}
-	oneDen := len(r.den) == 1 && r.den[0] == 1
 	switch {
 	case len(r.num) > 0 && r.num[0] == 0:
 		return ratBlob{}, errors.New("leading zero byte in numerator")
@@ -453,10 +517,8 @@ func parseBigRat(raw []byte) (ratBlob, error) {
 		return ratBlob{}, errors.New("leading zero byte in denominator")
 	case len(r.num) == 0 && r.neg:
 		return ratBlob{}, errors.New("negative zero")
-	case len(r.num) == 0 && len(r.den) > 0 && !oneDen:
+	case len(r.num) == 0 && len(r.den) > 0 && !r.oneDen():
 		return ratBlob{}, errors.New("zero with a denominator other than 1")
-	case len(r.den) > 0 && !oneDen && !coprime(r.num, r.den):
-		return ratBlob{}, errors.New("not in lowest terms")
 	}
 	return r, nil
 }
@@ -478,19 +540,20 @@ func renderBigRat(raw []byte, _ string) (string, error) {
 		return "", err
 	}
 	s := formatMagnitude(r.neg, r.num)
-	if len(r.den) == 0 || (len(r.den) == 1 && r.den[0] == 1) {
+	if len(r.den) == 0 || r.oneDen() {
 		return s, nil
 	}
 	return s + "/" + formatMagnitude(false, r.den), nil
 }
 
-// compareBigRat orders math/big.Rat blobs numerically.
+// compareBigRat orders math/big.Rat blobs numerically, within the
+// comparison budget; see CompareOpaque.
 func compareBigRat(a, b []byte) (int, error) {
-	x, err := parseBigRat(a)
+	x, err := parseRatShape(a)
 	if err != nil {
 		return 0, err
 	}
-	y, err := parseBigRat(b)
+	y, err := parseRatShape(b)
 	if err != nil {
 		return 0, err
 	}
@@ -499,11 +562,27 @@ func compareBigRat(a, b []byte) (int, error) {
 		return cmp.Compare(sx, sy), nil
 	}
 	c := 0
-	if sx != 0 {
+	switch bx, by := x.beyondBudget(), y.beyondBudget(); {
+	case sx == 0:
+	case bx != by:
+		c = sx * budgetOrder(bx)
+	case bx:
+		c = sx * cmp.Compare(approxLog2(x.num)-approxLog2(x.den), approxLog2(y.num)-approxLog2(y.den))
+	default:
 		c = sx * compareFractions(x.num, x.den, y.num, y.den)
 	}
 	// Equal values: an integer with and without its denominator of 1.
 	return cmp.Or(c, bytes.Compare(a, b)), nil
+}
+
+// budgetOrder orders a positive value beyond the comparison budget after
+// one within it: it returns 1 if the first of two values is the one beyond
+// it, and -1 if the second is.
+func budgetOrder(firstBeyond bool) int {
+	if firstBeyond {
+		return 1
+	}
+	return -1
 }
 
 // compareFractions compares the positive fractions an/ad and bn/bd, where
@@ -596,11 +675,10 @@ func renderBigFloat(raw []byte, _ string) (string, error) {
 	if f.IsInf() || f.Sign() == 0 {
 		return f.Text('f', -1), nil
 	}
-	exp := f.MantExp(nil)
-	words := (len(raw) - 10) / 8
-	precLimit := min(maxFloatPrec, max(minFloatPrec, 64*words))
+	exp, prec := f.MantExp(nil), int(f.Prec())
 	switch {
-	case exp >= -maxFloatExp && exp <= maxFloatExp && f.Prec() <= uint(precLimit):
+	case exp >= -maxFloatExp && exp <= maxFloatExp && prec <= maxFloatPrec &&
+		floatWork(prec, exp) <= floatWorkPerByte*len(raw):
 		return f.Text('f', -1), nil
 	case f.MinPrec() <= maxExactBits:
 		return f.Text('x', -1), nil
@@ -692,8 +770,8 @@ func renderDecimal(raw []byte, _ string) (string, error) {
 		exp += len(digits) - len(trimmed)
 		digits = trimmed
 	}
-	switch {
-	case exp > maxDecimalExp || exp < -maxDecimalExp:
+	switch limit := decimalExpPerByte*len(raw) + decimalExpBase; {
+	case exp > limit || exp < -limit:
 		return sign + digits + "e" + strconv.Itoa(exp), nil
 	case exp >= 0:
 		return sign + digits + strings.Repeat("0", exp), nil
@@ -704,7 +782,8 @@ func renderDecimal(raw []byte, _ string) (string, error) {
 	return sign + "0." + strings.Repeat("0", -exp-len(digits)) + digits, nil
 }
 
-// compareDecimal orders decimal.Decimal blobs numerically.
+// compareDecimal orders decimal.Decimal blobs numerically, within the
+// comparison budget; see CompareOpaque.
 func compareDecimal(a, b []byte) (int, error) {
 	x, err := parseDecimal(a)
 	if err != nil {
@@ -719,11 +798,24 @@ func compareDecimal(a, b []byte) (int, error) {
 		return cmp.Compare(sx, sy), nil
 	}
 	c := 0
-	if sx != 0 {
+	switch bx, by := bitLen(x.abs) > maxExactBits, bitLen(y.abs) > maxExactBits; {
+	case sx == 0:
+	case bx != by:
+		c = sx * budgetOrder(bx)
+	case bx:
+		c = sx * cmp.Compare(x.approxLog2(), y.approxLog2())
+	default:
 		c = sx * compareScaled(x.abs, int64(x.exp), y.abs, int64(y.exp))
 	}
 	// Equal values: the same number at different scales, such as 1.5 and 1.50.
 	return cmp.Or(c, bytes.Compare(a, b)), nil
+}
+
+// approxLog2 returns about log2 of d's magnitude; see the function of the
+// same name.
+func (d decimalBlob) approxLog2() float64 {
+	const log2of10 = 3.321928094887362347870319429489390175864831393
+	return approxLog2(d.abs) + float64(d.exp)*log2of10
 }
 
 // compareScaled compares the positive values a×10^ea and b×10^eb.
