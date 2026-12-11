@@ -639,7 +639,7 @@ func compareOpaques(a, b OpaqueValue) int {
 	if r := compareBlobs(a, b); r != 0 {
 		return r
 	}
-	return cmp.Or(strings.Compare(a.TypeName, b.TypeName), strings.Compare(a.Encoding, b.Encoding))
+	return cmp.Or(strings.Compare(a.TypeName, b.TypeName), strings.Compare(string(a.Encoding), string(b.Encoding)))
 }
 
 // compareBlobs orders the blobs of two opaques with the same DecodedBy: by
@@ -918,7 +918,7 @@ func (c Comparer) appendKey(b []byte, v Value) []byte {
 	case OpaqueValue:
 		b = appendKeyString(append(b, keyOpaque), v.DecodedBy)
 		b = appendKeyString(b, v.TypeName)
-		b = appendKeyString(b, v.Encoding)
+		b = appendKeyString(b, string(v.Encoding))
 		return appendKeyString(b, string(v.Raw))
 	case StructValue:
 		b = appendKeyString(append(b, keyStruct), v.TypeName)
