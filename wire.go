@@ -10,6 +10,8 @@ import (
 // Gob varint encoding: if the first byte b < 128, the value is b.
 // Otherwise b is the negated byte count (e.g. 0xFF → 1 byte, 0xFE → 2 bytes),
 // and the value follows as a big-endian unsigned integer.
+//
+// It returns io.EOF only if r is exhausted before the first byte.
 func decodeUint(r io.ByteReader) (uint64, error) {
 	b, err := r.ReadByte()
 	if err != nil {
@@ -20,13 +22,18 @@ func decodeUint(r io.ByteReader) (uint64, error) {
 	}
 	n := -int(int8(b))
 	if n > 8 {
-		return 0, fmt.Errorf("gob: encoded unsigned integer out of range")
+		return 0, fmt.Errorf("encoded unsigned integer out of range")
 	}
 	var x uint64
 	for range n {
 		b, err = r.ReadByte()
 		if err != nil {
-			return 0, fmt.Errorf("gob: reading uint byte: %w", err)
+			// The first byte promised more; the input ending here is a
+			// truncation, not a clean end.
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return 0, err
 		}
 		x = x<<8 | uint64(b)
 	}
@@ -57,20 +64,23 @@ func decodeInt(r io.ByteReader) (int64, error) {
 // Either way a hostile length cannot force a large allocation up front.
 func readBytes(r io.ByteReader, n uint64) ([]byte, error) {
 	if n > 1<<30 {
-		return nil, fmt.Errorf("gob: size too large: %d", n)
+		return nil, fmt.Errorf("size too large: %d", n)
 	}
 	capHint := uint64(4096)
 	if rem := srcRemaining(r); rem >= 0 {
 		if n > uint64(rem) {
-			return nil, fmt.Errorf("gob: size %d exceeds %d remaining message bytes", n, rem)
+			return nil, fmt.Errorf("size %d exceeds %d remaining message bytes", n, rem)
 		}
 		capHint = n
 	}
 	buf := make([]byte, 0, min(n, capHint))
-	for i := uint64(0); i < n; i++ {
+	for range n {
 		b, err := r.ReadByte()
 		if err != nil {
-			return nil, fmt.Errorf("gob: reading byte %d of %d: %w", i, n, err)
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
 		}
 		buf = append(buf, b)
 	}
@@ -180,7 +190,7 @@ func (sr *structReader) nextField() int {
 	// only come from a corrupt stream, and converting it to int unchecked
 	// would wrap negative and masquerade as end-of-struct with no error.
 	if delta > 1<<16 {
-		sr.err = fmt.Errorf("gob: field delta %d out of range in bootstrap struct", delta)
+		sr.err = fmt.Errorf("field delta %d out of range in bootstrap struct", delta)
 		return -1
 	}
 	sr.field += int(delta)
@@ -224,7 +234,7 @@ func (sr *structReader) skipUnknownField() {
 	// We can't safely skip a gob value without its type descriptor.
 	// Mark the error so callers surface the problem immediately.
 	if sr.err == nil {
-		sr.err = fmt.Errorf("gob: unexpected field %d in bootstrap struct", sr.field)
+		sr.err = fmt.Errorf("unexpected field %d in bootstrap struct", sr.field)
 	}
 }
 
@@ -354,7 +364,7 @@ func decodeWireStructType(r io.ByteReader) (*wireStructType, error) {
 				break
 			}
 			if count > 1<<16 {
-				sr.err = fmt.Errorf("gob: struct field count %d exceeds limit", count)
+				sr.err = fmt.Errorf("struct field count %d exceeds limit", count)
 				break
 			}
 			t.Fields = make([]wireFieldType, count)
@@ -399,9 +409,6 @@ func decodeWireType(r io.ByteReader) (wireTypeDef, error) {
 	sr := newStructReader(r)
 	var def wireTypeDef
 	for field := sr.nextField(); field > 0; field = sr.nextField() {
-		if sr.err != nil {
-			break
-		}
 		var err error
 		switch field {
 		case 1:
@@ -422,7 +429,7 @@ func decodeWireType(r io.ByteReader) (wireTypeDef, error) {
 			sr.skipUnknownField()
 		}
 		if err != nil {
-			return wireTypeDef{}, fmt.Errorf("gob: decoding wireType field %d: %w", field, err)
+			return wireTypeDef{}, fmt.Errorf("decoding wireType field %d: %w", field, err)
 		}
 	}
 	return def, sr.err

@@ -32,7 +32,7 @@ func TestDecodeStructValue_LargeDeltaNoPanic(t *testing.T) {
 	ins := New()
 	sd := newStreamDecoder(wrapWithLimit(bytes.NewReader(nil), 0))
 	vd := newValueDecoder(ins, sd)
-	mr := &messageReader{cur: bytes.NewReader(overflowDelta)}
+	mr := newMessageReader(overflowDelta, 0, 0, 1)
 
 	_, err := vd.decodeStructValue(65, def, mr)
 	require.Error(t, err, "expected an error, not a panic")
@@ -56,7 +56,7 @@ func TestDecodeStructValue_DeltaEqualToFieldCount_Error(t *testing.T) {
 	ins := New()
 	sd := newStreamDecoder(wrapWithLimit(bytes.NewReader(nil), 0))
 	vd := newValueDecoder(ins, sd)
-	mr := &messageReader{cur: bytes.NewReader(deltaBytes)}
+	mr := newMessageReader(deltaBytes, 0, 0, 1)
 
 	_, err := vd.decodeStructValue(65, def, mr)
 	require.Error(t, err)

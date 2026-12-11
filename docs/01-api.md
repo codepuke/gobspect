@@ -30,7 +30,7 @@ func WithSkipCorruptValues(b bool) Option // skip corrupt value messages instead
 ins := gobspect.New(gobspect.WithReadLimit(10 << 20)) // 10 MiB
 ```
 
-`WithSkipCorruptValues` makes the inspector continue past individual value messages that fail to decode — useful for archived logs with occasional bad records. Each skipped message is counted and available via `Stream.SkipCount`. Errors in type-definition messages remain fatal, because they would leave the type registry inconsistent and every subsequent value undecodable.
+`WithSkipCorruptValues` makes the inspector continue past individual value messages that fail to decode — useful for archived logs with occasional bad records. Each skipped message is counted and available via `Stream.SkipCount`. Framing errors (a bad length prefix, a truncated stream) and errors in type-definition messages remain fatal, even when an interface value pulls the definition in from a later message, because they would leave the decoder out of step with the stream or the type registry inconsistent.
 
 ### Registering opaque decoders
 
@@ -120,6 +120,26 @@ func (s *Stream) SkipCount() int
 ```
 
 Reports how many corrupt value messages have been skipped so far under `WithSkipCorruptValues`. Always zero in strict mode.
+
+### Errors
+
+Every error a `Stream` returns — from `Values`, `Collect`, `Messages`, `Schema`, or `Stats` — is a `*DecodeError`:
+
+```go
+type DecodeError struct {
+    Message int    // index of the message being read when decoding stopped
+    Offset  int64  // stream offset just past the last byte consumed
+    Path    string // failing item inside the value, e.g. ".Lines[1].Qty"
+    Err     error  // the cause
+}
+
+func (e *DecodeError) Error() string // "gob: message 3 at offset 120, path .Lines[1]: …"
+func (e *DecodeError) Unwrap() error
+```
+
+`Path` uses Go-like syntax: `.Field` for a struct field, `[3]` for a slice or array element, `["key"]` for the value under a scalar map key, `{key 3}` or `{value 3}` for the key or value of the fourth map entry when the key can't be shown, and `.(T)` for an interface's concrete value. Paths deeper than 32 segments keep their outer and inner 16. `Path` is empty for failures outside a value, such as framing or type definitions.
+
+Use `errors.AsType[*gobspect.DecodeError]` (or `errors.As`) to read the position, and `errors.Is` to match the cause. A stream that ends partway through a message — including in the middle of a value whose interface fields continue into a later message — matches `io.ErrUnexpectedEOF`. A stream that ends cleanly between messages simply ends the iteration, so no error ever matches `io.EOF`.
 
 ## The Value AST
 

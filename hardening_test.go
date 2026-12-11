@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/gob"
+	"errors"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -53,10 +55,10 @@ func decodeStreamErr(t *testing.T, data []byte) error {
 	return err
 }
 
-// TestHostile_SelfReferentialSliceType ensures a slice type whose element is
-// itself is rejected by the depth guard instead of exhausting the goroutine
-// stack (an unrecoverable fatal error).
-func TestHostile_SelfReferentialSliceType(t *testing.T) {
+// selfSliceStream returns a stream defining type 65 as a slice of itself,
+// then one value of it nested depth levels deep, each level announcing count
+// elements but holding only the next level.
+func selfSliceStream(depth int, count uint64) []byte {
 	// Type def: ID 65 = sliceType{Common{Name:"a", ID:65}, Elem:65}.
 	// wireType field 2 (SliceT): structType{ field1 Common, field2 Elem }.
 	common := structBody(
@@ -70,19 +72,52 @@ func TestHostile_SelfReferentialSliceType(t *testing.T) {
 	wireType := structBody(fieldEntry(2, sliceT))
 	typeDef := append(gobInt(-65), wireType...)
 
-	// Value message: type ID 65, singleton uint(0), then N nested counts of 1,
-	// each buying one recursion level (N just over maxDecodeDepth of 10000),
-	// terminated by count 0.
+	// Value message: type ID 65, singleton uint(0), then one count per level,
+	// terminated by an innermost empty slice.
 	value := append(gobInt(65), gobUint(0)...)
-	for range maxDecodeDepth + 100 {
-		value = append(value, gobUint(1)...) // one element...
+	for range depth {
+		value = append(value, gobUint(count)...)
 	}
-	value = append(value, gobUint(0)...) // ...innermost empty slice
+	value = append(value, gobUint(0)...)
+	return append(frame(typeDef), frame(value)...)
+}
 
-	stream := append(frame(typeDef), frame(value)...)
-	err := decodeStreamErr(t, stream)
+// allocDuring reports the bytes allocated while f runs.
+func allocDuring(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// TestHostile_SelfReferentialSliceType ensures a slice type whose element is
+// itself is rejected by the depth guard instead of exhausting the goroutine
+// stack (an unrecoverable fatal error).
+func TestHostile_SelfReferentialSliceType(t *testing.T) {
+	err := decodeStreamErr(t, selfSliceStream(maxDecodeDepth+100, 1))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "nesting")
+}
+
+// TestHostile_DepthLimitErrorIsSmall checks that failing at the nesting
+// limit costs neither a huge error nor a huge allocation. Wrapping the error
+// once per level used to build a 300 KB message with 10,000 "gob:" prefixes,
+// and the quadratic string building allocated gigabytes.
+func TestHostile_DepthLimitErrorIsSmall(t *testing.T) {
+	stream := selfSliceStream(maxDecodeDepth+100, 1)
+	var err error
+	alloc := allocDuring(func() { err = decodeStreamErr(t, stream) })
+
+	require.Error(t, err)
+	msg := err.Error()
+	assert.Less(t, len(msg), 2048, "error message: %s", msg)
+	assert.Equal(t, 1, strings.Count(msg, "gob:"))
+	de, ok := errors.AsType[*DecodeError](err)
+	require.True(t, ok)
+	assert.Contains(t, de.Path, "more)…", "a deep path is elided in the middle")
+	assert.Less(t, alloc, uint64(8<<20), "decoding allocated %d bytes", alloc)
 }
 
 // TestHostile_HugeSliceCount ensures a slice announcing 2^30 elements does not

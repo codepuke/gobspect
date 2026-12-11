@@ -74,6 +74,8 @@ func init() {
 	gob.Register(Feline{})
 	gob.Register(Labelled{})
 	gob.Register(MyInt(0))
+	gob.Register(map[string]any{})
+	gob.Register([]any{})
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -479,4 +481,92 @@ func TestDecodeInterface_MalformedZeroLengthValue(t *testing.T) {
 	_, err := ins.Stream(bytes.NewReader(reordered)).Collect()
 	require.Error(t, err)
 	require.ErrorContains(t, err, "has zero-length value body")
+}
+
+// nestedAnyValue is the shape from the sweep report's #1: an interface whose
+// concrete value holds another interface whose concrete type has not been
+// sent yet. The encoder writes that inner definition inside the outer
+// interface's value bytes, delimited by a length prefix, so a decoder that
+// treats the outer value length as a hard boundary loses its place.
+func nestedAnyValue() map[string]any {
+	return map[string]any{"a": map[string]any{"b": []any{1}}}
+}
+
+// TestDecodeInterface_NestedAnyThenSecondValue decodes the nested-any value
+// followed by a second value in the same stream. Both must decode, and the
+// second must not be mistaken for a continuation of the first.
+func TestDecodeInterface_NestedAnyThenSecondValue(t *testing.T) {
+	buf := gobEncodeMultiple(t, nestedAnyValue(), Point{X: 7, Y: 8})
+
+	vals, err := gobspect.New().Stream(bytes.NewReader(buf.Bytes())).Collect()
+	require.NoError(t, err)
+	require.Len(t, vals, 2)
+
+	outer, ok := vals[0].(gobspect.MapValue)
+	require.True(t, ok, "first value should be a map, got %T", vals[0])
+	require.Len(t, outer.Entries, 1)
+	assert.Equal(t, gobspect.StringValue{V: "a"}, outer.Entries[0].Key)
+
+	a, ok := outer.Entries[0].Value.(gobspect.InterfaceValue)
+	require.True(t, ok)
+	assert.Equal(t, "map[string]interface {}", a.TypeName)
+	inner, ok := a.Value.(gobspect.MapValue)
+	require.True(t, ok)
+	require.Len(t, inner.Entries, 1)
+	assert.Equal(t, gobspect.StringValue{V: "b"}, inner.Entries[0].Key)
+
+	b, ok := inner.Entries[0].Value.(gobspect.InterfaceValue)
+	require.True(t, ok)
+	assert.Equal(t, "[]interface {}", b.TypeName)
+	slice, ok := b.Value.(gobspect.SliceValue)
+	require.True(t, ok)
+	require.Len(t, slice.Elems, 1)
+	assert.Equal(t, gobspect.InterfaceValue{TypeName: "int", Value: gobspect.IntValue{V: 1}}, slice.Elems[0])
+
+	pt, ok := vals[1].(gobspect.StructValue)
+	require.True(t, ok, "second value should be a struct, got %T", vals[1])
+	assert.Equal(t, "Point", pt.TypeName)
+}
+
+// TestDecodeInterface_NestedAnySkipModeKeepsRecords checks that skip mode
+// decodes the nested-any stream without skipping anything: before the fix it
+// reported zero values, zero skips and a nil error.
+func TestDecodeInterface_NestedAnySkipModeKeepsRecords(t *testing.T) {
+	buf := gobEncodeMultiple(t, nestedAnyValue(), nestedAnyValue(), Point{X: 1})
+
+	s := gobspect.New(gobspect.WithSkipCorruptValues(true)).Stream(bytes.NewReader(buf.Bytes()))
+	vals, err := s.Collect()
+	require.NoError(t, err)
+	assert.Len(t, vals, 3)
+	assert.Zero(t, s.SkipCount())
+}
+
+// TestDecodeInterface_NestedStructInterfaces nests interfaces three deep
+// through struct fields, with every concrete type sent for the first time
+// inside the previous interface's value, then repeats the value so the
+// second copy decodes against already-registered types.
+func TestDecodeInterface_NestedStructInterfaces(t *testing.T) {
+	v := CreatureHolder{Pet: CreatureHolder{Pet: Labelled{Tags: []Label{{Key: "k"}}, Score: 3}}}
+	gob.Register(CreatureHolder{})
+	buf := gobEncodeMultiple(t, v, v)
+
+	vals, err := gobspect.New().Stream(bytes.NewReader(buf.Bytes())).Collect()
+	require.NoError(t, err)
+	require.Len(t, vals, 2)
+	for i, got := range vals {
+		inner := gobspect.Unwrap(fieldValue(t, got, "Pet"))
+		labelled := gobspect.Unwrap(fieldValue(t, inner, "Pet"))
+		assert.Equal(t, gobspect.IntValue{V: 3}, fieldValue(t, labelled, "Score"), "value %d", i)
+	}
+}
+
+// fieldValue returns the named field of a StructValue, failing the test when
+// v is not a struct or lacks the field.
+func fieldValue(t *testing.T, v gobspect.Value, name string) gobspect.Value {
+	t.Helper()
+	sv, ok := v.(gobspect.StructValue)
+	require.True(t, ok, "expected StructValue, got %T", v)
+	f, ok := fieldByName(sv, name)
+	require.True(t, ok, "field %q missing", name)
+	return f
 }

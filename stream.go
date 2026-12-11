@@ -1,7 +1,6 @@
 package gobspect
 
 import (
-	"fmt"
 	"io"
 	"iter"
 )
@@ -40,63 +39,30 @@ func (ins *Inspector) Stream(r io.Reader) *Stream {
 func (s *Stream) drainSeq() iter.Seq2[Value, error] {
 	return func(yield func(Value, error) bool) {
 		for {
-			rawID, msgR, _, err := s.sd.nextRawMessage()
+			rawID, mr, _, err := s.sd.nextMessage()
 			if err == io.EOF {
 				return
 			}
 			if err != nil {
-				yield(nil, s.sd.wrapErr(err))
+				yield(nil, s.sd.decodeError(err, mr))
 				return
 			}
-			// Process type definitions at the front of the message. The wire
-			// grammar allows a message to pack several definitions and an
-			// optional trailing value, though the stdlib encoder emits one
-			// definition per message.
-			hasValue := true
-			for rawID < 0 {
-				id, defErr := typeDefID(rawID)
-				if defErr == nil {
-					defErr = s.sd.processTypeDef(id, msgR)
-				}
-				if defErr != nil {
-					yield(nil, s.sd.wrapErr(defErr))
+			if rawID < 0 {
+				if err := s.sd.typeDefMessage(rawID, mr); err != nil {
+					yield(nil, s.sd.decodeError(err, mr))
 					return
 				}
-				if msgR.Len() == 0 {
-					hasValue = false
-					break
-				}
-				rawID, err = decodeInt(msgR)
-				if err != nil {
-					yield(nil, s.sd.wrapErr(fmt.Errorf("gob: reading type ID: %w", err)))
-					return
-				}
-			}
-			if !hasValue {
-				s.sd.advanceMessage()
 				continue
 			}
-			// Interface fields may pull in continuation messages, moving the
-			// decoder's message cursor; remember this message's position so
-			// errors cite the value message the user can actually find.
-			valueIdx, valueStart := s.sd.msgIdx, s.sd.msgStart
-			mr := &messageReader{cur: msgR}
-			v, err := s.vd.decodeTopLevelValue(int(rawID), mr)
-			if err == nil {
-				if rem := srcRemaining(mr); rem > 0 {
-					err = fmt.Errorf("gob: %d trailing bytes after value", rem)
-				}
-			}
+			v, err := s.vd.decodeValueMessage(rawID, mr)
 			if err != nil {
-				if s.skipCorrupt {
+				if s.skipCorrupt && !s.sd.fatal {
 					s.skipCount++
-					s.sd.advanceMessage()
 					continue
 				}
-				yield(nil, s.sd.wrapErrAt(valueIdx, valueStart, err))
+				yield(nil, s.sd.decodeError(err, mr))
 				return
 			}
-			s.sd.advanceMessage()
 			if !yield(v, nil) {
 				return
 			}
@@ -125,15 +91,14 @@ func (s *Stream) Messages() iter.Seq2[MessageInfo, error] {
 	s.consumed = true
 	return func(yield func(MessageInfo, error) bool) {
 		for {
-			_, _, info, err := s.sd.nextRawMessage()
+			_, mr, info, err := s.sd.nextMessage()
 			if err == io.EOF {
 				return
 			}
 			if err != nil {
-				yield(MessageInfo{}, s.sd.wrapErr(err))
+				yield(MessageInfo{}, s.sd.decodeError(err, mr))
 				return
 			}
-			s.sd.advanceMessage()
 			if !yield(info, nil) {
 				return
 			}
@@ -142,8 +107,13 @@ func (s *Stream) Messages() iter.Seq2[MessageInfo, error] {
 }
 
 // Values returns an iterator yielding one decoded Value per top-level gob
-// value in the stream. On error it yields (nil, err) and stops. Early break
-// from the loop is safe; the iterator will not read past the break point.
+// value in the stream. On error it yields (nil, err) and stops; err is a
+// [*DecodeError]. A stream that ends partway through a message yields an
+// error matching [io.ErrUnexpectedEOF]; only a stream that ends cleanly
+// between messages ends the iteration without one.
+//
+// Early break from the loop is safe; the iterator will not read past the
+// break point.
 //
 // By the time a value v is yielded, every TypeInfo that v's type graph
 // references has been appended to the slice returned by Types, and all

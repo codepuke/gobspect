@@ -355,6 +355,8 @@ Hard limits are always enforced regardless of options: 64 MiB per message, 65536
 
 The decoder does not panic on malformed input. All errors are returned. `Stream.Collect` returns partial results alongside any error: a stream that decodes successfully up to a corrupt message returns those values plus the error. The `Values` iterator similarly stops and yields `(nil, err)` on the first error.
 
+Every stream error is a `*gobspect.DecodeError` carrying the message index, the byte offset where decoding stopped, and a path to the failing item (`.Lines[1].Qty`). A stream truncated partway through a message matches `io.ErrUnexpectedEOF` under `errors.Is`; a stream that ends cleanly between messages just ends the iteration.
+
 ## Query
 
 The [`query`](query/README.md) subpackage (`github.com/codepuke/gobspect/query`) provides path-based navigation of decoded `Value` trees without manual type switches:

@@ -8,25 +8,52 @@ import (
 	"math/bits"
 )
 
-// messageReader is a mutable io.ByteReader whose underlying source can be
-// switched mid-stream. decodeInterface uses this to span the boundary between
-// the current outer message and the next one when decoding interface values.
+// messageReader reads the body of the message being decoded. It is shared
+// by the whole recursive descent through a value: when an interface's type
+// sequence runs off the end of the body, decodeTypeSequence swaps the next
+// message in, and decoding carries on from there.
 type messageReader struct {
-	cur io.ByteReader
+	body       []byte
+	rd         bytes.Reader // reads body
+	index      int          // stream index of the message
+	frameStart int64        // stream offset of the message's length prefix
+	start      int64        // stream offset of the first body byte
 }
 
+// newMessageReader returns a reader over body, which starts at stream offset
+// start; frameStart is where its length prefix starts.
+func newMessageReader(body []byte, index int, frameStart, start int64) *messageReader {
+	mr := new(messageReader)
+	mr.reset(body, index, frameStart, start)
+	return mr
+}
+
+// reset points mr at a new message body.
+func (mr *messageReader) reset(body []byte, index int, frameStart, start int64) {
+	mr.body, mr.index, mr.frameStart, mr.start = body, index, frameStart, start
+	mr.rd.Reset(body)
+}
+
+// ReadByte reads the next body byte. Every item lies wholly inside a message,
+// so running off the end is a truncation: io.EOF becomes io.ErrUnexpectedEOF.
 func (mr *messageReader) ReadByte() (byte, error) {
-	return mr.cur.ReadByte()
+	b, err := mr.rd.ReadByte()
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return b, err
 }
 
-// srcRemaining reports the number of unread bytes in r's current source, or
-// -1 when the source cannot say. Message bodies are fully buffered in a
-// bytes.Reader, so within a message the count is exact; it is used to
-// validate wire-supplied lengths before allocating.
+// Len reports the number of unread body bytes.
+func (mr *messageReader) Len() int { return mr.rd.Len() }
+
+// offset reports the stream offset of the next unread body byte.
+func (mr *messageReader) offset() int64 { return mr.start + int64(len(mr.body)-mr.rd.Len()) }
+
+// srcRemaining reports the number of unread bytes in r's current message, or
+// -1 when r cannot say. It is used to validate wire-supplied lengths before
+// allocating.
 func srcRemaining(r io.ByteReader) int {
-	if mr, ok := r.(*messageReader); ok {
-		r = mr.cur
-	}
 	if l, ok := r.(interface{ Len() int }); ok {
 		return l.Len()
 	}
@@ -49,6 +76,16 @@ type valueDecoder struct {
 	depth    int
 }
 
+// decodeValueMessage decodes the top-level value of a value message whose
+// type ID has already been read from mr, and rejects bytes left after it.
+func (vd *valueDecoder) decodeValueMessage(typeID int64, mr *messageReader) (Value, error) {
+	v, err := vd.decodeTopLevelValue(int(typeID), mr)
+	if err == nil && mr.Len() > 0 {
+		err = fmt.Errorf("%d trailing bytes after value", mr.Len())
+	}
+	return v, err
+}
+
 func newValueDecoder(ins *Inspector, sd *streamDecoder) *valueDecoder {
 	return &valueDecoder{ins: ins, sd: sd, registry: sd.registry}
 }
@@ -68,10 +105,10 @@ func (vd *valueDecoder) decodeTopLevelValue(typeID int, r *messageReader) (Value
 	// Non-struct: consume the singleton uint(0) prefix.
 	delta, err := decodeUint(r)
 	if err != nil {
-		return nil, fmt.Errorf("gob: reading singleton prefix: %w", err)
+		return nil, fmt.Errorf("reading singleton prefix: %w", err)
 	}
 	if delta != 0 {
-		return nil, fmt.Errorf("gob: expected singleton delta 0, got %d", delta)
+		return nil, fmt.Errorf("expected singleton delta 0, got %d", delta)
 	}
 	return vd.decodeFieldValue(typeID, r)
 }
@@ -82,7 +119,7 @@ func (vd *valueDecoder) decodeTopLevelValue(typeID int, r *messageReader) (Value
 // It does NOT handle the singleton uint(0) prefix itself.
 func (vd *valueDecoder) decodeFieldValue(typeID int, r *messageReader) (Value, error) {
 	if vd.depth >= maxDecodeDepth {
-		return nil, fmt.Errorf("gob: value nesting exceeds %d levels", maxDecodeDepth)
+		return nil, fmt.Errorf("value nesting exceeds %d levels", maxDecodeDepth)
 	}
 	vd.depth++
 	defer func() { vd.depth-- }()
@@ -108,7 +145,7 @@ func (vd *valueDecoder) decodeFieldValue(typeID int, r *messageReader) (Value, e
 
 	def, ok := vd.registry[typeID]
 	if !ok {
-		return nil, fmt.Errorf("gob: unknown type ID %d", typeID)
+		return nil, fmt.Errorf("unknown type ID %d", typeID)
 	}
 	switch {
 	case def.StructT != nil:
@@ -126,7 +163,7 @@ func (vd *valueDecoder) decodeFieldValue(typeID int, r *messageReader) (Value, e
 	case def.TextMarshalerT != nil:
 		return vd.decodeOpaqueValue(typeID, def.TextMarshalerT.Common.Name, "text", r)
 	default:
-		return nil, fmt.Errorf("gob: wireTypeDef for ID %d has no recognised variant", typeID)
+		return nil, fmt.Errorf("wireTypeDef for ID %d has no recognised variant", typeID)
 	}
 }
 
@@ -210,7 +247,7 @@ func (vd *valueDecoder) decodeStructValue(typeID int, def *wireStructType, r *me
 	for {
 		delta, err := decodeUint(r)
 		if err != nil {
-			return nil, fmt.Errorf("gob: reading field delta in %q: %w", def.Common.Name, err)
+			return nil, fmt.Errorf("reading field delta in struct %s: %w", quoteName(def.Common.Name), err)
 		}
 		if delta == 0 {
 			break
@@ -219,16 +256,16 @@ func (vd *valueDecoder) decodeStructValue(typeID int, def *wireStructType, r *me
 		// field count can never be valid, and converting it to int would
 		// wrap to a negative value and bypass the bounds check below.
 		if delta > uint64(len(def.Fields)) {
-			return nil, fmt.Errorf("gob: field delta %d out of range for struct %q (%d fields defined)", delta, def.Common.Name, len(def.Fields))
+			return nil, fmt.Errorf("field delta %d out of range for struct %s (%d fields defined)", delta, quoteName(def.Common.Name), len(def.Fields))
 		}
 		fieldIdx += int(delta)
 		if fieldIdx >= len(def.Fields) {
-			return nil, fmt.Errorf("gob: field index %d out of range for struct %q (%d fields defined)", fieldIdx, def.Common.Name, len(def.Fields))
+			return nil, fmt.Errorf("field index %d out of range for struct %s (%d fields defined)", fieldIdx, quoteName(def.Common.Name), len(def.Fields))
 		}
 		fd := def.Fields[fieldIdx]
 		fv, err := vd.decodeFieldValue(fd.ID, r)
 		if err != nil {
-			return nil, fmt.Errorf("gob: decoding field %q of %q: %w", fd.Name, def.Common.Name, err)
+			return nil, atSeg(err, pathSeg{kind: segField, name: fd.Name})
 		}
 		sv.Fields = append(sv.Fields, Field{Name: fd.Name, Value: fv})
 	}
@@ -243,7 +280,7 @@ func (vd *valueDecoder) decodeSliceValue(typeID int, def *wireSliceType, r *mess
 		return nil, err
 	}
 	if count > 1<<30 {
-		return nil, fmt.Errorf("gob: slice element count %d exceeds limit", count)
+		return nil, fmt.Errorf("slice element count %d exceeds limit", count)
 	}
 	sv := SliceValue{
 		TypeName:  def.Common.Name,
@@ -253,10 +290,10 @@ func (vd *valueDecoder) decodeSliceValue(typeID int, def *wireSliceType, r *mess
 		// cannot force a giant allocation before any element bytes exist.
 		Elems: make([]Value, 0, min(count, 4096)),
 	}
-	for i := uint64(0); i < count; i++ {
+	for i := range count {
 		el, err := vd.decodeFieldValue(def.Elem, r)
 		if err != nil {
-			return nil, fmt.Errorf("gob: decoding slice element %d: %w", i, err)
+			return nil, atSeg(err, pathSeg{kind: segIndex, idx: i})
 		}
 		sv.Elems = append(sv.Elems, el)
 	}
@@ -270,7 +307,7 @@ func (vd *valueDecoder) decodeMapValue(typeID int, def *wireMapType, r *messageR
 		return nil, err
 	}
 	if count > 1<<30 {
-		return nil, fmt.Errorf("gob: map entry count %d exceeds limit", count)
+		return nil, fmt.Errorf("map entry count %d exceeds limit", count)
 	}
 	mv := MapValue{
 		TypeName:  def.Common.Name,
@@ -280,14 +317,14 @@ func (vd *valueDecoder) decodeMapValue(typeID int, def *wireMapType, r *messageR
 		// Wire-supplied count: grow with append, as in decodeSliceValue.
 		Entries: make([]MapEntry, 0, min(count, 4096)),
 	}
-	for i := uint64(0); i < count; i++ {
+	for i := range count {
 		key, err := vd.decodeFieldValue(def.Key, r)
 		if err != nil {
-			return nil, fmt.Errorf("gob: decoding map key %d: %w", i, err)
+			return nil, atSeg(err, pathSeg{kind: segMapKey, idx: i})
 		}
 		val, err := vd.decodeFieldValue(def.Elem, r)
 		if err != nil {
-			return nil, fmt.Errorf("gob: decoding map value %d: %w", i, err)
+			return nil, atSeg(err, pathSeg{kind: segMapValue, idx: i, name: mapKeyLabel(key)})
 		}
 		mv.Entries = append(mv.Entries, MapEntry{Key: key, Value: val})
 	}
@@ -302,20 +339,21 @@ func (vd *valueDecoder) decodeArrayValue(typeID int, def *wireArrayType, r *mess
 		return nil, err
 	}
 	if count > 1<<30 {
-		return nil, fmt.Errorf("gob: array element count %d exceeds limit", count)
+		return nil, fmt.Errorf("array element count %d exceeds limit", count)
 	}
 	av := ArrayValue{
 		TypeName:  def.Common.Name,
 		GobTypeID: typeID,
 		ElemType:  vd.typeLabel(def.Elem),
 		Len:       def.Len,
-		// Wire-supplied count: grow with append, as in decodeSliceValue.
+		// The count comes off the wire; grow with append so a hostile count
+		// cannot force a giant allocation before any element bytes exist.
 		Elems: make([]Value, 0, min(count, 4096)),
 	}
-	for i := uint64(0); i < count; i++ {
+	for i := range count {
 		el, err := vd.decodeFieldValue(def.Elem, r)
 		if err != nil {
-			return nil, fmt.Errorf("gob: decoding array element %d: %w", i, err)
+			return nil, atSeg(err, pathSeg{kind: segIndex, idx: i})
 		}
 		av.Elems = append(av.Elems, el)
 	}
@@ -366,7 +404,7 @@ func (vd *valueDecoder) decodeOpaqueValue(typeID int, typeName, encoding string,
 func safeDecode(dec DecoderFunc, raw []byte) (decoded any, err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			err = fmt.Errorf("gob: opaque decoder panicked: %v", p)
+			err = fmt.Errorf("opaque decoder panicked: %v", p)
 		}
 	}()
 	return dec(raw)
@@ -376,19 +414,21 @@ func safeDecode(dec DecoderFunc, raw []byte) (decoded any, err error) {
 //
 // Wire format for a non-nil interface:
 //
-//	uint(nameLen) name [(-typeId wireTypeDef)*] (+typeId) uint(valueLen) value
+//	uint(nameLen) name TypeSequence int(concreteTypeId) uint(valueLen) value
 //
-// The inline type definitions (negative IDs) occur within the current message
-// body. The positive concrete type ID and the value bytes may be in the next
-// outer stream message (a continuation message sent by the encoder).
-// The continuation message body format is: (+typeId) uint(valueLen) value [remaining outer struct bytes].
+// The value is decoded in place from the shared reader, as the stdlib does:
+// valueLen is advisory. When the concrete value itself holds an interface
+// whose type is new to the stream, the encoder writes that type's definition
+// inside the outer value, splitting the value into several delimited chunks;
+// valueLen then covers only the first of them.
 //
 // After this function returns, r is positioned at whatever bytes follow the
-// value in the stream (e.g. the struct terminator for the enclosing struct).
+// value (e.g. the next field delta of the enclosing struct), which may be in
+// a later message than the one decoding started in.
 func (vd *valueDecoder) decodeInterface(r *messageReader) (Value, error) {
 	nameLen, err := decodeUint(r)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading interface type name length: %w", err)
 	}
 	if nameLen == 0 {
 		return InterfaceValue{Value: NilValue{}}, nil
@@ -396,94 +436,78 @@ func (vd *valueDecoder) decodeInterface(r *messageReader) (Value, error) {
 	// The stdlib decoder caps registered type names at 1024 bytes; anything
 	// longer cannot name a real registered type.
 	if nameLen > 1024 {
-		return nil, fmt.Errorf("gob: interface type name length %d exceeds limit", nameLen)
+		return nil, fmt.Errorf("interface type name length %d exceeds limit", nameLen)
 	}
-
 	nameBytes, err := readBytes(r, nameLen)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading interface type name: %w", err)
 	}
 	typeName := string(nameBytes)
+	seg := pathSeg{kind: segConcrete, name: typeName}
 
-	// Process the type sequence: zero or more inline type definitions
-	// (negative type IDs followed by wireType bodies) embedded in the current
-	// message body, then the positive concrete type ID.
-	// The positive ID may arrive from:
-	//   (a) the current message body (uncommon), or
-	//   (b) a new outer stream message (the normal case for interface values).
-	var concreteTypeID int
-	for {
-		id, err := decodeInt(r)
-		if err == io.EOF {
-			// Current message body exhausted; read the next outer message.
-			rawID, msgR, _, streamErr := vd.sd.nextRawMessage()
-			if streamErr != nil {
-				return nil, fmt.Errorf("gob: reading continuation for interface %q: %w", typeName, streamErr)
-			}
-			if rawID < 0 {
-				// Separate type def outer message: process and continue.
-				defID, err2 := typeDefID(rawID)
-				if err2 == nil {
-					err2 = vd.sd.processTypeDef(defID, msgR)
-				}
-				if err2 != nil {
-					return nil, err2
-				}
-				vd.sd.advanceMessage()
-				r.cur = msgR // now exhausted; loop will read another message
-				continue
-			}
-			// Positive type ID: the rest of this message is our value bytes.
-			vd.sd.advanceMessage()
-			r.cur = msgR
-			concreteTypeID = int(rawID)
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("gob: reading interface type sequence for %q: %w", typeName, err)
-		}
-		if id >= 0 {
-			// Concrete type ID found directly in the current message body.
-			concreteTypeID = int(id)
-			break
-		}
-		// Negative: inline type def in the current message body.
-		// Read wireType body and register it with incremental resolution.
-		inlineID, err := typeDefID(id)
-		if err != nil {
-			return nil, err
-		}
-		def, defErr := decodeWireType(r)
-		if defErr != nil {
-			return nil, fmt.Errorf("gob: decoding inline wireType id %d for interface %q: %w", inlineID, typeName, defErr)
-		}
-		if err := vd.sd.registerAndResolve(inlineID, def); err != nil {
-			return nil, fmt.Errorf("gob: registering inline wireType id %d for interface %q: %w", inlineID, typeName, err)
-		}
+	concreteID, err := vd.decodeTypeSequence(r)
+	if err != nil {
+		return nil, atSeg(err, seg)
 	}
-
-	// The encoder prefixes the concrete value bytes with their length.
 	valueLen, err := decodeUint(r)
 	if err != nil {
-		return nil, fmt.Errorf("gob: reading interface value length for %q: %w", typeName, err)
+		return nil, atSeg(fmt.Errorf("reading interface value length: %w", err), seg)
 	}
 	if valueLen == 0 {
-		return nil, fmt.Errorf("gob: interface %q has zero-length value body", typeName)
+		return nil, fmt.Errorf("interface %s has zero-length value body", quoteName(typeName))
 	}
-	valueBytes, err := readBytes(r, valueLen)
-	if err != nil {
-		return nil, fmt.Errorf("gob: reading interface value body for %q: %w", typeName, err)
+	if valueLen > uint64(r.Len()) {
+		return nil, fmt.Errorf("interface %s value length %d exceeds %d remaining message bytes", quoteName(typeName), valueLen, r.Len())
 	}
-
-	// Decode the concrete value using the top-level rules.
-	concreteR := &messageReader{cur: bytes.NewReader(valueBytes)}
-	concrete, err := vd.decodeTopLevelValue(concreteTypeID, concreteR)
+	concrete, err := vd.decodeTopLevelValue(concreteID, r)
 	if err != nil {
-		// Best-effort: preserve the type name even on decode failure.
-		return InterfaceValue{TypeName: typeName, Value: NilValue{}},
-			fmt.Errorf("gob: decoding interface concrete value %q: %w", typeName, err)
+		return nil, atSeg(err, seg)
 	}
 	return InterfaceValue{TypeName: typeName, Value: concrete}, nil
+}
+
+// decodeTypeSequence reads the type definitions an interface value carries
+// for types the stream has not sent yet, and returns the concrete type ID
+// that follows them. It mirrors the stdlib's decodeTypeSequence:
+//
+//   - When the current message runs out, the sequence continues in the next
+//     one. The encoder ends a message after each definition it sends at the
+//     top level, so the definitions arrive as separate type-definition
+//     messages, and the concrete type ID and value in a continuation message.
+//   - A definition written inside an enclosing interface's value is followed
+//     by the length prefix of the next delimited chunk, which is skipped.
+//
+// Failures reading a continuation message, or in a type-definition message
+// it reads, mark the stream fatal, just as they would at the top level.
+func (vd *valueDecoder) decodeTypeSequence(r *messageReader) (int, error) {
+	defMsg := false // reading a type-definition message pulled in as a continuation
+	for {
+		fresh := r.Len() == 0
+		if fresh {
+			if err := vd.sd.continueValue(r); err != nil {
+				return 0, err
+			}
+		}
+		id, err := decodeInt(r)
+		if err != nil {
+			return 0, fmt.Errorf("reading interface type ID: %w", err)
+		}
+		if id >= 0 {
+			return int(id), nil
+		}
+		defMsg = defMsg || fresh
+		if err := vd.sd.processTypeDef(id, r); err != nil {
+			if defMsg {
+				vd.sd.fatal = true
+			}
+			return 0, err
+		}
+		if r.Len() > 0 {
+			if _, err := decodeUint(r); err != nil {
+				return 0, fmt.Errorf("reading delimiter after type definition: %w", err)
+			}
+		}
+	}
 }
 
 // — Helper ———————————————————————————————————————————————————————————————

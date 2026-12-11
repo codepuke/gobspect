@@ -82,60 +82,32 @@ func (s *Stream) Stats() (*Stats, error) {
 	byID := make(map[int]*TypeStats)
 
 	for {
-		rawID, msgR, info, err := s.sd.nextRawMessage()
+		rawID, mr, info, err := s.sd.nextMessage()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return nil, s.sd.wrapErr(err)
+			return nil, s.sd.decodeError(err, mr)
 		}
 		out.TotalMessages++
 		out.TotalBodyBytes += int64(info.BodyLen)
 
-		// Mirror drainSeq: a message may pack several type definitions and
-		// an optional trailing value. A packed message counts toward both
-		// TypeDefMessages and ValueMessages.
-		hasValue := true
-		for rawID < 0 {
+		if rawID < 0 {
 			out.TypeDefMessages++
-			id, tdErr := typeDefID(rawID)
-			if tdErr == nil {
-				tdErr = s.sd.processTypeDef(id, msgR)
+			if err := s.sd.typeDefMessage(rawID, mr); err != nil {
+				return nil, s.sd.decodeError(err, mr)
 			}
-			if tdErr != nil {
-				return nil, s.sd.wrapErr(tdErr)
-			}
-			if msgR.Len() == 0 {
-				hasValue = false
-				break
-			}
-			rawID, err = decodeInt(msgR)
-			if err != nil {
-				return nil, s.sd.wrapErr(fmt.Errorf("gob: reading type ID: %w", err))
-			}
-		}
-		if !hasValue {
-			s.sd.advanceMessage()
 			continue
 		}
 
-		valueIdx, valueStart := s.sd.msgIdx, s.sd.msgStart
-		mr := &messageReader{cur: msgR}
-		v, decErr := s.vd.decodeTopLevelValue(int(rawID), mr)
-		if decErr == nil {
-			if rem := srcRemaining(mr); rem > 0 {
-				decErr = fmt.Errorf("gob: %d trailing bytes after value", rem)
-			}
-		}
+		v, decErr := s.vd.decodeValueMessage(rawID, mr)
 		if decErr != nil {
-			if s.skipCorrupt {
+			if s.skipCorrupt && !s.sd.fatal {
 				s.skipCount++
-				s.sd.advanceMessage()
 				continue
 			}
-			return nil, s.sd.wrapErrAt(valueIdx, valueStart, decErr)
+			return nil, s.sd.decodeError(decErr, mr)
 		}
-		s.sd.advanceMessage()
 		out.ValueMessages++
 
 		typeID := topLevelTypeID(v)

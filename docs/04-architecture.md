@@ -114,7 +114,9 @@ The `gq` and `decompress` subpackages are libraries in their own right so that f
 
 The decoder operates on untrusted input. It never panics: all size fields are bounds-checked before allocation, and every failure is returned as an error. Partial results are preserved where possible — `Stream.Collect` returns the values decoded before an error alongside the error itself.
 
-For streams that may contain occasional bad records, `WithSkipCorruptValues` tells the inspector to skip individual corrupt value messages and keep going, counting them in `Stream.SkipCount`. Errors in type-definition messages remain fatal, because they would leave the type registry inconsistent.
+Every error a `Stream` returns is a `*gobspect.DecodeError`, which records the index of the message being read, the byte offset where decoding stopped, and a path to the failing item inside the value, such as `.Orders[3].Customer.(main.Person).Name`. The path is collected as the recursive decoder unwinds, at constant cost per level, and rendered once. The cause sits in `Err` and is visible to `errors.Is`: a stream that ends partway through a message matches `io.ErrUnexpectedEOF`, so a truncated file is never mistaken for a clean end. Only a stream that ends exactly between messages finishes without an error.
+
+For streams that may contain occasional bad records, `WithSkipCorruptValues` tells the inspector to skip individual corrupt value messages and keep going, counting them in `Stream.SkipCount`. Framing errors and errors in type-definition messages remain fatal, including definitions an interface value pulls in from later messages: they would leave the decoder out of step with the message boundaries, or the type registry inconsistent.
 
 Hard limits are enforced per message: 64 MiB (1<<26) maximum message size, 65536 maximum struct fields, and 1<<30 maximum elements in slices, maps, and arrays. On top of those fixed guards, `WithReadLimit` caps the total bytes read from a stream — useful when the input's size is not known in advance:
 

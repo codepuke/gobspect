@@ -72,6 +72,7 @@ Key points:
 - **Negative type IDs signal type definitions. Positive type IDs signal values.**
 - **Type IDs are session-scoped.** They are assigned by the encoder in the order types are first sent, so the same Go type can have different IDs in different streams. A decoder builds a fresh type registry per stream.
 - **User-defined type IDs start at 64.** IDs below 64 are reserved for the builtin and bootstrap types. gobspect rejects a stream that tries to define a reserved ID, or that defines the same ID twice — errors of the form `type definition for reserved ID …` or `duplicate definition for type ID …` indicate a corrupt (or hostile) stream.
+- **A type-definition message holds one definition and nothing else.** The grammar would let a message carry several delimited definitions before its value, but the standard library decoder rejects any bytes after a top-level definition (`extra data in buffer`), and so does gobspect. Only inside an interface value may a definition be followed by more data (see Interface Encoding).
 
 Each call to `Encoder.Encode` on the producing side emits the type definitions the value needs (only those not already sent) followed by a value message. A stream of many encoded values is therefore front-loaded with type definitions and then settles into compact value messages (interface values are the one case where a single `Encode` spans several messages — see the Interface Encoding section):
 
@@ -171,23 +172,25 @@ gobEncoderType struct { CommonType }
 
 ## Interface Encoding
 
-Interface-typed values embed the concrete type's name, any type definitions the receiver has not seen yet, and the concrete value:
+Interface-typed values embed the concrete type's name, the definitions of any types the receiver has not seen yet, and the concrete value:
 
 ```
 InterfaceValue       = NilInterfaceValue | NonNilInterfaceValue
 NilInterfaceValue    = uint(0)
-NonNilInterfaceValue = ConcreteTypeName InlineTypeDefs InterfaceContents
+NonNilInterfaceValue = ConcreteTypeName TypeSequence InterfaceContents
 ConcreteTypeName     = uint(nameLength) name
-InlineTypeDefs       = (int(-typeId) encodingOfWireType)*
-InterfaceContents    = int(concreteTypeId) uint(valueLength) Value
+TypeSequence         = (TypeDefinition DelimitedTypeDefinition*)?
+InterfaceContents    = int(concreteTypeId) DelimitedValue
+DelimitedValue       = uint(valueLength) Value
 ```
 
-The concrete type name is a registered string (e.g. `"time.Time"`), capped at 1024 bytes. A zero name length signals a nil interface. The value body is length-prefixed so a decoder that does not know the concrete type could skip it; a zero-length value body is invalid.
+The concrete type name is a registered string (e.g. `"time.Time"`), capped at 1024 bytes. A zero name length signals a nil interface.
 
-Two details make interface values more intricate than the grammar suggests:
+Interface values are more intricate than the grammar suggests, because of how the encoder sends a type definition: it appends the definition to the buffer it is filling and then *flushes* that buffer as one length-delimited unit, wherever the encoder happens to be.
 
-- **Inline type definitions are not length-delimited.** Unlike top-level type definition messages, the definitions inside `InlineTypeDefs` are a bare negated type ID followed directly by the `wireType` body — there is no `uint(length)` prefix.
-- **An interface value can span multiple stream messages.** In the common case the encoder ends the current message after the concrete type name, sends the concrete type's definitions as ordinary top-level type definition messages, and delivers the concrete type ID and value bytes in a *continuation message* — a subsequent outer message whose body continues the interrupted value. A single decoded value containing interfaces can therefore consume several wire messages.
+- **At the top level, a flush ends the current message.** The value message stops right after the concrete type name and the first definition; any further definitions follow as ordinary type-definition messages, and the concrete type ID and value arrive in a *continuation message* whose body carries on with the interrupted value. A single decoded value containing interfaces can therefore consume several wire messages.
+- **Inside another interface's value, a flush writes a delimited chunk into that value.** So after a definition, when bytes remain in the message, a uint length prefix for the next chunk follows. It carries no information; the decoder reads past it.
+- **The value length is advisory.** When the concrete value holds a nested interface whose type is new, the definition splits the value into several chunks and `valueLength` covers only the first. gobspect, like the standard library, decodes the value in place, using the length only as a sanity check: it must be non-zero and fit in the message.
 
 :::examples interface-values
 
