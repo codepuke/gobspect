@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -681,6 +682,73 @@ func TestRun_MinMaxSurviveSumOverflow(t *testing.T) {
 			exitCode := run([]string{flag, "ID"}, bytes.NewReader(raw), &stdout, &stderr)
 			require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
 			assert.Equal(t, want, stdout.String())
+		})
+	}
+}
+
+// TestRun_TypesEmptyStream verifies -types prints an empty JSON array, not
+// null, for a stream without type definitions.
+func TestRun_TypesEmptyStream(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	exitCode := run([]string{"-types"}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
+	assert.Equal(t, "[]\n", stdout.String())
+}
+
+// heapAtEOF is a reader over a gob stream produced on the fly. When the
+// stream is exhausted it runs a GC and records the live heap, which is then
+// what the decoder side still retains of everything it has read.
+type heapAtEOF struct {
+	r        io.Reader
+	liveHeap uint64
+	measured bool
+}
+
+func (h *heapAtEOF) Read(p []byte) (int, error) {
+	n, err := h.r.Read(p)
+	if err == io.EOF && !h.measured {
+		h.measured = true
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		h.liveHeap = ms.HeapAlloc
+	}
+	return n, err
+}
+
+// TestRun_SchemaAndTypesDoNotRetainValues verifies -schema and -types keep
+// memory flat: they used to collect every decoded value before rendering
+// the type definitions (an 800 KB .gz reached 911 MB RSS).
+func TestRun_SchemaAndTypesDoNotRetainValues(t *testing.T) {
+	const (
+		values    = 128
+		valueSize = 256 << 10 // 32 MiB of string data in all
+	)
+	type blob struct{ S string }
+
+	for _, mode := range []string{"-schema", "-types"} {
+		t.Run(mode, func(t *testing.T) {
+			pr, pw := io.Pipe()
+			go func() {
+				enc := gob.NewEncoder(pw)
+				payload := strings.Repeat("x", valueSize)
+				for range values {
+					if err := enc.Encode(blob{S: payload}); err != nil {
+						pw.CloseWithError(err)
+						return
+					}
+				}
+				pw.Close()
+			}()
+			in := &heapAtEOF{r: pr}
+
+			var stdout, stderr bytes.Buffer
+			exitCode := run([]string{mode}, in, &stdout, &stderr)
+
+			require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
+			require.True(t, in.measured)
+			assert.Less(t, in.liveHeap, uint64(values*valueSize/4),
+				"live heap at end of input: %d MiB", in.liveHeap>>20)
 		})
 	}
 }
