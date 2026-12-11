@@ -131,7 +131,7 @@ gq -read-limit 104857600 -f untrusted.gob.zst
 | Code | Meaning |
 |------|---------|
 | 0 | Success, or broken pipe (stdout closed early, e.g. by `head`) |
-| 1 | Decode error, write error, or path not found (without `-null-on-miss`) |
+| 1 | Decode error, write error, out-of-range `-index`, or path not found (without `-null-on-miss`) |
 | 2 | Usage error: bad flags, invalid query expression, or too many arguments |
 
-`-diff` also uses the exit code as a signal: 0 when the two streams are identical, 1 when any position differs. With `-null-on-miss`, a query that matches nothing prints `null` and exits 0 instead of 1 — see the Query Language page.
+`-diff` follows the `diff(1)` convention instead: 0 when the two streams are identical, 1 when any position differs, and 2 on any error. With `-null-on-miss`, a query that matches nothing prints `null` and exits 0 instead of 1 — see the Query Language page.

@@ -166,7 +166,7 @@ for m, err := range ins.Stream(r).Messages() {
 
 ### Structural diff
 
-The `gobspect/diff` subpackage compares two `Value` trees or two streams position-by-position, producing a `Delta` AST that can be rendered as text or JSON. The CLI exposes it via `gq -diff PATH` (exit code 1 when there are changes).
+The `gobspect/diff` subpackage compares two `Value` trees or two streams position-by-position, producing a `Delta` AST that can be rendered as text or JSON. The CLI exposes it via `gq -diff old.gob -f new.gob`, which exits 0 when the streams are identical, 1 when there are changes, and 2 on error, like `diff(1)`.
 
 ### Compressed streams
 

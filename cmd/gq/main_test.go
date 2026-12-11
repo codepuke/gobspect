@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/gob"
+	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -323,6 +327,101 @@ func TestRun_DiffNoChanges(t *testing.T) {
 	exitCode := run([]string{"-diff", rightPath}, leftBuf, &stdout, &stderr)
 	assert.Equal(t, 0, exitCode)
 	assert.Contains(t, stdout.String(), "no differences")
+}
+
+// TestRun_DiffDirection pins the documented reading of
+// "gq -diff old.gob -f new.gob": the -diff file is the before side and the
+// main input the after side, so a field dropped in new.gob is a removal.
+func TestRun_DiffDirection(t *testing.T) {
+	// Two versions of one type: v2 dropped Age and added Email.
+	oldPath := func() string {
+		type Person struct {
+			Name string
+			Age  int
+		}
+		return writeTempGob(t, Person{Name: "Ann", Age: 41})
+	}()
+	newPath := func() string {
+		type Person struct {
+			Name  string
+			Email string
+		}
+		return writeTempGob(t, Person{Name: "Ann", Email: "ann@example.com"})
+	}()
+
+	var stdout, stderr bytes.Buffer
+	exitCode := run([]string{"-diff", oldPath, "-f", newPath, "-no-color"}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, 1, exitCode, "stderr: %s", stderr.String())
+
+	out := stdout.String()
+	assert.Regexp(t, `Age:\n\s+- 41\n`, out, "a field only in the old file is removed")
+	assert.Regexp(t, `Email:\n\s+\+ "ann@example.com"\n`, out, "a field only in the new file is added")
+}
+
+// TestRun_DiffJSONL verifies -diff -format jsonl emits one compact line.
+func TestRun_DiffJSONL(t *testing.T) {
+	before := writeTempGob(t, testPerson{Name: "Alice"}, testPerson{Name: "Bob"})
+	after := encodeStream(t, testPerson{Name: "Alicia"}, testPerson{Name: "Bobby"})
+
+	var stdout, stderr bytes.Buffer
+	exitCode := run([]string{"-diff", before, "-format", "jsonl"}, after, &stdout, &stderr)
+	require.Equal(t, 1, exitCode, "stderr: %s", stderr.String())
+
+	out := stdout.String()
+	require.True(t, strings.HasSuffix(out, "\n"))
+	assert.Equal(t, 1, strings.Count(out, "\n"), "jsonl must be a single line: %q", out)
+	assert.True(t, json.Valid([]byte(out)))
+	assert.Contains(t, out, `"before":`)
+}
+
+// TestRun_DiffExitCodes pins the diff(1) convention: 0 identical, 1
+// different, 2 on any error, so a failure is never mistaken for a
+// difference.
+func TestRun_DiffExitCodes(t *testing.T) {
+	same := writeTempGob(t, testPerson{Name: "Alice"})
+	corrupt := filepath.Join(t.TempDir(), "corrupt.gob")
+	require.NoError(t, os.WriteFile(corrupt, []byte("\x07this is not gob"), 0o600))
+
+	tests := []struct {
+		name       string
+		diffPath   string
+		input      []byte
+		stdout     io.Writer
+		wantExit   int
+		wantStderr string
+	}{
+		{name: "identical", diffPath: same, wantExit: 0},
+		{name: "different", diffPath: writeTempGob(t, testPerson{Name: "Bob"}), wantExit: 1},
+		{name: "missing diff file", diffPath: filepath.Join(t.TempDir(), "nope.gob"), wantExit: 2, wantStderr: "opening diff target"},
+		{name: "corrupt diff file", diffPath: corrupt, wantExit: 2, wantStderr: "decoding diff target"},
+		{name: "corrupt input", diffPath: same, input: []byte("\x07this is not gob"), wantExit: 2, wantStderr: "decoding input"},
+		{name: "write error", diffPath: same, stdout: &errorWriter{err: errors.New("disk full")}, wantExit: 2, wantStderr: "disk full"},
+		{name: "broken pipe, identical", diffPath: same, stdout: &errorWriter{err: syscall.EPIPE}, wantExit: 0},
+		{
+			name: "broken pipe, different", diffPath: writeTempGob(t, testPerson{Name: "Bob"}),
+			stdout: &errorWriter{err: syscall.EPIPE}, wantExit: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := tt.input
+			if input == nil {
+				input = encodeStream(t, testPerson{Name: "Alice"}).Bytes()
+			}
+			stdout := tt.stdout
+			if stdout == nil {
+				stdout = io.Discard
+			}
+			var stderr bytes.Buffer
+			exitCode := run([]string{"-diff", tt.diffPath}, bytes.NewReader(input), stdout, &stderr)
+			assert.Equal(t, tt.wantExit, exitCode, "stderr: %s", stderr.String())
+			if tt.wantStderr == "" {
+				assert.Empty(t, stderr.String())
+			} else {
+				assert.Contains(t, stderr.String(), tt.wantStderr)
+			}
+		})
+	}
 }
 
 // TestRun_Count verifies that -count reports the number of query matches.

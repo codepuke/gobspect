@@ -130,19 +130,22 @@ gq -count -f orders.gob '.Items.*[Price!]'
 gq -diff snapshot-2025-01.gob -f snapshot-2025-02.gob
 ```
 
-The main input (`-f` or stdin) is compared against the file named by `-diff`. Both sides get automatic decompression — a gzipped snapshot diffs against a zstd one without any extra flags.
+The file named by `-diff` is the **before** side and the main input (`-f` or stdin) is the **after** side, as with `diff old new`: a `-` line shows a value only the `-diff` file has, and a `+` line a value only the input has. Both sides get automatic decompression — a gzipped snapshot diffs against a zstd one without any extra flags.
 
-The exit code doubles as a signal: **0 when the streams are identical, 1 when any position differs**, which makes `-diff` usable directly in shell conditionals and CI checks:
+The exit code follows the `diff(1)` convention: **0 when the streams are identical, 1 when any position differs, and 2 on any error**, such as an unreadable or corrupt file or a failed write. That makes `-diff` usable directly in shell conditionals and CI checks, without mistaking a failure for a difference:
 
 ```sh
-if ! gq -diff expected.gob -f actual.gob >/dev/null; then
-  echo "snapshot drifted"
-fi
+gq -diff expected.gob -f actual.gob >/dev/null
+case $? in
+  0) echo "snapshot unchanged" ;;
+  1) echo "snapshot drifted" ;;
+  *) echo "diff failed" >&2; exit 2 ;;
+esac
 ```
 
 Text output is colorized when stdout is a terminal — additions in green, removals in red, struct/map/slice headers in bold cyan, stream-position markers (`[N]`) dimmed. Use `-no-color` to force plain output for redirects and pagers that don't pass ANSI escapes through, or `-color` to force color on regardless of detection.
 
-For machine consumption, pair `-diff` with `-format json` (one indented delta document) or `-format jsonl` (one compact delta per line), both always plain, uncolored output:
+For machine consumption, pair `-diff` with `-format json` (one indented delta document) or `-format jsonl` (the same document, compact, on a single line), both always plain, uncolored output:
 
 ```sh
 gq -diff old.gob -f new.gob -format json > delta.json

@@ -220,26 +220,34 @@ func runStats(c *config, stream *gobspect.Stream, out *bufio.Writer) error {
 	return stats.Format(out)
 }
 
-// runDiff compares the input with the -diff file and prints the delta.
+// runDiff compares the -diff file (the "before" side) with the input (the
+// "after" side) and prints the delta. Like diff(1), it exits 0 when the
+// streams are identical, 1 when they differ, and 2 on any error (see
+// config.failCode).
 func runDiff(c *config, ins *gobspect.Inspector, in io.Reader, out *bufio.Writer, color bool) error {
-	other, closeOther, err := c.open(c.diffPath, nil)
+	before, closeBefore, err := c.open(c.diffPath, nil)
 	if err != nil {
 		return fmt.Errorf("opening diff target: %w", err)
 	}
-	defer closeOther()
+	defer closeBefore()
 
-	leftVals, err := ins.Stream(in).Collect()
-	if err != nil {
-		return fmt.Errorf("decoding input: %w", err)
-	}
-	rightVals, err := ins.Stream(other).Collect()
+	beforeVals, err := ins.Stream(before).Collect()
 	if err != nil {
 		return fmt.Errorf("decoding diff target: %w", err)
 	}
-	sd := diff.DiffStreams(leftVals, rightVals)
+	afterVals, err := ins.Stream(in).Collect()
+	if err != nil {
+		return fmt.Errorf("decoding input: %w", err)
+	}
+	sd := diff.DiffStreams(beforeVals, afterVals)
 
 	if c.format == "json" || c.format == "jsonl" {
-		doc, err := diff.StreamToJSONIndent(sd, "", "  ")
+		var doc []byte
+		if c.format == "jsonl" {
+			doc, err = diff.StreamToJSON(sd)
+		} else {
+			doc, err = diff.StreamToJSONIndent(sd, "", "  ")
+		}
 		if err != nil {
 			return fmt.Errorf("marshaling diff: %w", err)
 		}
@@ -262,9 +270,18 @@ func runDiff(c *config, ins *gobspect.Inspector, in io.Reader, out *bufio.Writer
 		}
 	}
 	if diff.StreamHasChanges(sd) {
-		return &exitError{code: exitFailure} // diff-style: changes found
+		return &exitError{code: exitDiffers}
 	}
 	return nil
+}
+
+// failCode is the exit code for an error without one of its own: 2 in
+// diff mode, where 1 means "the streams differ", and 1 everywhere else.
+func (c *config) failCode() int {
+	if c.mode == modeDiff {
+		return exitDiffTrouble
+	}
+	return exitFailure
 }
 
 // writeLine writes b followed by a newline.

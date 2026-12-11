@@ -77,7 +77,7 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 | `-sort-fold` | `false` | Case-insensitive string comparison in sort |
 | `-sort-drop-missing` | `false` | Exclude rows missing all sort keys |
 | `-skip-errors` | `false` | Skip value messages that fail to decode and continue; type-def errors remain fatal |
-| `-diff PATH` | `""` | Structural diff against another gob file, aligned by index; exits 1 when changes exist |
+| `-diff PATH` | `""` | Structural diff from the `PATH` file (before) to the input (after), aligned by index; exits 0 when identical, 1 when they differ, 2 on error |
 | `-count` | `false` | After filtering, print the number of matches and exit |
 | `-sum PATH` | `""` | Sum a numeric path over the matches and exit |
 | `-min PATH` | `""` | Minimum of a numeric path over the matches |
@@ -261,7 +261,9 @@ Compares two gob streams, aligning top-level values by index, and emits a per-po
 gq -diff snapshot-2025-01.gob -f snapshot-2025-02.gob
 ```
 
-Exits 0 when the streams are identical, 1 when any position differs. Pair with `-format json` for a machine-readable delta document suitable for review tools.
+The file named by `-diff` is the **before** side and the main input (`-f` or stdin) the **after** side, so `-` lines show what only the `-diff` file has and `+` lines what only the input has.
+
+Exit codes follow `diff(1)`: 0 when the streams are identical, 1 when any position differs, and 2 on any error (an unreadable or corrupt file, a write error), so a failure is never mistaken for a difference. Pair with `-format json` for a machine-readable delta document suitable for review tools, or `-format jsonl` for the same document on a single line.
 
 Text output is colorized with ANSI escapes when stdout is a TTY — additions in green, removals in red, struct/map/slice headers in bold cyan, stream-position markers (`[N]`) dimmed. Use `-no-color` to force plain output (for piping into `less -R`-less readers or file redirects), or `-color` to force color on regardless of detection. `-format json` output is always plain.
 
@@ -432,5 +434,7 @@ gq -sort Name -sort-fold -sort-drop-missing .People.*
 | Code | Meaning |
 |------|---------|
 | 0 | Success, or broken pipe (stdout closed early) |
-| 1 | Decode error, write error, or path not found (without `-null-on-miss`) |
+| 1 | Decode error, write error, out-of-range `-index`, or path not found (without `-null-on-miss`) |
 | 2 | Usage error: bad flags, invalid query expression, or too many arguments |
+
+`-diff` uses the `diff(1)` convention instead: 0 identical, 1 different, 2 on any error.

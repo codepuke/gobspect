@@ -38,11 +38,15 @@ import (
 	"golang.org/x/term"
 )
 
-// Exit codes.
+// Exit codes. -diff follows diff(1) instead: 0 identical, 1 different,
+// 2 trouble.
 const (
 	exitOK      = 0
 	exitFailure = 1 // decode error, write error, path not found
 	exitUsage   = 2 // bad flags or expressions
+
+	exitDiffers     = 1 // -diff: the streams differ
+	exitDiffTrouble = 2 // -diff: any error
 )
 
 func main() {
@@ -73,7 +77,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	out := bufio.NewWriterSize(sink, 64<<10)
 	err = execute(c, stdin, out, color)
 	out.Flush() // the single flush point; a failure is recorded in sink.err
-	return exitStatus(err, sink.err, exitFailure, stderr)
+	return exitStatus(err, sink.err, c.failCode(), stderr)
 }
 
 // exitError ends a run with a specific exit code. A nil err exits without a

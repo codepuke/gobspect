@@ -38,7 +38,7 @@ Each of these selects an exclusive mode; see the Schema, Stats, Aggregation, Dif
 | `-schema-format` | `go` | Schema output format: `go` (Go-style declarations) or `json` (machine-readable); requires `-schema` |
 | `-types` | false | Print raw type definitions as JSON and exit |
 | `-stats` | false | Print stream-level statistics (message counts, per-type breakdown, field presence) and exit |
-| `-diff PATH` | `""` | Structural diff against another gob file, aligned by index; exits 1 when changes exist |
+| `-diff PATH` | `""` | Structural diff from the `PATH` file (before) to the input (after), aligned by index; exits 0 when identical, 1 when they differ, 2 on error |
 | `-count` | false | After filtering, print the number of matches and exit |
 | `-sum PATH` | `""` | Sum a numeric path over the matches and exit |
 | `-min PATH` | `""` | Minimum of a numeric path over the matches |
@@ -149,14 +149,14 @@ The gob decoder itself also enforces hard internal limits (64 MiB per message, b
 | Code | Meaning |
 |------|---------|
 | 0 | Success, or broken pipe (stdout closed early, e.g. by `head`) |
-| 1 | Decode error, write error, or path not found (without `-null-on-miss`) |
+| 1 | Decode error, write error, out-of-range `-index`, or path not found (without `-null-on-miss`) |
 | 2 | Usage error: bad flags, invalid query expression, or too many arguments |
 
 Nuances worth knowing when scripting:
 
 - **Broken pipe is success.** `gq -f big.gob | head` exits 0 even though `head` closed the pipe early; you can page and truncate output freely.
 - **Path not found is 1 — unless `-null-on-miss`.** A query that matches nothing normally exits 1 so scripts can detect the miss. With `-null-on-miss`, it prints `null` (or nothing, in tabular formats) and exits 0.
-- **`-diff` reuses code 1 as its "streams differ" signal.** Identical streams exit 0; any difference exits 1, so a decode failure and a real difference are indistinguishable by exit code alone — check stderr when it matters.
+- **`-diff` follows the `diff(1)` convention.** Identical streams exit 0, any difference exits 1, and every error exits 2: a usage error, an unreadable or corrupt file, or a failed write. A failure is never mistaken for a difference. A broken pipe still reports the comparison's result: 0 or 1.
 - **`-h`/`-help` exits 0** and prints usage to stdout, not stderr.
 
 ## Getting sample data
