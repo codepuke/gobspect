@@ -99,7 +99,9 @@ func FuzzRender(f *testing.F) {
 			Limit:  int(knob % 4),
 		}
 		if knob%5 == 0 {
-			spec, err := sortval.ParseSortSpec("Name,V:desc", false, knob%2 == 0, knob%4 == 0)
+			spec, err := sortval.ParseSortSpec("Name,V:desc", sortval.ParseOptions{
+				Comparer: gobspect.Comparer{Fold: knob%2 == 0}, DropMissing: knob%4 == 0,
+			})
 			if err != nil {
 				t.Fatalf("static fuzz sort spec failed to parse: %v", err)
 			}

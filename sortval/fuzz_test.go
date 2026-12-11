@@ -71,7 +71,9 @@ func FuzzSortval(f *testing.F) {
 		for _, defaultDesc := range []bool{false, true} {
 			for _, fold := range []bool{false, true} {
 				for _, dropMissing := range []bool{false, true} {
-					spec, err := ParseSortSpec(keysFlag, defaultDesc, fold, dropMissing)
+					spec, err := ParseSortSpec(keysFlag, ParseOptions{
+						Desc: defaultDesc, Comparer: gobspect.Comparer{Fold: fold}, DropMissing: dropMissing,
+					})
 					if err != nil {
 						continue
 					}

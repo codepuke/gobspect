@@ -115,9 +115,9 @@ func newFlagSet(c *config) *flag.FlagSet {
 	fs.StringVar(&c.hetero, "hetero", "first", "heterogeneous-type handling for csv/tsv: first, reject, union, or partition")
 	fs.IntVar(&c.limit, "limit", 0, "stop after N results (0 = no limit)")
 	fs.IntVar(&c.offset, "offset", 0, "skip the first N results")
-	fs.StringVar(&c.sort, "sort", "", "comma-separated column names to sort by (each may take a :asc or :desc suffix)")
+	fs.StringVar(&c.sort, "sort", "", "comma-separated sort keys: column names or paths, each with an optional :asc or :desc suffix")
 	fs.BoolVar(&c.sortDesc, "sort-desc", false, "default direction for sort keys without an explicit suffix")
-	fs.BoolVar(&c.sortFold, "sort-fold", false, "case-insensitive string comparison in sort")
+	fs.BoolVar(&c.sortFold, "sort-fold", false, "case-insensitive string comparison in sort (Unicode simple case folding)")
 	fs.BoolVar(&c.sortDrop, "sort-drop-missing", false, "exclude rows missing all sort keys")
 	fs.BoolVar(&c.skipErrors, "skip-errors", false, "skip value messages that fail to decode and continue")
 	fs.StringVar(&c.diffPath, "diff", "", "path to another .gob file; emit a structural diff against the input, aligned by index")
@@ -426,7 +426,12 @@ func (c *config) parseExpressions() error {
 		return usageErrorf("invalid query expression %q: %v", c.query, err)
 	}
 	if c.sort != "" {
-		if c.sortSpec, err = sortval.ParseSortSpec(c.sort, c.sortDesc, c.sortFold, c.sortDrop); err != nil {
+		c.sortSpec, err = sortval.ParseSortSpec(c.sort, sortval.ParseOptions{
+			Desc:        c.sortDesc,
+			Comparer:    gobspect.Comparer{Fold: c.sortFold},
+			DropMissing: c.sortDrop,
+		})
+		if err != nil {
 			return usageErrorf("%v", err)
 		}
 	}

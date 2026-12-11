@@ -401,16 +401,18 @@ See [query/README.md](query/README.md) for the full path syntax, filter expressi
 
 ## Sorting
 
-The [`sortval`](sortval/README.md) subpackage (`github.com/codepuke/gobspect/sortval`) sorts sequences of `Value` nodes by struct field keys:
+The [`sortval`](sortval/README.md) subpackage (`github.com/codepuke/gobspect/sortval`) sorts sequences of `Value` nodes by keys that query paths select from each value:
 
 ```go
-spec, err := sortval.ParseSortSpec("Name,Score", false, false, false)
+spec, err := sortval.ParseSortSpec("Name,Address.Zip:desc", sortval.ParseOptions{
+    Comparer: gobspect.Comparer{Fold: true}, // case-insensitive strings
+})
 if err != nil { ... }
 
 sorted := sortval.SortMatches(sortval.SeqOf(results), spec)
 ```
 
-`ParseSortSpec` accepts a comma-separated list of field names plus flags for descending order (`desc`), case-insensitive comparison (`fold`), and exclusion of rows missing all sort keys (`dropMissing`). The comparison delegates to `gobspect.CompareValues` / `gobspect.CompareValuesFold`.
+`ParseSortSpec` accepts gq's `-sort` syntax, a comma-separated list of query paths (`.` for the values themselves) each with an optional `:asc` or `:desc` suffix, and a `ParseOptions` with the default direction, the `gobspect.Comparer` that orders keys, and whether to drop rows missing every key. Keys order as the comparer orders them: numbers by exact magnitude across int, uint and float, opaque numbers and times by value, and no comparison by rendered text.
 
 See [sortval/README.md](sortval/README.md) for the full API reference.
 

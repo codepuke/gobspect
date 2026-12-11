@@ -73,9 +73,9 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 | `-hetero` | `first` | Heterogeneous-type handling for `csv`/`tsv`: `first`, `reject`, `union`, or `partition` (see below) |
 | `-limit N` | 0 | Stop after N results (0 = no limit) |
 | `-offset N` | 0 | Skip the first N results |
-| `-sort` | `""` | Comma-separated column names to sort by. Each entry may take a `:asc` or `:desc` suffix (e.g. `Name,Score:desc`) |
+| `-sort` | `""` | Comma-separated sort keys: column names or paths into each match (`Name`, `Address.Zip`, `.` for the match itself), each with an optional `:asc` or `:desc` suffix (e.g. `Name,Score:desc`) |
 | `-sort-desc` | `false` | Default direction for entries without an explicit suffix |
-| `-sort-fold` | `false` | Case-insensitive string comparison in sort |
+| `-sort-fold` | `false` | Case-insensitive string comparison in sort (Unicode simple case folding) |
 | `-sort-drop-missing` | `false` | Exclude rows missing all sort keys |
 | `-skip-errors` | `false` | Skip values that fail to decode and continue; framing errors (truncation, bad lengths, `-read-limit`) and type-def errors remain fatal |
 | `-diff PATH` | `""` | Structural diff from the `PATH` file (before) to the input (after), aligned by index; exits 0 when identical, 1 when they differ, 2 on error |
@@ -355,28 +355,28 @@ gq -offset 20 -limit 10 -f data.gob .Orders.*
 
 ## Sorting
 
-`-sort` accepts a single column name or a comma-separated list of column names and sorts all matches before emitting output. Sorting works on match sets produced by both direct struct queries (`.Orders.*`) and [projection queries](#tabular--format-csv-and--format-tsv) (`.Items.*.SKU,Price,Address/Zip`).
+`-sort` accepts a single sort key or a comma-separated list of keys and sorts all matches before emitting output. A key is a column name or, more generally, a path into each match in the query syntax: `Name`, `Address.Zip` for a nested field, or `.` for the match itself, which sorts scalar results such as `.Items.*.Price`. Sorting works on match sets produced by both direct struct queries (`.Orders.*`) and [projection queries](#tabular--format-csv-and--format-tsv) (`.Items.*.SKU,Price,Address/Zip`).
 
 ### Flags
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-sort` | `""` | Comma-separated column names to sort by. Each entry may take a `:asc` or `:desc` suffix (e.g. `Name,Score:desc`) |
+| `-sort` | `""` | Comma-separated sort keys: column names or paths into each match (`Name`, `Address.Zip`, `.` for the match itself), each with an optional `:asc` or `:desc` suffix (e.g. `Name,Score:desc`) |
 | `-sort-desc` | `false` | Default direction for entries without an explicit suffix |
-| `-sort-fold` | `false` | Case-insensitive string comparison in sort |
+| `-sort-fold` | `false` | Case-insensitive string comparison in sort (Unicode simple case folding) |
 | `-sort-drop-missing` | `false` | Exclude rows missing all sort keys |
 
 When `-sort-drop-missing` is false (the default), rows that are missing all sort keys sort as if the key were `nil` (lowest rank in ascending order). When true, those rows are excluded from output entirely.
 
-When `-sort-fold` is true, strings are compared after lowercasing both sides with Go's `strings.ToLower`. That covers Unicode letters, but it is simple lowercasing rather than full Unicode case folding (`ß` and `SS` stay distinct), and it is not locale-aware.
+When `-sort-fold` is true, strings compare under Unicode simple case folding, the folding Go's `strings.EqualFold` uses: `Go`, `GO` and `go` tie, and so do `k` and the Kelvin sign. It is not full case folding (`ß` and `SS` stay distinct), and it is not locale-aware. It applies to every string a key selects, including strings nested inside composite keys.
 
 ### Kind-order total ordering
 
 Values of different kinds are ordered as follows:
 
-- `NilValue` < `BoolValue` < `IntValue`/`UintValue`/`FloatValue` (numeric) < `StringValue` < `BytesValue` < `OpaqueValue` < everything else
+- `NilValue` < `BoolValue` < `IntValue`/`UintValue`/`FloatValue` (numeric) < `ComplexValue` < `StringValue` < `BytesValue` < `OpaqueValue` < struct < map < slice < array
 
-Within the numeric group, values are compared by magnitude (cross-kind comparisons use `float64`; very large integers near the limits of `float64` precision may not compare exactly). Composite types (struct, map, slice, array) are compared by their formatted string representation and are documented as a last resort — not meaningful for most inputs.
+Within the numeric group, values are compared by exact magnitude, with no `float64` rounding, so huge integers compare correctly against each other and against floats; `NaN` sorts first. A key in an `any` field sorts by value whatever its concrete type: `1`, `2.5`, `50`, `100.0`. Opaque numbers (`big.Int`, `big.Rat`, `big.Float`, decimals) and times sort by the value they encode, not by their text, so 9 sorts before 10. Composite keys compare structurally, field by field or element by element, never by their rendered text.
 
 ### Projection integration
 

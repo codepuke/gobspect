@@ -48,7 +48,7 @@ Companion subpackages build on the core:
 |---|---|
 | `query` | Path-based navigation of decoded value trees (`Orders.*.Customer.Name`) |
 | `diff` | Structural diffing of two values or two streams |
-| `sortval` | Sorting sequences of values by struct field keys |
+| `sortval` | Sorting sequences of values by keys that query paths select |
 | `tabular` | CSV/TSV output with header derivation and sparse-row alignment |
 | `decompress` | Transparent decompression (gzip, zstd, xz, bzip2, zip) by magic-byte sniffing |
 | `gq` | The query-run engine behind the gq command — pipeline, rendering, aggregation — as a library |

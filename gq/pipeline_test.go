@@ -287,7 +287,7 @@ func TestPipelineResults(t *testing.T) {
 
 func sortSpec(t *testing.T, keys string, desc bool) sortval.SortSpec {
 	t.Helper()
-	spec, err := sortval.ParseSortSpec(keys, desc, false, false)
+	spec, err := sortval.ParseSortSpec(keys, sortval.ParseOptions{Desc: desc})
 	require.NoError(t, err)
 	return spec
 }

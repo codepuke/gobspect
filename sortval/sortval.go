@@ -1,90 +1,155 @@
-// Package sortval provides sorting utilities for sequences of gobspect.Value nodes.
+// Package sortval sorts sequences of gobspect.Value nodes by keys that query
+// paths select from each value.
 package sortval
 
 import (
+	"errors"
 	"fmt"
 	"iter"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/codepuke/gobspect"
+	"github.com/codepuke/gobspect/query"
 )
 
-// SortKey names one field to sort by, with its own direction.
+// SortKey selects one sort key from each value, with its own direction.
+// Path is resolved against each value as [query.GetPath] resolves it: the
+// empty Path selects the value itself, "Name" a field, "Address.Zip" a
+// nested field. A path that matches several values sorts by the first.
 type SortKey struct {
-	Field string
-	Desc  bool
+	Path query.Path
+	Desc bool
 }
 
-// SortSpec describes how to sort a sequence of [gobspect.Value] nodes by struct
-// field keys. Each key carries its own direction; the optional Fold and
-// DropMissing flags apply to the spec as a whole.
+// SortSpec describes how to sort a sequence of [gobspect.Value] nodes. Keys
+// apply in priority order, each in its own direction, and Comparer orders
+// the values they select; the zero Comparer orders as
+// [gobspect.CompareValues] does, with every number by magnitude whatever
+// its kind and whatever interface it sits in. DropMissing applies to the
+// spec as a whole.
 type SortSpec struct {
 	Keys        []SortKey
-	Fold        bool // case-insensitive string comparison
+	Comparer    gobspect.Comparer
 	DropMissing bool // exclude rows missing ALL sort keys when true
 }
 
-// ParseSortSpec parses a comma-separated list of field names into a SortSpec.
-// Each entry may optionally include a direction suffix of ":asc" or ":desc"
-// (case-insensitive). Entries without a suffix inherit defaultDesc.
+// ParseOptions configures [ParseSortSpec].
+type ParseOptions struct {
+	// Desc is the direction of keys written without an :asc or :desc
+	// suffix.
+	Desc bool
+	// Comparer and DropMissing are copied into the SortSpec.
+	Comparer    gobspect.Comparer
+	DropMissing bool
+}
+
+// ParseSortSpec parses a comma-separated list of sort keys, the syntax of
+// gq's -sort flag. Each key is a [query] path expression, with an optional
+// leading '.' ("." alone selects the whole value), and may end in a
+// direction suffix of ":asc" or ":desc" (case-insensitive). Keys without a
+// suffix take opts.Desc.
 //
 // Examples:
 //
-//	ParseSortSpec("Name", false, …)              → ascending on Name
-//	ParseSortSpec("Name,Score:desc", false, …)   → Name asc, Score desc
-//	ParseSortSpec("Name,Score", true, …)         → Name desc, Score desc
-//	ParseSortSpec("Name:asc,Score:desc", …, …)   → Name asc, Score desc
+//	ParseSortSpec("Name", ParseOptions{})               → Name ascending
+//	ParseSortSpec("Name,Score:desc", ParseOptions{})    → Name asc, Score desc
+//	ParseSortSpec("Name,Score", ParseOptions{Desc: true}) → both descending
+//	ParseSortSpec("Address.Zip", ParseOptions{})        → a nested field
+//	ParseSortSpec(".", ParseOptions{})                  → the values themselves
 //
-// Returns an error if keysFlag is empty or contains empty/invalid field names.
-func ParseSortSpec(keysFlag string, defaultDesc, fold, dropMissing bool) (SortSpec, error) {
-	if keysFlag == "" {
-		return SortSpec{}, fmt.Errorf("sort keys must not be empty")
+// Commas and colons inside a filter ("Tags[Name=a,b]", "[At=12:30]") or a
+// quoted pattern do not split keys or start a suffix. Returns an error if
+// expr is empty, a key is empty, a suffix is not a direction, or a path
+// does not parse.
+func ParseSortSpec(expr string, opts ParseOptions) (SortSpec, error) {
+	if strings.TrimSpace(expr) == "" {
+		return SortSpec{}, errors.New("sort keys must not be empty")
 	}
-	parts := strings.Split(keysFlag, ",")
+	parts := splitKeys(expr)
 	keys := make([]SortKey, 0, len(parts))
 	for _, p := range parts {
 		raw := strings.TrimSpace(p)
 		if raw == "" {
-			return SortSpec{}, fmt.Errorf("sort keys must not contain empty field names")
+			return SortSpec{}, errors.New("sort keys must not contain empty keys")
 		}
-		field := raw
-		desc := defaultDesc
-		if colon := strings.LastIndex(raw, ":"); colon >= 0 {
-			suffix := strings.ToLower(strings.TrimSpace(raw[colon+1:]))
-			switch suffix {
+		text, desc := raw, opts.Desc
+		if colon := strings.LastIndexByte(raw, ':'); colon >= 0 && isDirection(raw[colon+1:]) {
+			switch suffix := strings.ToLower(strings.TrimSpace(raw[colon+1:])); suffix {
 			case "asc":
 				desc = false
-				field = strings.TrimSpace(raw[:colon])
 			case "desc":
 				desc = true
-				field = strings.TrimSpace(raw[:colon])
 			default:
 				return SortSpec{}, fmt.Errorf("sort key %q: unknown direction %q (want asc or desc)", raw, raw[colon+1:])
 			}
-			if field == "" {
-				return SortSpec{}, fmt.Errorf("sort key %q: field name before direction is empty", raw)
+			text = strings.TrimSpace(raw[:colon])
+			if text == "" {
+				return SortSpec{}, fmt.Errorf("sort key %q: path before direction is empty", raw)
 			}
 		}
-		keys = append(keys, SortKey{Field: field, Desc: desc})
+		path, err := query.Parse(query.NormalizeQuery(text))
+		if err != nil {
+			return SortSpec{}, fmt.Errorf("sort key %q: %w", raw, err)
+		}
+		keys = append(keys, SortKey{Path: path, Desc: desc})
 	}
-	return SortSpec{
-		Keys:        keys,
-		Fold:        fold,
-		DropMissing: dropMissing,
-	}, nil
+	return SortSpec{Keys: keys, Comparer: opts.Comparer, DropMissing: opts.DropMissing}, nil
 }
 
-// Compare compares two [gobspect.Value] nodes by the spec's keys.
-// Returns -1, 0, or +1. Each key's direction is applied independently.
-// Missing fields produce NilValue{} for comparison (regardless of DropMissing).
-func (s SortSpec) Compare(a, b gobspect.Value) int {
-	cmpFn := gobspect.Comparer{Fold: s.Fold}.Compare
-	for _, key := range s.Keys {
-		av, _ := extractSortKey(a, key.Field)
-		bv, _ := extractSortKey(b, key.Field)
-		r := cmpFn(av, bv)
-		if r != 0 {
+// splitKeys splits expr at the commas outside brackets and quotes.
+func splitKeys(expr string) []string {
+	var parts []string
+	depth, quoted, start := 0, false, 0
+	for i := 0; i < len(expr); i++ {
+		switch c := expr[i]; {
+		case quoted && c == '\\':
+			i++ // skip the escaped byte
+		case c == '"':
+			quoted = !quoted
+		case quoted:
+		case c == '[':
+			depth++
+		case c == ']':
+			depth = max(depth-1, 0)
+		case c == ',' && depth == 0:
+			parts = append(parts, expr[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, expr[start:])
+}
+
+// isDirection reports whether the text after a key's last colon is meant
+// as a direction: empty or letters only. Anything else, such as "30]" in
+// "[At=12:30]", belongs to the path.
+func isDirection(s string) bool {
+	for _, c := range strings.TrimSpace(s) {
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
+// keys appends the spec's keys resolved against v to dst, a missing key as
+// NilValue{}. present reports whether at least one key was found.
+func (s SortSpec) keys(v gobspect.Value, dst []gobspect.Value) (keys []gobspect.Value, present bool) {
+	for _, k := range s.Keys {
+		kv, ok := query.GetPath(v, k.Path)
+		if !ok {
+			kv = gobspect.NilValue{}
+		}
+		present = present || ok
+		dst = append(dst, kv)
+	}
+	return dst, present
+}
+
+// compareKeys orders two rows' resolved keys.
+func (s SortSpec) compareKeys(a, b []gobspect.Value) int {
+	for i, key := range s.Keys {
+		if r := s.Comparer.Compare(a[i], b[i]); r != 0 {
 			if key.Desc {
 				return -r
 			}
@@ -94,60 +159,50 @@ func (s SortSpec) Compare(a, b gobspect.Value) int {
 	return 0
 }
 
-// SortMatches drains matches into a slice, optionally filters rows missing all
-// sort keys (when spec.DropMissing is true), then sorts stably by spec.Compare.
+// Compare compares two [gobspect.Value] nodes by the spec's keys, returning
+// -1, 0, or +1. Each key's direction is applied independently. Missing keys
+// compare as NilValue{}, whatever DropMissing says. Compare resolves the
+// keys on every call; SortMatches resolves them once per value.
+func (s SortSpec) Compare(a, b gobspect.Value) int {
+	ka, _ := s.keys(a, nil)
+	kb, _ := s.keys(b, nil)
+	return s.compareKeys(ka, kb)
+}
+
+// SortMatches drains matches into a slice, drops the values missing every
+// sort key when spec.DropMissing is set, and sorts the rest stably by the
+// spec. Each value's keys are resolved once.
 func SortMatches(matches iter.Seq[gobspect.Value], spec SortSpec) []gobspect.Value {
-	var buf []gobspect.Value
+	type row struct {
+		v    gobspect.Value
+		keys []gobspect.Value
+	}
+	var rows []row
+	var flat []gobspect.Value // every row's keys, back to back
 	for v := range matches {
-		buf = append(buf, v)
-	}
-
-	if spec.DropMissing {
-		kept := buf[:0]
-		for _, row := range buf {
-			for _, key := range spec.Keys {
-				if _, ok := extractSortKey(row, key.Field); ok {
-					kept = append(kept, row)
-					break
-				}
-			}
+		start := len(flat)
+		var present bool
+		flat, present = spec.keys(v, flat)
+		if spec.DropMissing && !present {
+			flat = flat[:start]
+			continue
 		}
-		buf = kept
+		rows = append(rows, row{v: v})
 	}
+	n := len(spec.Keys)
+	for i := range rows {
+		rows[i].keys = flat[i*n : (i+1)*n : (i+1)*n]
+	}
+	slices.SortStableFunc(rows, func(a, b row) int { return spec.compareKeys(a.keys, b.keys) })
 
-	sort.SliceStable(buf, func(i, j int) bool {
-		return spec.Compare(buf[i], buf[j]) < 0
-	})
-
-	return buf
+	out := make([]gobspect.Value, len(rows))
+	for i, r := range rows {
+		out[i] = r.v
+	}
+	return out
 }
 
 // SeqOf converts a []gobspect.Value slice into an iter.Seq[gobspect.Value].
 func SeqOf(vals []gobspect.Value) iter.Seq[gobspect.Value] {
-	return func(yield func(gobspect.Value) bool) {
-		for _, v := range vals {
-			if !yield(v) {
-				return
-			}
-		}
-	}
-}
-
-// extractSortKey returns the value of the named field from v.
-// v is unwrapped if it is an InterfaceValue.
-// Returns (NilValue{}, false) for non-structs or missing fields.
-func extractSortKey(v gobspect.Value, field string) (gobspect.Value, bool) {
-	if iv, ok := v.(gobspect.InterfaceValue); ok {
-		v = iv.Value
-	}
-	sv, ok := v.(gobspect.StructValue)
-	if !ok {
-		return gobspect.NilValue{}, false
-	}
-	for _, f := range sv.Fields {
-		if f.Name == field {
-			return f.Value, true
-		}
-	}
-	return gobspect.NilValue{}, false
+	return slices.Values(vals)
 }

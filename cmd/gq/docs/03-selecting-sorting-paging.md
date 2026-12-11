@@ -46,7 +46,7 @@ As a bonus, `-limit` without `-sort` lets gq stop reading the stream early — u
 
 ## Sorting
 
-`-sort` accepts a single column name or a comma-separated list, and sorts all matches before emitting output. Each entry may take a `:asc` or `:desc` suffix; entries without a suffix use the default direction, which is ascending unless `-sort-desc` is set.
+`-sort` accepts a single sort key or a comma-separated list, and sorts all matches before emitting output. A key is a column name or, more generally, a path into each match written in the query syntax: `Name`, `Address.Zip` for a nested field, or `.` for the match itself. Each entry may take a `:asc` or `:desc` suffix; entries without a suffix use the default direction, which is ascending unless `-sort-desc` is set.
 
 ```sh
 # Sort orders by customer name
@@ -59,11 +59,21 @@ gq -sort Status,Date -sort-desc -f data.gob .Orders.*
 gq -sort Status,Date:desc -f data.gob .Orders.*
 ```
 
-Sorting works with every output format and on match sets produced by both direct struct queries (`.Orders.*`) and field projections (`.Items.*.SKU,Price`).
+Sorting works with every output format and on match sets produced by both direct struct queries (`.Orders.*`) and field projections (`.Items.*.SKU,Price`). Keys apply to the matches, after the query, so a query that yields scalars sorts with `.`:
+
+```sh
+# Nested key: orders by the customer's zip code
+gq -sort Customer.Address.Zip -f data.gob .Orders.*
+
+# Scalar matches: every price, cheapest first
+gq -sort . -f data.gob .Orders.*.Items.*.Price
+```
+
+A key that matches several values in one match (`Items.*.Price`) sorts by the first of them. Commas and colons inside a filter, as in `Items[SKU=A,B].Qty` or `Log[At=12:30].Msg`, are part of the key, not separators.
 
 Two more flags tune comparison behavior:
 
-- `-sort-fold` makes string comparison case-insensitive by lowercasing both sides (Go's `strings.ToLower`) before comparing. That handles Unicode letters, but it is simple lowercasing, not full Unicode case folding — `ß` and `SS` stay distinct — and it is not locale-aware: characters compare by code point, not by any language's collation order.
+- `-sort-fold` makes string comparison case-insensitive under Unicode simple case folding, the folding Go's `strings.EqualFold` uses: `Go`, `GO` and `go` tie, and so do `k` and the Kelvin sign `K`. It is not full case folding — `ß` and `SS` stay distinct — and it is not locale-aware: characters compare by their lower-case code point, not by any language's collation order. It reaches every string a key selects, including strings inside composite keys.
 - `-sort-drop-missing` excludes rows that are missing **all** sort keys. By default such rows are kept and sort as if the key were nil — the lowest rank, so they come first in ascending order and last in descending order.
 
 ```sh
@@ -80,12 +90,14 @@ The three `-sort-*` flags are only meaningful alongside `-sort`; passing one wit
 A sort key can land on values of different kinds — a field that holds a string in one record and a number in another. gq imposes a total ordering across kinds so the sort is always well-defined:
 
 ```
-nil < bool < numeric < string < bytes < opaque < everything else
+nil < bool < number < complex < string < bytes < opaque < struct < map < slice < array
 ```
 
-Within the numeric group, signed integers, unsigned integers, and floats compare by magnitude. Cross-kind numeric comparisons go through `float64`, so very large integers near the limits of `float64` precision (above roughly 2^53) may not compare exactly.
+Within the numeric group, signed integers, unsigned integers, and floats compare by exact magnitude: there is no rounding through `float64`, so integers past 2^53 compare correctly against each other and against floats. `NaN` sorts before every other number. Numbers held in an `any` field sort by value whatever their concrete types, so `1`, `100.0`, `50` and `2.5` come out as `1`, `2.5`, `50`, `100.0`; equal numbers of different types (`5` and `5.0`) order int, uint, float.
 
-Composite values (structs, maps, slices, arrays) compare by their formatted text representation. This is a documented last resort to keep the ordering total — it is rarely a meaningful sort order, so pick a scalar column when you can.
+Opaque values that gobspect decodes as numbers (`big.Int`, `big.Rat`, `big.Float`, decimals) and times sort by the value they encode, not by their text: 9 before 10, and 5 s before 5.5 s. Other opaque values sort by their raw bytes.
+
+Composite values (structs, maps, slices, arrays) compare structurally: structs by type name and then field by field in name order, maps entry by entry in key order, slices and arrays element by element. That keeps the ordering total, but it is rarely a meaningful sort order, so pick a scalar key when you can.
 
 ## Sorting projected columns
 

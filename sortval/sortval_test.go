@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/codepuke/gobspect"
+	"github.com/codepuke/gobspect/query"
 	"github.com/codepuke/gobspect/sortval"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,110 +22,103 @@ func strStruct(name string) gobspect.Value {
 	}
 }
 
-func ascKeys(names ...string) []sortval.SortKey {
-	keys := make([]sortval.SortKey, len(names))
-	for i, n := range names {
-		keys[i] = sortval.SortKey{Field: n}
+// key returns a SortKey for the query path expr.
+func key(expr string, desc bool) sortval.SortKey {
+	p, err := query.Parse(expr)
+	if err != nil {
+		panic(err) // a constant expression in the test
+	}
+	return sortval.SortKey{Path: p, Desc: desc}
+}
+
+func ascKeys(exprs ...string) []sortval.SortKey {
+	keys := make([]sortval.SortKey, len(exprs))
+	for i, e := range exprs {
+		keys[i] = key(e, false)
 	}
 	return keys
 }
 
-func descKeys(names ...string) []sortval.SortKey {
-	keys := make([]sortval.SortKey, len(names))
-	for i, n := range names {
-		keys[i] = sortval.SortKey{Field: n, Desc: true}
+func descKeys(exprs ...string) []sortval.SortKey {
+	keys := make([]sortval.SortKey, len(exprs))
+	for i, e := range exprs {
+		keys[i] = key(e, true)
 	}
 	return keys
+}
+
+// keyStrings renders a spec's keys as "path" or "path:desc".
+func keyStrings(keys []sortval.SortKey) []string {
+	out := make([]string, len(keys))
+	for i, k := range keys {
+		out[i] = k.Path.String()
+		if k.Desc {
+			out[i] += ":desc"
+		}
+	}
+	return out
 }
 
 // — ParseSortSpec tests ——————————————————————————————————————————————————————
 
 func TestParseSortSpec(t *testing.T) {
 	tests := []struct {
-		name        string
-		keysFlag    string
-		defaultDesc bool
-		fold        bool
-		dropMissing bool
-		want        sortval.SortSpec
-		wantErr     bool
+		name string
+		expr string
+		opts sortval.ParseOptions
+		want []string
 	}{
+		{name: "single key", expr: "Name", want: []string{"Name"}},
+		{name: "multiple keys with whitespace", expr: " Name , Date ", want: []string{"Name", "Date"}},
+		{name: "default desc applies to bare keys", expr: "Name", opts: sortval.ParseOptions{Desc: true}, want: []string{"Name:desc"}},
+		{name: "per-key desc suffix", expr: "Name,Score:desc", want: []string{"Name", "Score:desc"}},
 		{
-			name:     "single key",
-			keysFlag: "Name",
-			want:     sortval.SortSpec{Keys: ascKeys("Name")},
+			name: "explicit asc overrides default desc", expr: "Name:asc,Score",
+			opts: sortval.ParseOptions{Desc: true}, want: []string{"Name", "Score:desc"},
 		},
-		{
-			name:     "multiple keys with whitespace",
-			keysFlag: " Name , Date ",
-			want:     sortval.SortSpec{Keys: ascKeys("Name", "Date")},
-		},
-		{
-			name:     "empty flag",
-			keysFlag: "",
-			wantErr:  true,
-		},
-		{
-			name:     "leading comma",
-			keysFlag: ",Name",
-			wantErr:  true,
-		},
-		{
-			name:     "trailing comma",
-			keysFlag: "Name,",
-			wantErr:  true,
-		},
-		{
-			name:        "default desc flag applies to all bare keys",
-			keysFlag:    "Name",
-			defaultDesc: true,
-			fold:        true,
-			dropMissing: true,
-			want:        sortval.SortSpec{Keys: descKeys("Name"), Fold: true, DropMissing: true},
-		},
-		{
-			name:     "per-key desc suffix",
-			keysFlag: "Name,Score:desc",
-			want: sortval.SortSpec{Keys: []sortval.SortKey{
-				{Field: "Name"},
-				{Field: "Score", Desc: true},
-			}},
-		},
-		{
-			name:        "explicit asc overrides default desc",
-			keysFlag:    "Name:asc,Score",
-			defaultDesc: true,
-			want: sortval.SortSpec{Keys: []sortval.SortKey{
-				{Field: "Name"},
-				{Field: "Score", Desc: true},
-			}},
-		},
-		{
-			name:     "direction case-insensitive",
-			keysFlag: "Name:DESC",
-			want:     sortval.SortSpec{Keys: descKeys("Name")},
-		},
-		{
-			name:     "unknown direction",
-			keysFlag: "Name:sideways",
-			wantErr:  true,
-		},
-		{
-			name:     "empty field before colon",
-			keysFlag: ":desc",
-			wantErr:  true,
-		},
+		{name: "direction case-insensitive", expr: "Name:DESC", want: []string{"Name:desc"}},
+		{name: "nested path", expr: "Address.Zip:desc", want: []string{"Address.Zip:desc"}},
+		{name: "leading dot", expr: ".Name", want: []string{"Name"}},
+		{name: "the value itself", expr: ".", want: []string{""}},
+		{name: "the value itself, descending", expr: ".:desc", want: []string{":desc"}},
+		{name: "colon inside a filter", expr: "Items[At=12:30].Qty", want: []string{"Items[At=12:30].Qty"}},
+		{name: "comma inside a filter", expr: `Tags[Name="a,b"].N,Score`, want: []string{"Tags[Name=a,b].N", "Score"}},
 	}
-
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := sortval.ParseSortSpec(tc.keysFlag, tc.defaultDesc, tc.fold, tc.dropMissing)
-			if tc.wantErr {
-				require.Error(t, err)
-				return
-			}
+			got, err := sortval.ParseSortSpec(tc.expr, tc.opts)
 			require.NoError(t, err)
-			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.want, keyStrings(got.Keys))
+		})
+	}
+
+	t.Run("options carried into the spec", func(t *testing.T) {
+		c := gobspect.Comparer{Fold: true}
+		got, err := sortval.ParseSortSpec("Name", sortval.ParseOptions{Comparer: c, DropMissing: true})
+		require.NoError(t, err)
+		assert.Equal(t, c, got.Comparer)
+		assert.True(t, got.DropMissing)
+	})
+}
+
+func TestParseSortSpecErrors(t *testing.T) {
+	tests := []struct {
+		name, expr, wantErr string
+	}{
+		{"empty", "", "must not be empty"},
+		{"blank", "  ", "must not be empty"},
+		{"leading comma", ",Name", "empty keys"},
+		{"trailing comma", "Name,", "empty keys"},
+		{"unknown direction", "Name:sideways", `unknown direction "sideways"`},
+		{"empty direction", "Name:", "unknown direction"},
+		{"empty path before colon", ":desc", "path before direction is empty"},
+		{"bad path", "Name[", `sort key "Name["`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := sortval.ParseSortSpec(tc.expr, sortval.ParseOptions{})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
 }
@@ -168,7 +162,7 @@ func TestSortSpecCompare(t *testing.T) {
 		},
 		{
 			name: "mixed directions A asc B desc",
-			spec: sortval.SortSpec{Keys: []sortval.SortKey{{Field: "A"}, {Field: "B", Desc: true}}},
+			spec: sortval.SortSpec{Keys: []sortval.SortKey{key("A", false), key("B", true)}},
 			a: makeStruct(
 				gobspect.Field{Name: "A", Value: gobspect.StringValue{V: "same"}},
 				gobspect.Field{Name: "B", Value: gobspect.IntValue{V: 1}},
@@ -182,14 +176,14 @@ func TestSortSpecCompare(t *testing.T) {
 		},
 		{
 			name: "no-fold B before a by byte value",
-			spec: sortval.SortSpec{Keys: ascKeys("Name"), Fold: false},
+			spec: sortval.SortSpec{Keys: ascKeys("Name")},
 			a:    makeStruct(gobspect.Field{Name: "Name", Value: gobspect.StringValue{V: "Banana"}}),
 			b:    makeStruct(gobspect.Field{Name: "Name", Value: gobspect.StringValue{V: "apple"}}),
 			want: -1,
 		},
 		{
 			name: "fold banana after apple",
-			spec: sortval.SortSpec{Keys: ascKeys("Name"), Fold: true},
+			spec: sortval.SortSpec{Keys: ascKeys("Name"), Comparer: gobspect.Comparer{Fold: true}},
 			a:    makeStruct(gobspect.Field{Name: "Name", Value: gobspect.StringValue{V: "Banana"}}),
 			b:    makeStruct(gobspect.Field{Name: "Name", Value: gobspect.StringValue{V: "apple"}}),
 			want: 1,
@@ -218,79 +212,73 @@ func TestSortSpecCompare(t *testing.T) {
 	}
 }
 
-// — extractSortKey tests ——————————————————————————————————————————————————————
+// — Key resolution tests —————————————————————————————————————————————————————
 
-func TestExtractSortKey(t *testing.T) {
-	theStruct := gobspect.StructValue{
-		TypeName: "T",
-		Fields: []gobspect.Field{
-			{Name: "A", Value: gobspect.IntValue{V: 1}},
-			{Name: "B", Value: gobspect.StringValue{V: "hello"}},
-		},
+// TestSortKeyPaths checks that a key is a query path: it reaches through
+// every interface layer and into nested fields and map keys, and the empty
+// path sorts the values themselves, which a field-name key could not.
+func TestSortKeyPaths(t *testing.T) {
+	iface := func(v gobspect.Value) gobspect.Value { return gobspect.InterfaceValue{TypeName: "T", Value: v} }
+	order := func(zip string) gobspect.Value {
+		return gobspect.StructValue{TypeName: "Order", Fields: []gobspect.Field{
+			{Name: "Addr", Value: gobspect.StructValue{Fields: []gobspect.Field{
+				{Name: "Zip", Value: gobspect.StringValue{V: zip}},
+			}}},
+		}}
 	}
+	asMap := gobspect.MapValue{Entries: []gobspect.MapEntry{
+		{Key: gobspect.StringValue{V: "Addr"}, Value: gobspect.MapValue{Entries: []gobspect.MapEntry{
+			{Key: gobspect.StringValue{V: "Zip"}, Value: gobspect.StringValue{V: "2"}},
+		}}},
+	}}
+	noAddr := gobspect.StructValue{TypeName: "Order"}
 
-	tests := []struct {
-		name      string
-		v         gobspect.Value
-		field     string
-		wantValue gobspect.Value
-		wantOK    bool
-	}{
-		{
-			name:      "field present",
-			v:         theStruct,
-			field:     "B",
-			wantValue: gobspect.StringValue{V: "hello"},
-			wantOK:    true,
-		},
-		{
-			name:      "field absent",
-			v:         theStruct,
-			field:     "C",
-			wantValue: gobspect.NilValue{},
-			wantOK:    false,
-		},
-		{
-			name:      "InterfaceValue wrapping a struct",
-			v:         gobspect.InterfaceValue{TypeName: "T", Value: theStruct},
-			field:     "A",
-			wantValue: gobspect.IntValue{V: 1},
-			wantOK:    true,
-		},
-		{
-			name:      "non-struct input",
-			v:         gobspect.StringValue{V: "hello"},
-			field:     "Name",
-			wantValue: gobspect.NilValue{},
-			wantOK:    false,
-		},
-		{
-			name:      "NilValue input",
-			v:         gobspect.NilValue{},
-			field:     "X",
-			wantValue: gobspect.NilValue{},
-			wantOK:    false,
-		},
-		{
-			name: "projected struct integration",
-			v: gobspect.StructValue{
-				Fields: []gobspect.Field{
-					{Name: "Zip", Value: gobspect.StringValue{V: "10001"}},
-				},
-			},
-			field:     "Zip",
-			wantValue: gobspect.StringValue{V: "10001"},
-			wantOK:    true,
-		},
-	}
+	rows := []gobspect.Value{order("4"), iface(iface(order("1"))), noAddr, asMap, iface(order("3"))}
+	got := sortval.SortMatches(sortval.SeqOf(rows), sortval.SortSpec{Keys: ascKeys("Addr.Zip")})
+	assert.Equal(t, []gobspect.Value{noAddr, rows[1], asMap, rows[4], rows[0]}, got, "missing first, then by Zip")
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, ok := sortval.ExtractSortKey(tt.v, tt.field)
-			assert.Equal(t, tt.wantValue, got)
-			assert.Equal(t, tt.wantOK, ok)
-		})
+	got = sortval.SortMatches(sortval.SeqOf(rows), sortval.SortSpec{Keys: ascKeys("Addr.Zip"), DropMissing: true})
+	assert.Equal(t, []gobspect.Value{rows[1], asMap, rows[4], rows[0]}, got)
+
+	// Scalar results, such as those of ".Items.*.Price", sort by the empty
+	// path; the sweep found they silently stayed in stream order.
+	scalars := []gobspect.Value{gobspect.IntValue{V: 3}, gobspect.FloatValue{V: 1.5}, gobspect.UintValue{V: 2}}
+	got = sortval.SortMatches(sortval.SeqOf(scalars), sortval.SortSpec{Keys: ascKeys("")})
+	assert.Equal(t, []gobspect.Value{scalars[1], scalars[2], scalars[0]}, got)
+}
+
+// TestSortMixedNumbersInInterface is the sweep's gq -sort case: an any
+// field holding 1, 100.0, 50 and 2.5 sorted as 2.5, 100, 1, 50, grouped by
+// the interface's type name. Numbers sort by magnitude whatever their kind.
+func TestSortMixedNumbersInInterface(t *testing.T) {
+	row := func(name string, v gobspect.Value) gobspect.Value {
+		return gobspect.StructValue{TypeName: "R", Fields: []gobspect.Field{
+			{Name: "K", Value: gobspect.InterfaceValue{TypeName: name, Value: v}},
+		}}
 	}
+	rows := []gobspect.Value{
+		row("int", gobspect.IntValue{V: 1}),
+		row("float64", gobspect.FloatValue{V: 100}),
+		row("int", gobspect.IntValue{V: 50}),
+		row("float64", gobspect.FloatValue{V: 2.5}),
+		row("uint64", gobspect.UintValue{V: 1<<63 + 1}),
+		row("int64", gobspect.IntValue{V: -(1 << 62)}),
+	}
+	got := sortval.SortMatches(sortval.SeqOf(rows), sortval.SortSpec{Keys: ascKeys("K")})
+	assert.Equal(t, []gobspect.Value{rows[5], rows[0], rows[3], rows[2], rows[1], rows[4]}, got)
+}
+
+// TestSortOpaquesByValue is the sweep's opaque case: big.Int and time.Time
+// keys sorted by their decoded text, so 10 came before 9.
+func TestSortOpaquesByValue(t *testing.T) {
+	row := func(raw ...byte) gobspect.Value {
+		return gobspect.StructValue{TypeName: "R", Fields: []gobspect.Field{{Name: "N", Value: gobspect.OpaqueValue{
+			Encoding: "gob", Raw: raw, DecodedBy: "math/big.Int",
+		}}}}
+	}
+	rows := []gobspect.Value{row(0x02, 0x0a), row(0x02, 0x09), row(0x03, 0x0b), row(0x02, 0x01, 0x00)}
+	got := sortval.SortMatches(sortval.SeqOf(rows), sortval.SortSpec{Keys: ascKeys("N")})
+	assert.Equal(t, []gobspect.Value{rows[2], rows[1], rows[0], rows[3]}, got, "-11, 9, 10, 256")
 }
 
 // — SortMatches tests —————————————————————————————————————————————————————————
@@ -350,10 +338,7 @@ func TestSortMatchesMixedDirections(t *testing.T) {
 		mk("closed", "2024-01"),
 		mk("open", "2024-02"),
 	}
-	spec := sortval.SortSpec{Keys: []sortval.SortKey{
-		{Field: "Status"},           // asc
-		{Field: "Date", Desc: true}, // desc
-	}}
+	spec := sortval.SortSpec{Keys: []sortval.SortKey{key("Status", false), key("Date", true)}}
 	got := sortval.SortMatches(sortval.SeqOf(input), spec)
 
 	statuses := make([]string, 0, len(got))

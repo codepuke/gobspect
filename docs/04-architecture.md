@@ -102,7 +102,7 @@ The module is organized as a small core plus focused subpackages, each importabl
 - **`github.com/codepuke/gobspect`** — the core: stream decoding, the `Value` AST, formatting, JSON output, schema extraction, statistics, and structural comparison.
 - **`github.com/codepuke/gobspect/query`** — path-based navigation of decoded `Value` trees (`"Orders.*.Customer.Name"`), including wildcards, filters, and recursive descent.
 - **`github.com/codepuke/gobspect/diff`** — structural diffing of two `Value` trees or two streams, producing a `Delta` AST that mirrors the input structure.
-- **`github.com/codepuke/gobspect/sortval`** — sorting sequences of `Value` nodes by struct-field keys.
+- **`github.com/codepuke/gobspect/sortval`** — sorting sequences of `Value` nodes by keys that query paths select, ordered by a `Comparer`.
 - **`github.com/codepuke/gobspect/tabular`** — CSV/TSV rendering of `Value` nodes.
 - **`github.com/codepuke/gobspect/decompress`** — transparent decompression by magic-byte sniffing (gzip, zstd, xz, bzip2, zip); uncompressed input passes through unchanged.
 - **`github.com/codepuke/gobspect/gq`** — the gq query engine as a library: the result pipeline, output rendering, and aggregation behind the CLI.

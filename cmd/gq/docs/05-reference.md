@@ -88,9 +88,9 @@ Also covered on the Selecting, Sorting, and Paging page. The three modifier flag
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-sort` | `""` | Comma-separated column names to sort by. Each entry may take a `:asc` or `:desc` suffix (e.g. `Name,Score:desc`) |
+| `-sort` | `""` | Comma-separated sort keys: column names or paths into each match (`Name`, `Address.Zip`, `.` for the match itself), each with an optional `:asc` or `:desc` suffix (e.g. `Name,Score:desc`) |
 | `-sort-desc` | false | Default direction for entries without an explicit suffix |
-| `-sort-fold` | false | Case-insensitive string comparison in sort |
+| `-sort-fold` | false | Case-insensitive string comparison in sort (Unicode simple case folding) |
 | `-sort-drop-missing` | false | Exclude rows missing all sort keys |
 
 ## Flag compatibility

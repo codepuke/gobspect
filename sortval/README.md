@@ -1,6 +1,6 @@
 # gobspect/sortval
 
-Package `sortval` provides sorting utilities for sequences of [`gobspect.Value`](../README.md) nodes by struct field keys.
+Package `sortval` sorts sequences of [`gobspect.Value`](../README.md) nodes by keys that [query](../query/README.md) paths select from each value.
 
 ```
 import "github.com/codepuke/gobspect/sortval"
@@ -8,13 +8,13 @@ import "github.com/codepuke/gobspect/sortval"
 
 ## Overview
 
-`sortval` is designed for pipelines that collect decoded values and need to present them in a user-specified field order. It handles multi-key sorting, case-insensitive comparison, descending order, and optional exclusion of rows that lack any of the sort fields.
+`sortval` is designed for pipelines that collect decoded values and need to present them in a user-specified order. It handles multi-key sorting, per-key direction, nested keys, a configurable `gobspect.Comparer` (for example case-insensitive strings), and optional exclusion of rows that lack every sort key.
 
 ```go
 stream := ins.Stream(r)
 
 // Collect all results, then sort by "Name" ascending.
-spec, err := sortval.ParseSortSpec("Name", false, false, false)
+spec, err := sortval.ParseSortSpec("Name", sortval.ParseOptions{})
 if err != nil { ... }
 
 var results []gobspect.Value
@@ -33,33 +33,46 @@ for _, v := range sorted {
 
 ```go
 type SortKey struct {
-    Field string
-    Desc  bool // true = descending for this key
+    Path query.Path // selects the key from each value; the empty Path is the value itself
+    Desc bool       // true = descending for this key
 }
 
 type SortSpec struct {
-    Keys        []SortKey // in priority order (first key is primary)
-    Fold        bool      // case-insensitive string comparison
-    DropMissing bool      // exclude rows missing ALL sort keys
+    Keys        []SortKey         // in priority order (first key is primary)
+    Comparer    gobspect.Comparer // orders the keys; the zero Comparer is gobspect.CompareValues
+    DropMissing bool              // exclude rows missing ALL sort keys
 }
 ```
 
-Each key carries its own direction, so a single spec can mix ascending and descending. Build a `SortSpec` with `ParseSortSpec` or by constructing it directly.
+Each key carries its own direction, so a single spec can mix ascending and descending. A key's `Path` is resolved against each value as `query.GetPath` resolves it: `Name` selects a field (or a string map key), `Address.Zip` a nested field, and the empty path the value itself, which is how a sequence of scalars sorts. A path that matches several values sorts by the first. Build a `SortSpec` with `ParseSortSpec` or by constructing it directly.
 
 ### ParseSortSpec
 
 ```go
-func ParseSortSpec(keysFlag string, defaultDesc, fold, dropMissing bool) (SortSpec, error)
+type ParseOptions struct {
+    Desc        bool              // direction of keys without a suffix
+    Comparer    gobspect.Comparer // copied into the SortSpec
+    DropMissing bool              // copied into the SortSpec
+}
+
+func ParseSortSpec(expr string, opts ParseOptions) (SortSpec, error)
 ```
 
-`keysFlag` is a comma-separated list of field names. Each entry may include a direction suffix: `Name:asc` or `Score:desc` (case-insensitive). Entries without a suffix inherit `defaultDesc`. Returns an error if `keysFlag` is empty, an entry is empty, or a suffix is unrecognized.
+`expr` is the syntax of gq's `-sort` flag: a comma-separated list of keys, each a query path with an optional leading `.` (`.` alone is the value itself) and an optional direction suffix, `:asc` or `:desc` (case-insensitive). Keys without a suffix take `opts.Desc`. Commas and colons inside a filter or a quoted pattern (`Tags[Name=a,b]`, `Log[At=12:30]`) belong to the path. Returns an error if `expr` is empty, a key is empty, a suffix is not a direction, or a path does not parse.
 
 ```go
 // Sort by "Name" ascending, then "Score" descending.
-spec, err := sortval.ParseSortSpec("Name,Score:desc", false, false, false)
+spec, err := sortval.ParseSortSpec("Name,Score:desc", sortval.ParseOptions{})
 
-// Sort everything descending unless an explicit ":asc" suffix appears.
-spec, err := sortval.ParseSortSpec("Score,Name", true, false, false)
+// Sort everything descending unless an explicit ":asc" suffix appears,
+// comparing strings case-insensitively.
+spec, err := sortval.ParseSortSpec("Score,Name", sortval.ParseOptions{
+    Desc:     true,
+    Comparer: gobspect.Comparer{Fold: true},
+})
+
+// Sort scalar values, such as the matches of ".Items.*.Price", by value.
+spec, err := sortval.ParseSortSpec(".", sortval.ParseOptions{})
 ```
 
 ### Compare
@@ -68,7 +81,7 @@ spec, err := sortval.ParseSortSpec("Score,Name", true, false, false)
 func (s SortSpec) Compare(a, b gobspect.Value) int
 ```
 
-Compares two values by the spec's `Keys` in priority order. Uses [`gobspect.CompareValues`](../README.md) for normal comparison or [`gobspect.CompareValuesFold`](../README.md) when `Fold` is true. Returns -1, 0, or +1. Each key's `Desc` flag is applied independently. Fields missing from a row produce a `NilValue{}` for comparison.
+Compares two values by the spec's `Keys` in priority order, with `s.Comparer`. Returns -1, 0, or +1. Each key's `Desc` flag is applied independently. A key missing from a value compares as `NilValue{}`. `Compare` resolves the keys on every call; `SortMatches` resolves them once per value.
 
 ## SortMatches
 
@@ -76,7 +89,7 @@ Compares two values by the spec's `Keys` in priority order. Uses [`gobspect.Comp
 func SortMatches(matches iter.Seq[gobspect.Value], spec SortSpec) []gobspect.Value
 ```
 
-Drains the sequence into a slice, optionally filters rows missing all sort keys (when `spec.DropMissing` is true), and sorts the result stably using `spec.Compare`. Returns the sorted slice.
+Drains the sequence into a slice, resolving each value's keys once, optionally filters rows missing all sort keys (when `spec.DropMissing` is true), and sorts the result stably. Returns the sorted slice.
 
 ```go
 sorted := sortval.SortMatches(sortval.SeqOf(results), spec)
@@ -90,34 +103,35 @@ func SeqOf(vals []gobspect.Value) iter.Seq[gobspect.Value]
 
 Converts a `[]gobspect.Value` slice into an `iter.Seq[gobspect.Value]`. Useful when you have already accumulated results and want to pass them to `SortMatches`.
 
-## Field extraction
+## Missing keys
 
-Sorting operates on struct fields by name. Non-struct values and structs that lack the requested field produce a `NilValue{}` for that key — they sort to the top in ascending order. `InterfaceValue` wrappers are unwrapped automatically before field lookup.
+A value lacks a key when its path matches nothing: the field is absent, or the value is not a struct or map at all. Missing keys sort as `NilValue{}`, below every other value in ascending order. `InterfaceValue` wrappers, any number of them, are looked through at every step of the path.
 
-Fields that exist on some rows but not others are handled gracefully: present rows sort by the real value, absent rows produce `NilValue{}`.
+Fields that exist on some rows but not others are handled gracefully: present rows sort by the real value, absent rows produce `NilValue{}`. Gob omits zero-valued struct fields from the wire, so a field encoded as `0` or `""` is missing too.
 
 ## DropMissing
 
-When `SortSpec.DropMissing` is true, `SortMatches` excludes any row that is missing **all** sort keys. A row is considered missing a key if the field is absent from the struct or the value is not a struct at all. If a row has at least one of the specified keys, it is kept.
+When `SortSpec.DropMissing` is true, `SortMatches` excludes any row that is missing **all** sort keys. If a row has at least one of the specified keys, it is kept.
 
 ```go
 // Exclude rows where none of "Score" or "Rank" are present.
-spec, _ := sortval.ParseSortSpec("Score,Rank", false, false, true)
+spec, _ := sortval.ParseSortSpec("Score,Rank", sortval.ParseOptions{DropMissing: true})
 sorted := sortval.SortMatches(sortval.SeqOf(results), spec)
 ```
 
 ## Value comparison
 
-`sortval` delegates value comparison to `gobspect.CompareValues` and `gobspect.CompareValuesFold`. The ordering across kinds is:
+Keys compare with `spec.Comparer`, a [`gobspect.Comparer`](../docs/01-api.md#comparing-values); nothing is compared by its rendered text. The values a key selects order by value first: interface layers only break ties, so the numbers in an `any` field sort by magnitude whatever their concrete types. Across kinds the order is:
 
 | Kind | Notes |
 |------|-------|
-| `NilValue` | lowest |
+| `NilValue` | lowest; also every missing key |
 | `BoolValue` | false < true |
-| `IntValue` | numeric order |
-| `UintValue` | numeric order |
-| `FloatValue` | numeric order |
-| `StringValue` | lexicographic (fold: case-insensitive) |
-| `BytesValue` | lexicographic byte comparison |
-| `OpaqueValue` | by formatted string |
-| all others | by `gobspect.Format(v)` string |
+| `IntValue`, `UintValue`, `FloatValue` | one group, by exact numeric value (no `float64` rounding); `NaN` first; equal values order int, uint, float, and `-0` just before `0` |
+| `ComplexValue` | by real part, then imaginary part |
+| `StringValue` | byte by byte (code point order); with `Comparer{Fold: true}`, under Unicode simple case folding (`strings.EqualFold`'s: `"ß"` and `"SS"` stay distinct) |
+| `BytesValue` | byte by byte |
+| `OpaqueValue` | by decoder, then by the value it encodes where `gobspect.CompareOpaque` orders it (`big.Int`, `big.Rat`, `big.Float`, decimals, and times by instant), else by raw bytes |
+| `StructValue` | by type name, then field by field in name order |
+| `MapValue` | by type labels, then entry by entry in key order |
+| `SliceValue`, `ArrayValue` | by type labels, then element by element |
