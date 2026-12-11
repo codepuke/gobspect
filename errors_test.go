@@ -166,10 +166,16 @@ func TestSkipCorrupt_ContinuationTypeDefIsFatal(t *testing.T) {
 		}
 	}
 	require.Positive(t, idx, "expected a continuation type definition")
-	// The body is a two-byte type ID, then the wireType's first field delta;
-	// field 9 does not exist in a wireType.
+	// The body is the type ID, then the wireType's first field delta; field 9
+	// does not exist in a wireType. Type IDs are process-global in
+	// encoding/gob, so the ID's encoded width depends on how many types other
+	// tests have registered: read it rather than assuming two bytes.
 	msgs[idx] = bytes.Clone(msgs[idx])
-	msgs[idx][2] = 9
+	idWidth := 1
+	if b := msgs[idx][0]; b > 0x7F {
+		idWidth += -int(int8(b))
+	}
+	msgs[idx][idWidth] = 9
 	stream := reassembleStream(msgs)
 
 	for _, skip := range []bool{false, true} {
