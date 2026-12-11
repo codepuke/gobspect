@@ -35,12 +35,21 @@ type Field struct {
 }
 
 // MapValue represents a decoded gob map.
+//
+// KeyType and ElemType name the key and element types for display, as they
+// stood when the map was decoded: a builtin name such as "string", the
+// type's name, or "typeN" when it has none. KeyTypeID and ElemTypeID are the
+// same types' wire IDs, which [Stream.TypeByID] resolves for types the
+// stream defines; a builtin type, such as int (2) or string (6), has no
+// definition to look up.
 type MapValue struct {
-	TypeName  string
-	GobTypeID int
-	KeyType   string // descriptive label for the key type
-	ElemType  string // descriptive label for the element type
-	Entries   []MapEntry
+	TypeName   string
+	GobTypeID  int
+	KeyType    string // display label for the key type
+	ElemType   string // display label for the element type
+	KeyTypeID  int    // wire type ID of the key type
+	ElemTypeID int    // wire type ID of the element type
+	Entries    []MapEntry
 }
 
 // MapEntry is a single key-value pair within a MapValue.
@@ -49,21 +58,25 @@ type MapEntry struct {
 	Value Value
 }
 
-// SliceValue represents a decoded gob slice.
+// SliceValue represents a decoded gob slice. ElemType and ElemTypeID
+// describe the element type as for [MapValue].
 type SliceValue struct {
-	TypeName  string
-	GobTypeID int
-	ElemType  string
-	Elems     []Value
+	TypeName   string
+	GobTypeID  int
+	ElemType   string // display label for the element type
+	ElemTypeID int    // wire type ID of the element type
+	Elems      []Value
 }
 
-// ArrayValue represents a decoded gob array.
+// ArrayValue represents a decoded gob array. ElemType and ElemTypeID
+// describe the element type as for [MapValue].
 type ArrayValue struct {
-	TypeName  string
-	GobTypeID int
-	ElemType  string
-	Len       int
-	Elems     []Value
+	TypeName   string
+	GobTypeID  int
+	ElemType   string // display label for the element type
+	ElemTypeID int    // wire type ID of the element type
+	Len        int
+	Elems      []Value
 }
 
 // IntValue holds a decoded signed integer.
@@ -384,6 +397,18 @@ type FieldInfo struct {
 type TypeRef struct {
 	ID   int    `json:"id"`
 	Name string `json:"name"` // resolved name if available in the registry
+}
+
+// clone returns a deep copy of ti, which shares no memory with it.
+func (ti TypeInfo) clone() TypeInfo {
+	ti.Fields = slices.Clone(ti.Fields)
+	if ti.Key != nil {
+		ti.Key = new(*ti.Key)
+	}
+	if ti.Elem != nil {
+		ti.Elem = new(*ti.Elem)
+	}
+	return ti
 }
 
 // MessageInfo describes a single length-prefixed message as it appears on the

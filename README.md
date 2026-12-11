@@ -148,7 +148,7 @@ for _, ti := range stream.Types() {
 }
 ```
 
-`Stream.Types` returns the live slice of `TypeInfo` for every type definition encountered in stream order. It grows incrementally as the stream is consumed.
+`Stream.Types` returns a snapshot of the `TypeInfo` for every type definition encountered so far, in stream order. The set grows as the stream is consumed, so call it again for an up-to-date copy; each snapshot is a deep copy that later decoding never changes.
 
 ### Inspecting raw framing
 

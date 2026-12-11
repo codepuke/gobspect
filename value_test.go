@@ -2,8 +2,10 @@ package gobspect_test
 
 import (
 	"bytes"
+	"cmp"
 	"encoding"
 	"encoding/gob"
+	"fmt"
 	"testing"
 
 	gobspect "github.com/codepuke/gobspect"
@@ -333,4 +335,48 @@ func TestDecode_EmptyStream(t *testing.T) {
 	vals, err := ins.Stream(bytes.NewReader(nil)).Collect()
 	require.NoError(t, err)
 	assert.Empty(t, vals)
+}
+
+// TestDecode_ContainerTypeIDs checks that maps, slices and arrays record the
+// wire IDs of their key and element types next to the display labels, and
+// that a defined type's ID resolves through TypeByID.
+func TestDecode_ContainerTypeIDs(t *testing.T) {
+	t.Parallel()
+	type holder struct {
+		ByName map[string]Point
+		List   []Point
+		Pair   [2]int
+	}
+	s := gobspect.New().Stream(encodeStream(t, holder{
+		ByName: map[string]Point{"a": {X: 1}},
+		List:   []Point{{Y: 2}},
+		Pair:   [2]int{3, 4},
+	}))
+	vals, err := s.Collect()
+	require.NoError(t, err)
+	require.Len(t, vals, 1)
+	sv := vals[0].(gobspect.StructValue)
+	require.Len(t, sv.Fields, 3)
+
+	mv := sv.Fields[0].Value.(gobspect.MapValue)
+	assert.Equal(t, "string", mv.KeyType)
+	assert.Equal(t, 6, mv.KeyTypeID, "string is builtin type 6")
+	_, ok := s.TypeByID(mv.KeyTypeID)
+	assert.False(t, ok, "builtin types have no definition")
+	ti, ok := s.TypeByID(mv.ElemTypeID)
+	require.True(t, ok)
+	assert.Equal(t, gobspect.TypeStruct, ti.Kind)
+	assert.Equal(t, []gobspect.FieldInfo{{Name: "X", TypeID: 2}, {Name: "Y", TypeID: 2}}, ti.Fields)
+	// gob may send a struct first reached as a map element without a name
+	// (whether it does depends on what the process encoded before), and
+	// the label then falls back to the ID.
+	label := cmp.Or(ti.Name, fmt.Sprintf("type%d", mv.ElemTypeID))
+	assert.Equal(t, label, mv.ElemType)
+
+	lv := sv.Fields[1].Value.(gobspect.SliceValue)
+	assert.Equal(t, mv.ElemTypeID, lv.ElemTypeID, "both hold Point")
+
+	av := sv.Fields[2].Value.(gobspect.ArrayValue)
+	assert.Equal(t, 2, av.ElemTypeID, "int is builtin type 2")
+	assert.Equal(t, "int", av.ElemType)
 }

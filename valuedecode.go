@@ -224,10 +224,11 @@ func (d *decoder) decodeSliceValue(typeID int, def *wireSliceType, c *cursor) (V
 		return nil, fmt.Errorf("slice element count %d exceeds limit", count)
 	}
 	sv := SliceValue{
-		TypeName:  def.Common.Name,
-		GobTypeID: typeID,
-		ElemType:  d.typeLabel(def.Elem),
-		Elems:     make([]Value, 0, d.capFor(count)),
+		TypeName:   def.Common.Name,
+		GobTypeID:  typeID,
+		ElemType:   d.typeLabel(def.Elem),
+		ElemTypeID: def.Elem,
+		Elems:      make([]Value, 0, d.capFor(count)),
 	}
 	for i := range count {
 		el, err := d.decodeFieldValue(def.Elem, c)
@@ -249,11 +250,13 @@ func (d *decoder) decodeMapValue(typeID int, def *wireMapType, c *cursor) (Value
 		return nil, fmt.Errorf("map entry count %d exceeds limit", count)
 	}
 	mv := MapValue{
-		TypeName:  def.Common.Name,
-		GobTypeID: typeID,
-		KeyType:   d.typeLabel(def.Key),
-		ElemType:  d.typeLabel(def.Elem),
-		Entries:   make([]MapEntry, 0, d.capFor(count)),
+		TypeName:   def.Common.Name,
+		GobTypeID:  typeID,
+		KeyType:    d.typeLabel(def.Key),
+		ElemType:   d.typeLabel(def.Elem),
+		KeyTypeID:  def.Key,
+		ElemTypeID: def.Elem,
+		Entries:    make([]MapEntry, 0, d.capFor(count)),
 	}
 	for i := range count {
 		key, err := d.decodeFieldValue(def.Key, c)
@@ -280,11 +283,12 @@ func (d *decoder) decodeArrayValue(typeID int, def *wireArrayType, c *cursor) (V
 		return nil, fmt.Errorf("array element count %d exceeds limit", count)
 	}
 	av := ArrayValue{
-		TypeName:  def.Common.Name,
-		GobTypeID: typeID,
-		ElemType:  d.typeLabel(def.Elem),
-		Len:       def.Len,
-		Elems:     make([]Value, 0, d.capFor(count)),
+		TypeName:   def.Common.Name,
+		GobTypeID:  typeID,
+		ElemType:   d.typeLabel(def.Elem),
+		ElemTypeID: def.Elem,
+		Len:        def.Len,
+		Elems:      make([]Value, 0, d.capFor(count)),
 	}
 	for i := range count {
 		el, err := d.decodeFieldValue(def.Elem, c)

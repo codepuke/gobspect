@@ -179,20 +179,23 @@ func (s *Stream) Values() iter.Seq2[Value, error] {
 	return s.values()
 }
 
-// Types returns the live slice of type definitions encountered so far, in the
-// order they appeared on the wire. The slice grows as the stream is consumed;
-// callers iterating Values may call Types() at each step to see types defined
-// up to and including the value just yielded.
+// Types returns a snapshot of the type definitions encountered so far, in
+// the order they appeared on the wire. Callers iterating Values may call
+// Types at each step to see the types defined up to and including the value
+// just yielded; to look up one type, TypeByID is cheaper.
 //
 // TypeRef.Name fields are resolved incrementally as new type definitions
 // arrive. When a type references another type that hasn't been seen yet, the
-// referring TypeRef.Name is initially empty; it is filled in as soon as the
-// referenced type's definition is processed.
-//
-// The returned slice is owned by the Stream and must not be mutated. If a
-// stable snapshot is needed, the caller should copy it with slices.Clone.
+// referring TypeRef.Name is initially empty, and is filled in as soon as the
+// referenced type's definition is processed. A snapshot does not see that:
+// it is a deep copy, which later decoding does not change, and which the
+// caller may modify freely. Call Types again for an up-to-date one.
 func (s *Stream) Types() []TypeInfo {
-	return s.d.types
+	out := make([]TypeInfo, len(s.d.types))
+	for i, ti := range s.d.types {
+		out[i] = ti.clone()
+	}
+	return out
 }
 
 // SkipCount reports the number of values silently skipped so far because
@@ -201,13 +204,16 @@ func (s *Stream) Types() []TypeInfo {
 // WithSkipCorruptValues is disabled this is always zero.
 func (s *Stream) SkipCount() int { return s.d.skipCount }
 
-// TypeByID returns the TypeInfo for the given stream-scoped type ID, if known.
+// TypeByID returns the TypeInfo for the given stream-scoped type ID, if the
+// stream has defined it. Like Types, it returns a deep copy. Builtin types,
+// such as int (2) or string (6), are never defined, so it reports false for
+// them.
 func (s *Stream) TypeByID(id int) (TypeInfo, bool) {
 	idx, ok := s.d.byID[id]
 	if !ok {
 		return TypeInfo{}, false
 	}
-	return s.d.types[idx], true
+	return s.d.types[idx].clone(), true
 }
 
 // Collect drains the remainder of the stream and returns all decoded values.

@@ -100,7 +100,7 @@ func (s *Stream) Types() []TypeInfo
 func (s *Stream) TypeByID(id int) (TypeInfo, bool)
 ```
 
-`Types` returns the live slice of `TypeInfo` in wire order; it grows as decoding proceeds, and the returned slice must not be mutated (copy with `slices.Clone` for a snapshot). By the time a value is yielded, every type its type graph references is already present and cross-references (`TypeRef.Name`) are resolved. `TypeByID` gives O(1) lookup by stream-scoped type ID — pair it with a value's `TypeID()` method to find the definition for the value you just received.
+`Types` returns a snapshot of the `TypeInfo`s seen so far, in wire order. It is a deep copy: decoding further never changes it (call `Types` again to see later definitions), and you may modify it freely. By the time a value is yielded, every type its type graph references is already present and cross-references (`TypeRef.Name`) are resolved. `TypeByID` gives O(1) lookup by stream-scoped type ID — pair it with a value's `TypeID()` method to find the definition for the value you just received.
 
 ```go
 type TypeInfo struct {
@@ -192,9 +192,9 @@ The node types:
 | Node | Represents | Notable fields |
 |------|------------|----------------|
 | `StructValue` | gob struct | `TypeName`, `GobTypeID`, `Fields []Field` |
-| `MapValue` | gob map | `TypeName`, `GobTypeID`, `KeyType`, `ElemType`, `Entries []MapEntry` |
-| `SliceValue` | gob slice | `TypeName`, `GobTypeID`, `ElemType`, `Elems []Value` |
-| `ArrayValue` | gob array | `TypeName`, `GobTypeID`, `ElemType`, `Len`, `Elems []Value` |
+| `MapValue` | gob map | `TypeName`, `GobTypeID`, `KeyType`, `ElemType`, `KeyTypeID`, `ElemTypeID`, `Entries []MapEntry` |
+| `SliceValue` | gob slice | `TypeName`, `GobTypeID`, `ElemType`, `ElemTypeID`, `Elems []Value` |
+| `ArrayValue` | gob array | `TypeName`, `GobTypeID`, `ElemType`, `ElemTypeID`, `Len`, `Elems []Value` |
 | `IntValue` | signed integer | `V int64` |
 | `UintValue` | unsigned integer | `V uint64` |
 | `FloatValue` | float | `V float64` |
@@ -206,7 +206,7 @@ The node types:
 | `InterfaceValue` | interface value | `TypeName` (concrete type name), `Value` (inner value, or `NilValue`) |
 | `OpaqueValue` | GobEncoder / BinaryMarshaler / TextMarshaler blob | `TypeName`, `GobTypeID`, `Encoding` (`EncodingGob`, `EncodingBinary`, or `EncodingText`), `Raw []byte`, `Decoded any`, `DecodedBy`, `Guessed`, `DecodeErr` |
 
-Composite nodes and `OpaqueValue` carry a `GobTypeID` field — the stream-scoped type ID, also returned by their `TypeID()` method — which you can pass to `Stream.TypeByID`. Scalar nodes return 0 from `TypeID()`.
+Composite nodes and `OpaqueValue` carry a `GobTypeID` field — the stream-scoped type ID, also returned by their `TypeID()` method — which you can pass to `Stream.TypeByID`. Scalar nodes return 0 from `TypeID()`. Maps, slices and arrays also record their key and element types twice: `KeyType` and `ElemType` are display labels fixed at decode time (`"string"`, `"Point"`, or `"type65"` for a type gob sent unnamed), so a `Value` detached from its stream still reads well, and `KeyTypeID` and `ElemTypeID` are the wire IDs, which `TypeByID` resolves for the types the stream defines. Builtin types (`int` is 2, `string` 6) have no definition to look up.
 
 `OpaqueValue.Decoded` holds the decoded form (a string, bool or number), or `nil` if no decoder succeeded. `DecodedBy` names the decoder that produced it, `Guessed` reports that a built-in was chosen by the blob's content because gob sent no name, and `DecodeErr` holds the error of a decoder that a name selected, or that you registered, when none succeeded. The raw bytes are always preserved in `Raw`. `CompareOpaque(a, b)` orders two values decoded by the same built-in numeric or time decoder by the values they encode, and reports `ok == false` otherwise.
 
@@ -403,7 +403,7 @@ Every named type is declared under its gob name. Anonymous composites, which gob
 func CanonicalKey(v Value) string
 ```
 
-`CanonicalKey` returns a binary string that identifies a value up to structural identity, for sorting, hashing and matching values rather than for display. It is injective: two values share a key if and only if they are structurally identical. That means the same node kinds; the same names, byte for byte (type, field and interface names, opaque `TypeName` and `Encoding`, and the `TypeName`, `KeyType` and `ElemType` labels of composites); the same scalar payloads, with floats compared by bit pattern (a `NaN` equals a `NaN` with the same payload, and `-0` differs from `0`) and strings, bytes and raw blobs compared untruncated; elements in the same order; and, for maps, the same entries in any order. `GobTypeID`, which is scoped to one stream, and `OpaqueValue.Decoded`, which a decoder derives from `Raw`, do not participate. A Go nil `Value`, and an `InterfaceValue` holding one, count as `NilValue`, as in `Unwrap`.
+`CanonicalKey` returns a binary string that identifies a value up to structural identity, for sorting, hashing and matching values rather than for display. It is injective: two values share a key if and only if they are structurally identical. That means the same node kinds; the same names, byte for byte (type, field and interface names, opaque `TypeName` and `Encoding`, and the `TypeName`, `KeyType` and `ElemType` labels of composites); the same scalar payloads, with floats compared by bit pattern (a `NaN` equals a `NaN` with the same payload, and `-0` differs from `0`) and strings, bytes and raw blobs compared untruncated; elements in the same order; and, for maps, the same entries in any order. `GobTypeID`, `KeyTypeID` and `ElemTypeID`, which are scoped to one stream, and `OpaqueValue.Decoded`, which a decoder derives from `Raw`, do not participate. A Go nil `Value`, and an `InterfaceValue` holding one, count as `NilValue`, as in `Unwrap`.
 
 ## Stream statistics
 

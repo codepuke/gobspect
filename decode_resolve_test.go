@@ -102,3 +102,35 @@ func TestStream_ElemRefResolvedByValueYield(t *testing.T) {
 		}
 	})
 }
+
+// TestStream_TypesIsASnapshot checks that Types and TypeByID return deep
+// copies: a later back-fill of a TypeRef name does not reach a snapshot
+// taken before it, and changing a snapshot does not reach the stream.
+// Types used to share its TypeRef pointers with the decoder.
+func TestStream_TypesIsASnapshot(t *testing.T) {
+	s := &Stream{d: newDecoder(New(), strings.NewReader(""))}
+	require.NoError(t, s.d.registerAndResolve(65, wireTypeDef{SliceT: &wireSliceType{
+		Common: wireCommonType{Name: "[]TestPoint"},
+		Elem:   66,
+	}}))
+	snap := s.Types()
+	byID, ok := s.TypeByID(65)
+	require.True(t, ok)
+
+	require.NoError(t, s.d.registerAndResolve(66, wireTypeDef{StructT: &wireStructType{
+		Common: wireCommonType{Name: "TestPoint"},
+		Fields: []wireFieldType{{Name: "X", ID: 2}},
+	}}))
+	assert.Empty(t, snap[0].Elem.Name, "the snapshot predates the back-fill")
+	assert.Empty(t, byID.Elem.Name, "the TypeByID copy predates the back-fill")
+	now := s.Types()
+	require.Len(t, now, 2)
+	assert.Equal(t, "TestPoint", now[0].Elem.Name)
+
+	now[0].Elem.Name = "changed"
+	now[1].Fields[0].Name = "changed"
+	again, ok := s.TypeByID(66)
+	require.True(t, ok)
+	assert.Equal(t, "X", again.Fields[0].Name)
+	assert.Equal(t, "TestPoint", s.Types()[0].Elem.Name)
+}
