@@ -258,6 +258,8 @@ tagged := query.All(root, "Resources.*..[Tags~devops][Status=active]")
 
 Multiple descents compose: `..A..B` finds all `B` fields anywhere within all `A` fields anywhere in the tree. Each node is yielded **at most once**, even when it lies inside several matching `A`s (an `A` nested in an `A`), and the work stays linear in the size of the tree.
 
+The same holds for a filter after a descent. A descent finds nodes at every depth, and a filter keeps a collection's elements but any other node itself, so in `..B[Status=x]` a map found as `B` and its own entry keyed `B` would both reach that entry. It is yielded once. Nodes that are merely equal, such as two entries with the same value, are still yielded separately.
+
 ```go
 // Every Name inside any Orders field, at any depth, each once
 names := query.All(root, "..Orders..Name")

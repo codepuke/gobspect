@@ -275,6 +275,38 @@ func TestSweepChainedDescentDedupe(t *testing.T) {
 	assert.Len(t, query.All(deep, "..[A!]..[A!]..[B!]"), 201, "every B, once")
 }
 
+// A filter after a descent could pass one node on twice: once as an element
+// of a collection the descent found, and once as itself, found by the
+// descent one level down. The audit found "..B[B!!]" yielding it twice.
+func TestDescentFilterDedupe(t *testing.T) {
+	t.Parallel()
+
+	// {B: map{"B": 1, "x": 1}}: the map is root.B, and its entry 1 is
+	// both an element of it and the map's own B. The "x" entry is a
+	// different node with an equal value, so it stays.
+	m := mapRec("B", num(1), "x", num(1))
+	root := rec("B", m)
+	assert.Equal(t, []gobspect.Value{num(1), num(1)}, query.All(root, "..B[B!!]"))
+	assert.Equal(t, []gobspect.Value{num(1), num(1)}, query.All(root, "..B.*"), "wildcards never needed it")
+
+	// Segments between the descent and the filter: N.B is the map, and
+	// the map's own B is its entry.
+	inner := mapRec("B", rec("V", num(2)))
+	root = rec("B", rec("B", inner))
+	assert.Equal(t, []gobspect.Value{rec("V", num(2))}, query.All(root, "..B.B[V==2]"))
+
+	// Get and the count agree with All.
+	v, ok := query.Get(root, "..B.B[V==2].V")
+	require.True(t, ok)
+	assert.Equal(t, num(2), v)
+	assert.Len(t, query.All(root, "..B.B[V==2].V"), 1)
+
+	// Projections are fresh nodes every time: equal projections of
+	// different records all stay.
+	two := list(rec("A", num(1)), rec("A", num(1)))
+	assert.Len(t, query.All(rec("L", two), "..[A!].A,B[A==1]"), 2)
+}
+
 // MustGet's panic names the furthest segment any branch reached, from the
 // lazy walk itself (the eager duplicate evaluator is gone).
 func TestSweepMustGetNamesDeepestSegment(t *testing.T) {
