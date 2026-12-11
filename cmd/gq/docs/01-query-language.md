@@ -205,7 +205,7 @@ When a query matches nothing — the path names a field that does not exist, an 
 gq -f data.gob .Order.Discount || echo "no discount"
 ```
 
-Pass `-null-on-miss` to treat a miss as data instead of failure: `gq` prints `null` and exits 0. This is the right mode when the output feeds a pipeline that expects a value either way:
+Pass `-null-on-miss` to treat a miss as data instead of failure: `gq` prints `null` and exits 0. (In `csv` and `tsv` output it prints nothing, since a table has no null cell to write.) This is the right mode when the output feeds a pipeline that expects a value either way:
 
 ```sh
 gq -null-on-miss -format json -f data.gob .Order.Discount | jq .

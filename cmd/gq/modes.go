@@ -147,6 +147,9 @@ func runValues(c *config, stream *gobspect.Stream, out *bufio.Writer, color bool
 
 	if c.query != "" && !matched {
 		if c.nullOnMiss {
+			if c.isTabular() {
+				return nil // an empty table: there is no null cell to write
+			}
 			_, err := fmt.Fprintln(out, "null")
 			return err
 		}

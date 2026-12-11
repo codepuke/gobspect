@@ -18,7 +18,7 @@ Each of these flags selects an exclusive mode:
 
 Only one mode may be active at a time. Combining two mode flags — say `-schema` with `-diff`, or `-sum` with `-count` — is a usage error: `gq` exits 2 with a message naming the conflict rather than guessing which one you meant.
 
-The same strictness applies to flags that a mode would ignore. Passing `-format csv` with `-stats`, or `-sort` with `-schema`, is rejected with a usage error instead of being silently dropped. Input-selection and decode flags (`-f`, `-color`/`-no-color`, `-skip-errors`, `-read-limit`) work in every mode; the Flag Reference page has the full compatibility table.
+The same strictness applies to flags that a mode would ignore. Passing `-format csv` with `-stats`, or `-sort` with `-schema`, is rejected with a usage error instead of being silently dropped. Input-selection and decode flags (`-f`, `-skip-errors`, `-read-limit`) and `-no-color` work in every mode; `-color` only where there is color to force (`pretty` diffs and `go` schemas). The Flag Reference page has the full compatibility table.
 
 ## Schema
 

@@ -752,3 +752,23 @@ func TestRun_SchemaAndTypesDoNotRetainValues(t *testing.T) {
 		})
 	}
 }
+
+// TestRun_NullOnMiss verifies -null-on-miss prints null in the value formats
+// and nothing at all in the tabular ones, exiting 0 either way.
+func TestRun_NullOnMiss(t *testing.T) {
+	for format, want := range map[string]string{
+		"pretty": "null\n",
+		"json":   "null\n",
+		"jsonl":  "null\n",
+		"csv":    "",
+		"tsv":    "",
+	} {
+		t.Run(format, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			exitCode := run([]string{"-null-on-miss", "-format", format, ".Missing"},
+				gobEncodeValues(t, testPerson{Name: "Alice"}), &stdout, &stderr)
+			require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
+			assert.Equal(t, want, stdout.String())
+		})
+	}
+}

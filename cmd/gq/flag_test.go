@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/gob"
 	"errors"
+	"flag"
 	"io"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -172,6 +174,120 @@ func TestFlagValidation(t *testing.T) {
 			wantStderr: []string{"gq: -nonfinite has no effect with -format pretty"},
 		},
 		{
+			name:       "color with csv",
+			args:       []string{"-color", "-format", "csv", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -color has no effect with -format csv"},
+		},
+		{
+			name:       "color with json",
+			args:       []string{"-color", "-format", "json", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -color has no effect with -format json"},
+		},
+		{
+			name:       "color with types",
+			args:       []string{"-types", "-color", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -color has no effect with -types"},
+		},
+		{
+			name:       "color with stats",
+			args:       []string{"-stats", "-color", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -color has no effect with -stats"},
+		},
+		{
+			name:       "color with json schema",
+			args:       []string{"-schema", "-schema-format", "json", "-color", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -color has no effect with -schema-format json"},
+		},
+		{
+			name:       "color with json diff",
+			args:       []string{"-diff", "other.gob", "-format", "json", "-color", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -color has no effect with -format json"},
+		},
+		{
+			name:       "color with aggregation",
+			args:       []string{"-count", "-color", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -color has no effect with -count"},
+		},
+		{
+			name:       "no-headers with pretty",
+			args:       []string{"-no-headers", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -no-headers has no effect with -format pretty"},
+		},
+		{
+			name:       "hetero with pretty",
+			args:       []string{"-hetero", "union", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -hetero has no effect with -format pretty"},
+		},
+		{
+			name:       "hetero with jsonl",
+			args:       []string{"-hetero", "partition", "-format", "jsonl", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -hetero has no effect with -format jsonl"},
+		},
+		{
+			name:       "bytes with json",
+			args:       []string{"-bytes", "literal", "-max-bytes", "1", "-format", "json", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -bytes has no effect with -format json"},
+		},
+		{
+			name:       "max-bytes with jsonl",
+			args:       []string{"-max-bytes", "1", "-format", "jsonl", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -max-bytes has no effect with -format jsonl"},
+		},
+		{
+			name:       "null-on-miss without query",
+			args:       []string{"-null-on-miss", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -null-on-miss has no effect without a query expression"},
+		},
+		{
+			name:       "compact with jsonl explains",
+			args:       []string{"-compact", "-format", "jsonl", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -compact has no effect with -format jsonl (jsonl is always compact)"},
+		},
+		{
+			name:       "bad schema-format rejected before reading input",
+			args:       []string{"-schema", "-schema-format", "yaml", "-f", "does-not-exist.gob"},
+			wantExit:   2,
+			wantStderr: []string{`gq: unknown -schema-format value "yaml"; use go or json`},
+		},
+		{
+			name:         "color with pretty is allowed",
+			args:         []string{"-color", "-f", tmpFile.Name()},
+			wantExit:     0,
+			wantNoStderr: []string{"has no effect"},
+		},
+		{
+			name:         "color with go schema is allowed",
+			args:         []string{"-schema", "-color", "-f", tmpFile.Name()},
+			wantExit:     0,
+			wantNoStderr: []string{"has no effect"},
+		},
+		{
+			name:         "no-color is accepted everywhere",
+			args:         []string{"-types", "-no-color", "-f", tmpFile.Name()},
+			wantExit:     0,
+			wantNoStderr: []string{"has no effect"},
+		},
+		{
+			name:         "tabular flags with tsv are allowed",
+			args:         []string{"-format", "tsv", "-no-headers", "-hetero", "union", "-bytes", "base64", "-max-bytes", "8", "-f", tmpFile.Name()},
+			wantExit:     0,
+			wantNoStderr: []string{"has no effect"},
+		},
+		{
 			name:         "stats with json format is allowed",
 			args:         []string{"-stats", "-format", "json", "-f", tmpFile.Name()},
 			wantExit:     0,
@@ -206,6 +322,29 @@ func TestFlagValidation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestFlagTablesCoverEveryFlag guards the validation tables: every defined
+// flag must be either universal or scoped, so a new flag cannot slip past
+// the "never silently ignore a flag" check.
+func TestFlagTablesCoverEveryFlag(t *testing.T) {
+	var defined []string
+	newFlagSet(&config{}).VisitAll(func(f *flag.Flag) {
+		if f.Name != "f" { // shorthand, folded into "file"
+			defined = append(defined, f.Name)
+		}
+	})
+	slices.Sort(defined)
+	assert.Equal(t, defined, slices.Sorted(slices.Values(allFlagNames)), "allFlagNames must list every flag")
+
+	for _, name := range defined {
+		_, scoped := flagScopes[name]
+		universal := slices.Contains(universalFlags, name)
+		assert.True(t, scoped != universal, "-%s must be exactly one of universal or scoped", name)
+	}
+	for name := range flagNeeds {
+		assert.Contains(t, flagScopes, name, "-%s has needs but no scope", name)
 	}
 }
 

@@ -60,14 +60,14 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 | `-types` | false | Print raw type definitions as JSON and exit |
 | `-stats` | false | Print stream-level statistics (message counts, per-type breakdown, field presence) and exit; pairs with `-format json` |
 | `-index N` | -1 | Print only the Nth value (0-based); -1 = all |
-| `-bytes` | `hex` | Byte slice rendering: `hex`, `base64`, or `literal` |
-| `-max-bytes N` | 64 | Truncation limit for byte slices; 0 = no limit |
-| `-color` | auto | Force color on |
-| `-no-color` | auto | Force color off |
+| `-bytes` | `hex` | Byte slice rendering: `hex`, `base64`, or `literal`; `pretty`/`csv`/`tsv` only |
+| `-max-bytes N` | 64 | Truncation limit for byte slices; 0 = no limit; `pretty`/`csv`/`tsv` only |
+| `-color` | auto | Force color on; `pretty` values, `pretty` diffs, and `go` schemas only |
+| `-no-color` | auto | Force color off; accepted in every mode |
 | `-r` | false | Raw string: omit quotes for string results; `pretty` only. Also applies to strings wrapped in an interface value (common for top-level `any` fields). |
 | `-compact` | false | Compact JSON output (no indentation); `json` only |
 | `-no-headers` | false | Suppress header row; `csv`/`tsv` only |
-| `-null-on-miss` | false | Print `null` instead of exiting 1 when a path is not found |
+| `-null-on-miss` | false | Print `null` (nothing, in `csv`/`tsv`) instead of exiting 1 when the query matches nothing; requires a query |
 | `-time-format` | RFC3339Nano | Go time layout for `time.Time` values |
 | `-hetero` | `first` | Heterogeneous-type handling for `csv`/`tsv`: `first`, `reject`, `union`, or `partition` (see below) |
 | `-limit N` | 0 | Stop after N results (0 = no limit) |

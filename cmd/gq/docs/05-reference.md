@@ -62,11 +62,11 @@ Covered in depth on the Output Formats page.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-r` | false | Raw string: omit quotes for string results; `pretty` only. Also applies to strings wrapped in an interface value (common for top-level `any` fields) |
-| `-bytes` | `hex` | Byte slice rendering: `hex`, `base64`, or `literal` |
-| `-max-bytes N` | 64 | Truncation limit for byte slices; 0 = no limit |
+| `-bytes` | `hex` | Byte slice rendering: `hex`, `base64`, or `literal`; `pretty`, `csv`, `tsv` only |
+| `-max-bytes N` | 64 | Truncation limit for byte slices; 0 = no limit; `pretty`, `csv`, `tsv` only |
 | `-time-format` | RFC3339Nano | Go time layout for `time.Time` values |
-| `-color` | auto | Force color on |
-| `-no-color` | auto | Force color off |
+| `-color` | auto | Force color on; only for output that has color: `pretty` values, `pretty` diffs, and `go` schemas |
+| `-no-color` | auto | Force color off; accepted in every mode |
 
 Color is enabled automatically when stdout is a terminal and disabled when piping or redirecting; the two flags override the detection in either direction.
 
@@ -79,7 +79,7 @@ Covered on the Selecting, Sorting, and Paging page.
 | `-index N` | -1 | Print only the Nth top-level value (0-based); -1 = all |
 | `-offset N` | 0 | Skip the first N results |
 | `-limit N` | 0 | Stop after N results; 0 = no limit |
-| `-null-on-miss` | false | Print `null` instead of exiting 1 when a path is not found |
+| `-null-on-miss` | false | Print `null` (nothing, in `csv`/`tsv`) instead of exiting 1 when the query matches nothing; requires a query expression |
 
 ### Sorting
 
@@ -102,27 +102,30 @@ Also covered on the Selecting, Sorting, and Paging page. The three modifier flag
 - The mode selectors (`-schema`, `-types`, `-stats`, `-diff`, and the aggregation flags) conflict with each other — exactly one mode at a time.
 - `-color` and `-no-color` cannot be combined.
 
-**Universal flags** work in every mode: `-f`/`-file`, `-color`, `-no-color`, `-skip-errors`, and `-read-limit`.
+**Universal flags** work in every mode: `-f`/`-file`, `-no-color`, `-skip-errors`, and `-read-limit`. `-no-color` is universal because "no color" holds for every output; `-color` is not, because most outputs have no color to turn on.
 
 **Per-mode flags.** Beyond the universal set, each mode accepts only the flags that affect it:
 
 | Mode | Extra flags accepted | Query expression | `-format` values |
 |------|----------------------|------------------|-------------------|
-| normal (no mode flag) | everything in the tables above | yes | `pretty`, `json`, `jsonl`, `csv`, `tsv` |
-| `-diff` | `-format`, `-time-format` | no | `pretty`, `json`, `jsonl` |
-| `-schema` | `-schema-format` | no | — |
+| normal (no mode flag) | everything in the tables above, within the format rules below | yes | `pretty`, `json`, `jsonl`, `csv`, `tsv` |
+| `-diff` | `-format`, `-time-format`, `-color` (with `pretty`) | no | `pretty`, `json`, `jsonl` |
+| `-schema` | `-schema-format`, `-color` (with `go`) | no | — |
 | `-types` | none | no | — |
 | `-stats` | `-format` | no | `pretty`, `json` |
 | aggregation | `-time-format` | yes | — |
 
-So `-format csv` with `-stats`, `-sort` with `-schema`, or a query expression alongside `-diff` are all usage errors rather than no-ops.
+So `-format csv` with `-stats`, `-sort` with `-schema`, `-color` with `-types`, or a query expression alongside `-diff` are all usage errors rather than no-ops.
 
 **No-effect combinations in normal mode.** Even without a mode flag, a flag that the chosen `-format` would ignore is rejected:
 
 - `-compact` requires `-format json` (`jsonl` is always compact and rejects `-compact` explicitly).
-- `-r` requires `-format pretty`.
+- `-r` and `-color` require `-format pretty`.
 - `-nonfinite` requires `-format json` or `jsonl`.
+- `-no-headers` and `-hetero` require `-format csv` or `tsv`.
+- `-bytes` and `-max-bytes` require `-format pretty`, `csv`, or `tsv`: JSON always writes byte slices as complete base64.
 - `-sort-desc`, `-sort-fold`, and `-sort-drop-missing` require `-sort`.
+- `-null-on-miss` requires a query expression: without one there is nothing to miss.
 - `-schema-format` requires `-schema`.
 
 ## Robustness and untrusted input

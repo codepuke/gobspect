@@ -23,7 +23,7 @@ gq -format jsonl -f data.gob .Orders.*
 gq -format csv -f data.gob '.Items.*'
 ```
 
-Some flags only make sense with a particular format, and gq rejects combinations where a flag would be silently ignored — you get a usage error (exit 2) instead of surprising output. For example, `-compact` outside `-format json` is an error (JSON Lines is always compact, so `-compact` with `jsonl` is rejected too), `-r` requires `pretty`, and `-nonfinite` requires `json` or `jsonl`.
+Some flags only make sense with a particular format, and gq rejects combinations where a flag would be silently ignored — you get a usage error (exit 2) instead of surprising output. For example, `-compact` outside `-format json` is an error (JSON Lines is always compact, so `-compact` with `jsonl` is rejected too), `-r` and `-color` require `pretty`, `-nonfinite` requires `json` or `jsonl`, `-no-headers` and `-hetero` require `csv` or `tsv`, and `-bytes`/`-max-bytes` are rejected with `json` and `jsonl`, which always write byte slices as complete base64.
 
 `-format` itself is restricted in the special modes:
 
@@ -69,7 +69,7 @@ gq -f data.gob | less -R          # piped: plain by default
 gq -color -f data.gob | less -R   # force color through the pipe
 ```
 
-`-color` and `-no-color` are mutually exclusive.
+`-color` and `-no-color` are mutually exclusive. `-color` is rejected where there is no color to force (`json`, `jsonl`, `csv`, `tsv`); `-no-color` is accepted everywhere.
 
 ## JSON and JSON Lines
 
@@ -171,11 +171,11 @@ These flags tune how individual values are rendered, across formats.
 
 ### Byte slices
 
-`-bytes` selects the rendering for `[]byte` values:
+`-bytes` selects the rendering for `[]byte` values in `pretty`, `csv`, and `tsv` output (JSON always uses base64):
 
 - `hex` (default) — hexadecimal digits
 - `base64` — standard base64
-- `literal` — raw bytes, printed as-is
+- `literal` — Go byte-slice literal syntax, `[]byte{0xde, 0xad, ...}`
 
 ```sh
 gq -bytes base64 -f message.gob .Payload

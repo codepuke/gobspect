@@ -82,6 +82,13 @@ type config struct {
 // formats lists the -format values, in the order the usage text names them.
 var formats = []string{"pretty", "json", "jsonl", "csv", "tsv"}
 
+// tabularFormats are the -format values written by the tabular printer.
+var tabularFormats = []string{"csv", "tsv"}
+
+// byteFormats are the -format values that render []byte through -bytes and
+// -max-bytes; JSON always writes untruncated base64.
+var byteFormats = []string{"pretty", "csv", "tsv"}
+
 // newFlagSet defines every gq flag, bound to c.
 func newFlagSet(c *config) *flag.FlagSet {
 	fs := flag.NewFlagSet("gq", flag.ContinueOnError)
@@ -274,9 +281,11 @@ func (c *config) selectMode() error {
 }
 
 // universalFlags have an effect in every mode: input selection, decode
-// behavior, color suppression, and the mode selectors themselves.
+// behavior, and the mode selectors themselves. -no-color is universal
+// because its promise, no color, holds in every mode; -color is not,
+// because most outputs cannot honor it.
 var universalFlags = []string{
-	"file", "read-limit", "skip-errors", "color", "no-color",
+	"file", "read-limit", "skip-errors", "no-color",
 	"diff", "schema", "types", "stats", "count", "sum", "min", "max", "avg",
 }
 
@@ -299,10 +308,11 @@ var flagScopes = map[string]map[mode][]string{
 	"r":                 {modeValues: {"pretty"}},
 	"compact":           {modeValues: {"json"}},
 	"nonfinite":         {modeValues: {"json", "jsonl"}},
-	"no-headers":        {modeValues: nil},
-	"hetero":            {modeValues: nil},
-	"bytes":             {modeValues: nil},
-	"max-bytes":         {modeValues: nil},
+	"no-headers":        {modeValues: tabularFormats},
+	"hetero":            {modeValues: tabularFormats},
+	"bytes":             {modeValues: byteFormats},
+	"max-bytes":         {modeValues: byteFormats},
+	"color":             {modeValues: {"pretty"}, modeDiff: {"pretty"}, modeSchema: {"go"}},
 	"time-format":       {modeValues: nil, modeDiff: nil, modeAggregate: nil},
 }
 
@@ -315,6 +325,7 @@ var flagNeeds = map[string]struct {
 	"sort-desc":         {func(c *config) bool { return c.set["sort"] }, "-sort"},
 	"sort-fold":         {func(c *config) bool { return c.set["sort"] }, "-sort"},
 	"sort-drop-missing": {func(c *config) bool { return c.set["sort"] }, "-sort"},
+	"null-on-miss":      {func(c *config) bool { return c.query != "" }, "a query expression"},
 }
 
 // formatHints add an explanation to a flag/format mismatch message.
