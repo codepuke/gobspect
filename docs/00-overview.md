@@ -30,7 +30,7 @@ Create an `Inspector` with `New`, wrap any `io.Reader` with `Stream`, then range
 
 :::examples stream-values
 
-`Values` yields one decoded value per top-level `Encode` call in the original stream, as it is read — the whole stream is never buffered, and an early `break` stops reading immediately. When you want everything as a slice instead, call `Collect` on the stream.
+`Values` yields one decoded value per top-level `Encode` call in the original stream, as it is read — the whole stream is never buffered, and an early `break` stops decoding immediately. When you want everything as a slice instead, call `Collect` on the stream.
 
 ## Beyond decoding
 

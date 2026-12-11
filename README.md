@@ -118,7 +118,7 @@ for v, err := range stream.Values() {
 }
 ```
 
-`Values` returns an `iter.Seq2[Value, error]` that yields each decoded value as it is read, without buffering the entire stream first. An early `break` is safe; the iterator stops reading immediately.
+`Values` returns an `iter.Seq2[Value, error]` that yields each decoded value as it is read, without buffering the entire stream first. An early `break` is safe and stops decoding immediately. A reader that doesn't implement `io.ByteReader` is wrapped in a `bufio.Reader`, so it may have been read ahead of the last value; pass a `*bytes.Reader` or your own `*bufio.Reader` if you need to resume reading exactly where decoding stopped.
 
 > **Note:** A `Stream` is single-use. Calling `Values` on an already-consumed `Stream` panics. Create a new `Stream` with `ins.Stream(r)` for each pass.
 

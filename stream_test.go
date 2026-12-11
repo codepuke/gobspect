@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/gob"
 	"io"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/codepuke/gobspect"
@@ -192,6 +194,49 @@ func TestStream_SchemaDrainsAndDiscards(t *testing.T) {
 	remaining, err := stream.Collect()
 	require.NoError(t, err)
 	assert.Empty(t, remaining, "Collect() after Schema() must return nothing")
+}
+
+// heapAtEOFReader serves r and, the first time r is exhausted, records the
+// live heap after a GC: what the decoder holds on to once it has read
+// everything.
+type heapAtEOFReader struct {
+	r    *bytes.Reader
+	heap uint64
+}
+
+func (h *heapAtEOFReader) Read(p []byte) (int, error) {
+	n, err := h.r.Read(p)
+	if err == io.EOF && h.heap == 0 {
+		h.heap = liveHeap()
+	}
+	return n, err
+}
+
+func liveHeap() uint64 {
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return ms.HeapAlloc
+}
+
+// TestStream_SchemaDoesNotRetainValues checks that Schema discards each
+// value as it goes. It used to Collect the whole stream first, so its peak
+// memory grew with the stream.
+func TestStream_SchemaDoesNotRetainValues(t *testing.T) {
+	payload := strings.Repeat("x", 1024)
+	var vals []any
+	for range 4000 {
+		vals = append(vals, streamOrder{ID: 1, Total: float64(len(payload))}, WrapString{V: payload})
+	}
+	r := &heapAtEOFReader{r: bytes.NewReader(encodeStream(t, vals...).Bytes())}
+
+	before := liveHeap()
+	schema, err := gobspect.New().Stream(r).Schema()
+	require.NoError(t, err)
+	require.NotZero(t, r.heap)
+	assert.Less(t, int64(r.heap)-int64(before), int64(1<<20),
+		"the decoder held %d bytes at end of stream", int64(r.heap)-int64(before))
+	assert.NotEmpty(t, schema.Types)
 }
 
 // TestStream_SchemaPartialOnError verifies that Schema() returns the partial

@@ -64,7 +64,7 @@ func (s *Stream) Values() iter.Seq2[Value, error]
 func (s *Stream) Collect() ([]Value, error)
 ```
 
-`Values` yields one decoded `Value` per top-level gob value. On error it yields `(nil, err)` and stops. Breaking out of the loop early is safe; the iterator will not read past the break point.
+`Values` yields one decoded `Value` per top-level gob value. On error it yields `(nil, err)` and stops (see Errors below). Breaking out of the loop early is safe: no further messages are decoded. The underlying reader may still have been read ahead, though — a reader that doesn't implement `io.ByteReader` is wrapped in a `bufio.Reader`, which reads in blocks. To have the decoder consume exactly the messages it decoded and nothing more, pass a reader that implements `io.ByteReader`, such as a `*bytes.Reader` or a `*bufio.Reader` you keep reading from afterwards.
 
 ```go
 ins := gobspect.New()
@@ -293,7 +293,7 @@ Two edge cases keep the output lossless and valid:
 func (s *Stream) Schema() (*Schema, error)
 ```
 
-Value messages are decoded and discarded — only type information survives — and a partial schema is returned alongside any error. There is no types-only fast path; the stream must be fully decoded to reach every definition.
+Each value message is decoded and discarded at once — only type information survives, so memory doesn't grow with the number of values — and a partial schema is returned alongside any error. There is no types-only fast path; the stream must be fully decoded to reach every definition, because an interface value can carry definitions in the middle of its bytes.
 
 :::examples schema-extract
 

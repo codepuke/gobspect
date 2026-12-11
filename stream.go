@@ -112,8 +112,12 @@ func (s *Stream) Messages() iter.Seq2[MessageInfo, error] {
 // error matching [io.ErrUnexpectedEOF]; only a stream that ends cleanly
 // between messages ends the iteration without one.
 //
-// Early break from the loop is safe; the iterator will not read past the
-// break point.
+// Breaking out of the loop early is safe: no further messages are decoded.
+// The underlying reader may still have been read past the last yielded
+// value, though. A reader that does not implement [io.ByteReader] is wrapped
+// in a [bufio.Reader], which reads ahead in blocks; to stop reading exactly at
+// the end of the last message consumed, pass a reader that implements
+// io.ByteReader, such as a [bytes.Reader] or a bufio.Reader you own.
 //
 // By the time a value v is yielded, every TypeInfo that v's type graph
 // references has been appended to the slice returned by Types, and all
@@ -177,13 +181,20 @@ func (s *Stream) Collect() ([]Value, error) {
 }
 
 // Schema drains the remainder of the stream and returns a formatted Schema
-// over every type definition encountered. All value messages are decoded and
-// discarded; only type information survives. Returns the partial schema
-// alongside any error.
+// over every type definition encountered. Each value message is decoded and
+// discarded at once, so memory does not grow with the number of values; only
+// type information survives. Returns the partial schema alongside any error.
 //
-// This implementation decodes value bodies fully and throws them away. It is
-// not optimized for the types-only case.
+// Value bodies are still decoded in full, because the definitions an
+// interface value needs can arrive in the middle of it.
 func (s *Stream) Schema() (*Schema, error) {
-	_, err := s.Collect()
+	s.consumed = true
+	var err error
+	for _, e := range s.drainSeq() {
+		if e != nil {
+			err = e
+			break
+		}
+	}
 	return FormatSchema(s.sd.types), err
 }
