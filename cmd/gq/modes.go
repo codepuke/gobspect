@@ -185,12 +185,13 @@ func runAggregate(c *config, stream *gobspect.Stream, out *bufio.Writer) error {
 	return err
 }
 
-// runSchema prints the type schema.
+// runSchema prints the type schema. Stream.Schema discards each value as it
+// is decoded, so memory stays flat on large streams.
 func runSchema(c *config, stream *gobspect.Stream, out *bufio.Writer, color bool) error {
-	if err := drain(stream); err != nil {
+	schema, err := stream.Schema()
+	if err != nil {
 		return err
 	}
-	schema := gobspect.FormatSchema(stream.Types())
 	if c.schemaFormat == "json" {
 		doc, err := schema.JSONIndent("", "  ")
 		if err != nil {
@@ -206,32 +207,18 @@ func runSchema(c *config, stream *gobspect.Stream, out *bufio.Writer, color bool
 }
 
 // runTypes prints the raw type definitions as JSON: an array, empty for a
-// stream without type definitions.
+// stream without type definitions. Stream.Schema is the stream's drain that
+// keeps no values; its formatted schema is not needed here, only the type
+// definitions the pass registers.
 func runTypes(stream *gobspect.Stream, out *bufio.Writer) error {
-	if err := drain(stream); err != nil {
+	if _, err := stream.Schema(); err != nil {
 		return err
 	}
-	types := stream.Types()
-	if types == nil {
-		types = []gobspect.TypeInfo{}
-	}
-	doc, err := json.MarshalIndent(types, "", "  ")
+	doc, err := json.MarshalIndent(stream.Types(), "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshaling types: %w", err)
 	}
 	return writeLine(out, doc)
-}
-
-// drain decodes and discards every value, leaving only the stream's type
-// definitions behind. Unlike Stream.Collect or Stream.Schema, it never holds
-// more than one value at a time, so memory stays flat on large streams.
-func drain(stream *gobspect.Stream) error {
-	for _, err := range stream.Values() {
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // runStats prints stream-level statistics.
