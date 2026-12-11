@@ -157,13 +157,13 @@ wireType struct {
 The per-kind descriptors:
 
 ```go
-CommonType struct { Name string; Id int }
+CommonType struct { Name string; Id typeId }
 
 arrayType  struct { CommonType; Elem typeId; Len int }
 sliceType  struct { CommonType; Elem typeId }
 mapType    struct { CommonType; Key typeId; Elem typeId }
 structType struct { CommonType; Field []fieldType }
-fieldType  struct { Name string; Id int }
+fieldType  struct { Name string; Id typeId }
 
 gobEncoderType struct { CommonType }
 ```

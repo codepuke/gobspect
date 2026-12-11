@@ -38,7 +38,7 @@ keys, _ := query.Keys(root[0], "Orders.0")
 // → ["ID", "Customer", "Items", "PlacedAt"]
 
 // Panic-on-miss variant for tests and scripts
-name = query.MustGet(root[0], "Orders.0.Customer.Name")
+name := query.MustGet(root[0], "Orders.0.Customer.Name")
 ```
 
 ## Path syntax
@@ -433,8 +433,8 @@ When a path contains a recursive-descent segment (`..`), `SchemaAt` widens its s
 
 ```go
 // Order{Items []LineItem; ByKey map[string]LineItem}, LineItem{SKU string; Price float64}
-p, _ = query.Parse("..Price")
-t, _ = query.SchemaAt(schema, "Order", p)
+p, _ := query.Parse("..Price")
+t, _ := query.SchemaAt(schema, "Order", p)
 // t == "LineItem|float": a ByKey entry keyed "Price" holds a LineItem
 ```
 

@@ -66,13 +66,13 @@ spec, err := sortval.ParseSortSpec("Name,Score:desc", sortval.ParseOptions{})
 
 // Sort everything descending unless an explicit ":asc" suffix appears,
 // comparing strings case-insensitively.
-spec, err := sortval.ParseSortSpec("Score,Name", sortval.ParseOptions{
+spec, err = sortval.ParseSortSpec("Score,Name", sortval.ParseOptions{
     Desc:     true,
     Comparer: gobspect.Comparer{Fold: true},
 })
 
 // Sort scalar values, such as the matches of ".Items.*.Price", by value.
-spec, err := sortval.ParseSortSpec(".", sortval.ParseOptions{})
+spec, err = sortval.ParseSortSpec(".", sortval.ParseOptions{})
 ```
 
 ### Compare

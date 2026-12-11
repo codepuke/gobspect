@@ -176,6 +176,7 @@ r, err := decompress.Reader(file) // file may be compressed or plain
 if err != nil { ... }
 defer r.Close() // releases decompressor state; does not close file
 vals, err := gobspect.New().Stream(r).Collect()
+if err != nil { ... }
 ```
 
 Pair it with `gobspect.WithReadLimit` when the input is untrusted: the limit caps decompressed bytes, so a decompression bomb errors out instead of exhausting memory. A zip archive must hold exactly one file. It is read in place when the source is seekable, such as an `*os.File`; from a pipe it has to be buffered in memory, up to `decompress.DefaultMaxZipSize` (1 GiB), and a larger archive fails with an error matching `decompress.ErrZipTooLarge`. Pass `decompress.WithMaxZipSize(n)` to `Reader` to change the cap. For a format the package does not know, wrap the reader with your own decompressor first — `Inspector.Stream` accepts any `io.Reader`.
@@ -217,6 +218,10 @@ if err != nil {
 
 // Pretty-print a single value.
 b, err := gobspect.ToJSONIndent(values[0], "", "  ")
+if err != nil {
+    log.Fatal(err)
+}
+fmt.Println(string(b))
 ```
 
 The above produces output like:
@@ -282,7 +287,7 @@ out := gobspect.Format(v,
     gobspect.WithRedactKeys(gobspect.RedactConfig{
         Keys:       []string{"Password", "Token"},
         Char:       '*',
-        TextLength: 0, // 0 = preserve visual length of the original rendered value
+        TextLength: 0, // 0 = original width for single-line values, "***" for multi-line
     }),
 )
 ```
@@ -294,7 +299,7 @@ out := gobspect.Format(v,
     gobspect.WithRedactTypes(gobspect.RedactTypesConfig{
         Types:      []string{"Sensitive", "SecretKey"},
         Char:       '*',
-        TextLength: 0, // 0 = preserve visual length of the original rendered value
+        TextLength: 0, // 0 = original width for single-line values, "***" for multi-line
     }),
 )
 ```
@@ -395,6 +400,7 @@ p, err := query.Parse("Orders.*.Customer.Name")
 if err != nil { ... }
 for _, root := range roots {
     names := query.AllPath(root, p)
+    // ...
 }
 ```
 
@@ -461,6 +467,8 @@ pipeline := gq.Pipeline{
     Offset: 10, Limit: 25,
 }
 matched, err := pipeline.RunRender(stream, os.Stdout, gq.RenderOptions{Format: gq.FormatJSONL})
+if err != nil { ... }
+if !matched { ... } // nothing matched the query
 ```
 
 `Pipeline.Results` returns the results as an `iter.Seq2[gobspect.Value, error]`. `Run` delivers them to any `Sink` func, `RunRender` writes them in gq's `pretty`/`json`/`jsonl` formats, and `RunTabular` feeds a `tabular.Printer`, sorting per struct-type partition automatically when the printer is in partition mode. An `Index` past the end of the stream is an error matching `gq.ErrIndexOutOfRange`.
@@ -469,6 +477,7 @@ matched, err := pipeline.RunRender(stream, os.Stdout, gq.RenderOptions{Format: g
 
 ```go
 res, err := gq.Aggregate(pipeline.Results(stream), gq.OpSum, pricePath)
+if err != nil { ... }
 fmt.Println(res) // exact integer, or a compact float
 ```
 
