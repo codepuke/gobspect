@@ -55,8 +55,8 @@ Segments are separated by `.`.
 | `[Field!!]` | Filter: `Field` is absent |
 | `[Field=pattern]` | Filter: `Field` is a string matching the glob `pattern` |
 | `[Field!=pattern]`| Filter: `Field` is a string NOT matching `pattern` |
-| `[Field~pattern]` | Filter: `Field` is a slice/array/map containing a string matching `pattern` |
-| `[Field!~pattern]`| Filter: `Field` is a slice/array/map NOT containing a string matching `pattern` |
+| `[Field~pattern]` | Filter: `Field` is a slice or array with a string element matching `pattern`, or a map with such a key |
+| `[Field!~pattern]`| Filter: `Field` is a slice, array or map with no such element or key |
 | `[Field==value]`  | Filter: `Field` is a number equal to `value`, or a bool equal to `true`/`false` (also `<`, `>`, `<=`, `>=` for numbers) |
 | `[A=x]\|[B=y]` | Filter: OR of the bracketed conditions (see [Combining filters](#combining-filters-and-and-or)) |
 | `..Name` | Recursive descent: find all nodes named `Name` at any depth |
@@ -161,7 +161,7 @@ query.All(root, "Orders[Status=?*].Customer")      // customers of orders with a
 
 ### Contains filter `[Field~pattern]`
 
-Keeps elements where `Field` is a slice, array, or map that contains at least one string entry matching `pattern`. Only string elements (and map keys) are checked; non-string entries are silently skipped. `[Field!~pattern]` keeps the elements whose collection contains no match; both forms fail when `Field` is absent or not a collection.
+Keeps elements where `Field` is a slice or array with at least one string element matching `pattern`, or a map with at least one string key matching it. A map's values are never checked, and non-string entries are silently skipped. `[Field!~pattern]` keeps the elements whose collection contains no match; both forms fail when `Field` is absent or not a collection.
 
 | Pattern | Matches elements containing… |
 |---|---|

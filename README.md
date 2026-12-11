@@ -8,12 +8,16 @@
 
 ```sh
 go install github.com/codepuke/gobspect/cmd/gq@latest
-gq -schema -f data.gob            # print the Go-style type schema
-gq -f orders.gob '.Orders.*.ID'   # navigate to a field across all slice elements
-cat data.gob | gq -format json .Header
+go run github.com/codepuke/gobspect/cmd/demo@latest demo_data.gob   # 1500 sample orders
+
+gq -schema -f demo_data.gob                  # print the Go-style type schema
+gq -f demo_data.gob '[Status=shipped].ID'    # a field of every record that matches
+cat demo_data.gob | gq -format json .Customer
 ```
 
-See the [gq README](cmd/gq/README.md) for the full flag reference, query syntax, and examples.
+The [gq documentation](cmd/gq/docs/00-overview.md) covers the query syntax, the output formats and every flag; the [gq README](cmd/gq/README.md) is a one-page summary.
+
+For AI assistants, [gobspect-mcp](https://github.com/codepuke/gobspect-mcp/blob/main/docs/00-overview.md) serves gobspect's decoding, querying and export as Model Context Protocol tools.
 
 ## Library overview
 
@@ -28,7 +32,7 @@ Two output layers are provided:
 
 ## Installation
 
-```
+```sh
 go get github.com/codepuke/gobspect
 ```
 
@@ -51,7 +55,7 @@ fmt.Println(schema)
 
 For a stream that encodes an `Order` struct holding a slice of `LineItem`s and two opaque types, the output looks like:
 
-```
+```text
 type Decimal // GobEncoder
 
 type LineItem struct {
@@ -70,7 +74,7 @@ type Order struct {
 type Time // GobEncoder
 ```
 
-Types are declared in the order the stream defines them. Opaque types — values that implement `GobEncoder` or `BinaryMarshaler` — appear as standalone declarations and as inline comments on the fields that reference them. The gob wire format records only the short type name and raw encoded bytes for opaque types — no underlying structure and no import path — so no valid Go type declaration can be produced.
+Types are declared in order of name, and each struct's fields in the order the stream defines them, which is the order of the Go declaration. Opaque types — values that implement `GobEncoder` or `BinaryMarshaler` — appear as standalone declarations and as inline comments on the fields that reference them. The gob wire format records only the short type name and raw encoded bytes for opaque types — no underlying structure and no import path — so no valid Go type declaration can be produced.
 
 `Stream.Schema` drains the stream and returns a `*Schema`. Use `Stream.Types` to access the structured `[]TypeInfo` slice directly, or call `FormatSchema` to convert it:
 
@@ -483,10 +487,12 @@ fmt.Println(res) // exact integer, or a compact float
 
 ## Documentation
 
+- [docs/00-overview.md](docs/00-overview.md) - What gobspect does and where to start
 - [docs/01-api.md](docs/01-api.md) - Full API reference including all Value node types and formatting options
 - [docs/04-architecture.md](docs/04-architecture.md) - Design principles and two-layer model
 - [docs/03-wire-format.md](docs/03-wire-format.md) - Gob wire format reference for implementers
 - [docs/02-opaque-types.md](docs/02-opaque-types.md) - Opaque type decoding strategy and built-in decoder formats
+- [cmd/gq/docs/00-overview.md](cmd/gq/docs/00-overview.md) - The gq command: queries, output formats, flags
 
 ## Contributing
 

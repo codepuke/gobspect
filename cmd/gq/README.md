@@ -2,11 +2,15 @@
 
 `gq` is a command-line tool for inspecting Go gob binary streams, in the spirit of jq. It decodes arbitrary `.gob` files without requiring the original type definitions and prints human-readable output.
 
+This README is a one-page summary. The full documentation starts at the [gq overview](docs/00-overview.md): [query language](docs/01-query-language.md), [output formats](docs/02-output-formats.md), [selecting, sorting, and paging](docs/03-selecting-sorting-paging.md), [schema, stats, aggregation, diff](docs/04-schema-stats-aggregation-diff.md), and the [flag reference](docs/05-reference.md).
+
 ## Installation
 
-```
+```sh
 go install github.com/codepuke/gobspect/cmd/gq@latest
 ```
+
+`go install` puts the binary in `$(go env GOPATH)/bin`; add that directory to your `PATH` if your shell cannot find `gq`.
 
 To build a local binary into the `dist/` folder from the repository root:
 
@@ -18,7 +22,13 @@ Requires Go 1.26 or later.
 
 ### Demo Data
 
-To generate sample data to play with, compile and run the included `demo` tool:
+To generate sample data to play with, a stream of 1500 top-level `Order` records, run the included `demo` tool. Without a checkout:
+
+```sh
+go run github.com/codepuke/gobspect/cmd/demo@latest demo_data.gob
+```
+
+The examples below run on `demo_data.gob`. From a checkout, compile and run it into `dist/`:
 
 ```sh
 go build -o dist/demo ./cmd/demo
@@ -39,13 +49,15 @@ go build -o dist/demo ./cmd/demo
 
 ## Usage
 
-```
+```text
 gq [flags] [query]
 ```
 
 - **No arguments** — reads from stdin (or `-f`), prints all values.
 - **One positional argument** — it is the query expression; input comes from `-f` or stdin.
-- **Two or more positional arguments** — error.
+- **Two or more positional arguments** — error. When one names an existing file, gq says to pass it with `-f`.
+
+Flags may also follow the query, as in jq: `gq -f demo_data.gob .ID -format json`. `--` ends the flags. Without `-f`, stdin must not be a terminal: gq exits 2 with `gq: no input: pass -f FILE or pipe a gob stream` rather than wait.
 
 Query expressions use dot-separated field names in the spirit of jq. A leading `.` is accepted and stripped (`.Field` and `Field` are equivalent). An empty expression — or no expression at all — matches the entire value.
 
@@ -122,7 +134,7 @@ Expressions are dot-separated path segments. The full syntax is defined by the [
 | `..Field` | Recursive descent: find `Field` at any depth |
 | `[Field!]` | Filter: keep elements where `Field` exists (`[Field!!]`: where it is absent) |
 | `[Field=pattern]` | Filter: glob match (`*`, `?`, and `[a-z]` classes); `[Field!=pattern]` negates |
-| `[Field~pattern]` | Filter: `Field` is a slice/array/map containing a string matching the glob; `[Field!~pattern]` negates |
+| `[Field~pattern]` | Filter: `Field` is a slice or array with a string element matching the glob, or a map with such a key; `[Field!~pattern]` negates |
 | `[Field==3.14]` | Filter: numeric/bool comparison (`==`, `<`, `>`, `<=`, `>=`) |
 | `[F1=a]\|[F2=b]` | Filter: OR of multiple conditions |
 | `A,B,C` | Field projection: returns a struct subset with only the named fields |
@@ -139,44 +151,45 @@ A few rules worth knowing:
 
 ```sh
 # Print all values in a stream
-gq -f data.gob
+gq -f demo_data.gob
 
 # Navigate to a nested field
-gq -f data.gob .Header.Timestamp
+gq -f demo_data.gob .Items.0.SKU
 
 # Pipe from stdin
-cat data.gob | gq .Foo
+cat demo_data.gob | gq .Customer
 
 # Print the Go-style type schema
-gq -schema -f data.gob
+gq -schema -f demo_data.gob
 
 # Output as JSON
-gq -format json -f data.gob
+gq -format json -f demo_data.gob
 
 # Export specific fields as CSV
-gq -format csv -f data.gob '.Items.*.SKU,Price'
+gq -format csv -f demo_data.gob '.Items.*.SKU,Price'
 
 # Extract a string field without quotes
-gq -r -f session.gob .Username
+gq -r -f demo_data.gob .Customer
 
 # Find all orders where Status is "shipped"
-gq -f records.gob '.Orders.*[Status=shipped]'
+gq -f demo_data.gob '[Status=shipped]'
 
-# Inspect raw bytes as base64
+# Inspect raw bytes as base64 (message.gob: records with a Payload []byte)
 gq -bytes base64 -f message.gob .Payload
 
 # Compact JSON output
-gq -format json -compact -f data.gob
+gq -format json -compact -f demo_data.gob
 
 # Only the first value from a multi-value stream
-gq -index 0 -f stream.gob
+gq -index 0 -f demo_data.gob
 
 # Export to TSV without headers
-gq -format tsv -no-headers -f records.gob '.Orders.*.ID,Customer,Total' > orders.tsv
+gq -format tsv -no-headers -f demo_data.gob 'ID,Customer,Status' > orders.tsv
 
 # .gz files (and gzipped stdin) are decompressed automatically
-gq -schema -f data.gob.gz
-cat data.gob.gz | gq -schema
+gzip -k demo_data.gob
+gq -schema -f demo_data.gob.gz
+cat demo_data.gob.gz | gq -schema
 ```
 
 ## Output
@@ -185,67 +198,65 @@ cat data.gob.gz | gq -schema
 
 Structs render as indented field trees. Collections render inline when short, indented when long. Opaque types such as `time.Time` and `math/big.Int` are decoded and shown as readable values.
 
-```
+```text
+$ gq -index 0 -f demo_data.gob
 Order{
-  Customer: "Alice"
-  ID: 42
+  Customer: "Bob"
+  ID: 1000
   Items: []LineItem{
     LineItem{
-      SKU: "A1"
-      Quantity: 2
-      Price: 9.99
+      Price: 47.5
+      Quantity: 9
+      SKU: "D2"
     }
   }
-  PlacedAt: 2024-03-01T12:00:00Z
+  PlacedAt: 2024-03-26T21:56:00Z
+  Status: "cancelled"
+  Tags: map[string]string{"region": "US", "source": "web"}
 }
 ```
 
 ### JSON (`-format json`)
 
-Each value is a discriminated-union object with a `"kind"` field:
+Each value is a discriminated-union object with a `"kind"` field, here compacted with `-compact`:
 
-```json
-{
-  "fields": [
-    {"name": "Customer", "value": {"kind": "string", "v": "Alice"}},
-    {"name": "ID",       "value": {"kind": "uint",   "v": 42}}
-  ],
-  "kind": "struct",
-  "typeId": 64,
-  "typeName": "Order"
-}
+```text
+$ gq -format json -compact -index 0 -f demo_data.gob .Items.0
+{"fields":[{"name":"Price","value":{"kind":"float","v":47.5}},{"name":"Quantity","value":{"kind":"int","v":9}},{"name":"SKU","value":{"kind":"string","v":"D2"}}],"kind":"struct","typeId":65,"typeName":"LineItem"}
 ```
 
-Use `-compact` for single-line JSON.
+Without `-compact` each value is indented. Several results are written one after another as separate documents, never wrapped in an array. The [JSON output](../../docs/01-api.md#json-output) section of the API guide lists every node kind and its keys.
 
 ### JSON Lines (`-format jsonl`)
 
 One compact JSON value per line; ideal for piping into downstream tools like `jq`:
 
 ```sh
-gq -format jsonl -f data.gob '.Orders.*' | jq 'select(.fields[].value.v == "Alice")'
+gq -format jsonl -f demo_data.gob 'ID,Customer' | jq 'select(.fields[1].value.v == "Alice") | .fields[0].value.v'
 ```
 
-The structure of each line is identical to the `-format json` object above, but collapsed onto a single line — no wrapping array, no indentation.
+Each line holds the same object as `-format json` writes, on one line.
 
 ### Tabular (`-format csv` and `-format tsv`)
 
 Tabular formats export a normalized grid. Column order follows the Go type definition for the first matched struct, so sparse gob instances (where zero fields are omitted on the wire) still produce correctly aligned rows.
 
-```
-$ gq -format csv -f data.gob '.Items.*'
-SKU,Quantity,Price
-A1,2,9.99
-B5,1,4.50
+```text
+$ gq -format csv -limit 3 -f demo_data.gob '.Items.*'
+Price,Quantity,SKU
+47.5,9,D2
+78.15,8,Y12
+46.53,3,X9
 ```
 
 Field projections (`.Field1,Field2`) define the column set explicitly:
 
-```
-$ gq -format csv -f data.gob '.Items.*.SKU,Price'
+```text
+$ gq -format csv -limit 3 -f demo_data.gob '.Items.*.SKU,Price'
 SKU,Price
-A1,9.99
-B5,4.50
+D2,47.5
+Y12,78.15
+X9,46.53
 ```
 
 When the export may be opened in a spreadsheet, add `-csv-safe`: a cell starting with `=`, `+`, `-`, `@`, a tab, or a carriage return gets a leading `'`, so `=HYPERLINK(...)` from an untrusted stream is shown as text instead of running. Plain numbers such as `-5` are left alone. It is off by default because it changes the data.
@@ -258,7 +269,7 @@ CSV quotes cells that contain a comma, quote, or line break (RFC 4180). TSV neve
 |------|----------|
 | `first` | Silently skip rows whose type differs from the first row's type |
 | `reject` | Return an error on any type mismatch |
-| `union` | Emit one rectangular table with the union of all columns; every row gets empty cells for columns its type lacks. Rows are buffered until the stream ends (the other modes stream row-by-row) |
+| `union` | Emit one rectangular table, under one header, with the union of all columns; every row gets empty cells for columns its type lacks. Rows are buffered until the stream ends (the other modes stream row-by-row) |
 | `partition` | Emit a blank line and a new header when the type changes |
 
 Field projections are always accepted regardless of source type, so `.ID,Customer` works across any struct that has those fields.
@@ -286,12 +297,12 @@ Text output is colorized with ANSI escapes when stdout is a TTY — additions in
 Reduce the match set to a single scalar and print it. The aggregator takes a path expression relative to each match (for `-sum`/`-min`/`-max`/`-avg`); `-count` needs no path.
 
 ```sh
-gq -count -f orders.gob '.Orders.*'
-gq -sum Price -f orders.gob '.Items.*'
-gq -avg Score -f runs.gob '.Results.*[Status=ok]'
+gq -count -f demo_data.gob '[Status=shipped]'          # 292
+gq -sum Quantity -f demo_data.gob '.Items.*'           # 25169
+gq -avg Price -f demo_data.gob '[Status=shipped].Items.*'
 ```
 
-These are single-pass over the stream and never materialise the full match set in memory.
+These are single-pass over the stream and never materialise the full match set in memory. The path given to `-sum`, `-min`, `-max` or `-avg` must reach an integer or a float: a string, a time or an opaque number such as a decimal is a usage error (exit 2).
 
 Gob omits zero-valued fields on the wire, so a match whose aggregation path is absent (an encoded zero) is skipped: `-avg` divides by the count of present values only, and `-min`/`-max` never see the omitted zeros.
 
@@ -299,34 +310,36 @@ Gob omits zero-valued fields on the wire, so a match whose aggregation path is a
 
 Summarises a stream without emitting individual values. Handy for sizing a file, spotting the dominant types, or seeing which struct fields are populated most often:
 
-```
-$ gq -stats -f data.gob
-messages: 1507 (values: 1500, type defs: 7)
-body bytes: 347289
-opaque values: 2304 decoded, 0 undecoded
+```text
+$ gq -stats -f demo_data.gob
+messages: 1505 (values: 1500, type defs: 5)
+body bytes: 174840
+opaque values: 1500 decoded, 0 undecoded
 
 by type:
-  Order                     1500 values    347012 bytes  (struct)
-    Customer                 1500 (100.0%)
-    Items                    1498 ( 99.9%)
-    ...
+  Order                       1500 values      174624 bytes  (struct)
+    Customer                  1500 (100.0%)
+    ID                        1500 (100.0%)
+    Items                     1500 (100.0%)
+    PlacedAt                  1500 (100.0%)
+    Status                    1500 (100.0%)
+    Tags                      1500 (100.0%)
 ```
 
 Pair with `-format json` for machine-readable output suitable for aggregation:
 
 ```sh
-gq -stats -format json -f data.gob | jq '.byType[0]'
+gq -stats -format json -f demo_data.gob | jq '.byType[0]'
 ```
 
 ### Schema (`-schema`)
 
-Renders the Go-style type declarations embedded in the stream:
+Renders the Go-style type declarations embedded in the stream, types in order of name and fields in the order of the Go declaration:
 
-```
-type Decimal // GobEncoder
-
+```text
+$ gq -schema -f demo_data.gob
 type LineItem struct {
-  Price     Decimal  // GobEncoder
+  Price     float
   Quantity  int
   SKU       string
 }
@@ -336,6 +349,8 @@ type Order struct {
   ID        uint
   Items     []LineItem
   PlacedAt  Time  // GobEncoder
+  Status    string
+  Tags      map[string]string
 }
 
 type Time // GobEncoder
@@ -344,7 +359,7 @@ type Time // GobEncoder
 Pass `-schema-format json` for a machine-readable rendering suitable for downstream tooling (code generators, documentation pipelines, compatibility checkers):
 
 ```sh
-gq -schema -schema-format json -f data.gob
+gq -schema -schema-format json -f demo_data.gob
 ```
 
 The output is a JSON array of type declarations with `name`, `kind`, and kind-specific keys (`fields`, `target`, `annotation`).
@@ -362,15 +377,15 @@ When `-sort` is set, `-offset` and `-limit` apply to the **sorted result set**, 
 
 ```sh
 # First 10 results
-gq -limit 10 -f data.gob '.Orders.*'
+gq -limit 10 -f demo_data.gob
 
-# Results 21–30
-gq -offset 20 -limit 10 -f data.gob '.Orders.*'
+# Results 21 to 30
+gq -offset 20 -limit 10 -f demo_data.gob
 ```
 
 ## Sorting
 
-`-sort` accepts a single sort key or a comma-separated list of keys and sorts all matches before emitting output. A key is a column name or, more generally, a path into each match in the query syntax: `Name`, `Address.Zip` for a nested field, or `.` for the match itself, which sorts scalar results such as `.Items.*.Price`. Sorting works on match sets produced by both direct struct queries (`.Orders.*`) and [projection queries](#tabular--format-csv-and--format-tsv) (`.Items.*.SKU,Price,Address/Zip`).
+`-sort` accepts a single sort key or a comma-separated list of keys and sorts all matches before emitting output. A key is a column name or, more generally, a path into each match in the query syntax: `Name`, `Address.Zip` for a nested field, or `.` for the match itself, which sorts scalar results such as `.Items.*.Price`. Sorting works on match sets produced by both whole records and [projection queries](#tabular--format-csv-and--format-tsv) (`.Items.*.SKU,Price,Address/Zip`).
 
 A comma inside a filter (`Items[SKU="A,B"].Qty`) belongs to its key; every other comma separates keys. Only `:asc` and `:desc` (any letter case) are directions: any other colon is part of the path, so `-sort Labels.app:tier` sorts by the map key `app:tier`, and a misspelling such as `Name:dsc` names a field `Name:dsc`. For a key that itself ends in `:desc`, add a direction after it: `Labels.x:desc:asc`.
 
@@ -397,10 +412,10 @@ Within the numeric group, values are compared by exact magnitude, with no `float
 
 ### Projection integration
 
-When a query uses the `/`-depth projection syntax, the projected column name is the **last `/`-component**. For example, `.Items.*.SKU,Address/Zip` produces a column named `Zip`, so `-sort Zip` matches it:
+When a query uses the `/`-depth projection syntax, the projected column name is the **last `/`-component**. For example, `ID,Customer,Tags/region` produces a column named `region`, so `-sort region` matches it:
 
 ```sh
-gq -sort Zip '.Items.*.SKU,Price,Address/Zip'
+gq -format csv -sort region -f demo_data.gob 'ID,Customer,Tags/region'
 ```
 
 See the [Tabular](#tabular--format-csv-and--format-tsv) section for more on field projections.
@@ -410,7 +425,7 @@ See the [Tabular](#tabular--format-csv-and--format-tsv) section for more on fiel
 `-sort` **materializes all matches in memory** before emitting any output. For very large streams this may be infeasible. In that case, omit `-sort` and sort externally — for example, pipe CSV output through `sort(1)`:
 
 ```sh
-gq -format csv -f data.gob '.Orders.*' | sort -t, -k2
+gq -format csv -f demo_data.gob 'ID,Customer' | sort -t, -k2
 ```
 
 ### Interaction with pagination
@@ -419,7 +434,7 @@ gq -format csv -f data.gob '.Orders.*' | sort -t, -k2
 
 ```sh
 # Page 3 of results sorted by date (10 per page)
-gq -sort Date -offset 20 -limit 10 '.Orders.*'
+gq -sort PlacedAt -offset 20 -limit 10 -f demo_data.gob
 ```
 
 ### Interaction with `-hetero`
@@ -431,22 +446,22 @@ gq -sort Date -offset 20 -limit 10 '.Orders.*'
 
 ```sh
 # Sort orders by customer name
-gq -sort Customer '.Orders.*'
+gq -sort Customer -f demo_data.gob
 
 # Multi-key sort: status then date, descending
-gq -sort Status,Date -sort-desc '.Orders.*'
+gq -sort Status,PlacedAt -sort-desc -f demo_data.gob
 
 # Mixed directions per-key: status ascending, date descending
-gq -sort Status,Date:desc '.Orders.*'
+gq -sort Status,PlacedAt:desc -f demo_data.gob
 
 # Paginate sorted results
-gq -sort Date -offset 20 -limit 10 '.Orders.*'
+gq -sort PlacedAt -offset 20 -limit 10 -f demo_data.gob
 
-# Sort projected columns (Address/Zip projects as column "Zip")
-gq -sort Zip '.Items.*.SKU,Price,Address/Zip'
+# Sort projected columns (Tags/region projects as column "region")
+gq -format csv -sort region -f demo_data.gob 'ID,Customer,Tags/region'
 
 # Case-insensitive, drop records missing the sort field
-gq -sort Name -sort-fold -sort-drop-missing '.People.*'
+gq -sort Customer -sort-fold -sort-drop-missing -f demo_data.gob
 ```
 
 ## Exit codes
@@ -455,6 +470,6 @@ gq -sort Name -sort-fold -sort-drop-missing '.People.*'
 |------|---------|
 | 0 | Success, or broken pipe (stdout closed early) |
 | 1 | Decode error, write error, out-of-range `-index`, or path not found (without `-null-on-miss`) |
-| 2 | Usage error: bad flags, invalid query expression, or too many arguments |
+| 2 | Usage error: bad flags, invalid query expression, too many arguments, no input (no `-f` and stdin is a terminal), or a non-numeric value under `-sum`, `-min`, `-max` or `-avg` |
 
 `-diff` uses the `diff(1)` convention instead: 0 identical, 1 different, 2 on any error.

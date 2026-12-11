@@ -6,9 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## v0.4.1
 
-Documentation and gq usability. The library is unchanged. Every gq change
-is additive: each command line that behaves differently was a usage error
-before.
+Documentation and gq usability. The library is unchanged. The gq changes
+are additive: each command line that now behaves differently was a usage
+error before, or, without `-f`, waited on a terminal or read an empty
+`/dev/null`.
 
 ### Changed
 
@@ -30,6 +31,31 @@ before.
   a terminal (any character device, `/dev/null` included) prints
   `gq: no input: pass -f FILE or pipe a gob stream` and exits 2, instead
   of waiting for a stream nobody will type.
+
+### Documentation
+
+- **The gq pages run on the demo stream.** The sample data comes right
+  after installation, and every example that can runs on `demo_data.gob`
+  with its real output, including `-index 0`, `-schema`, `-stats` and
+  `-types`; the few that need another stream shape say so. The examples
+  used to assume one struct wrapping an `Orders` slice, while the demo,
+  like most gob files, is a sequence of top-level records.
+- **Corrections.** `-schema` sorts types by name, with fields in
+  declaration order; `[F~p]` tests slice and array elements or map keys,
+  never map values; `-format json` writes one document per result, not an
+  array; `-sum`, `-min`, `-max` and `-avg` take integers and floats only and
+  exit 2 on anything else; CSV prints `4.5`, never `4.50`; an undecoded
+  opaque is prefixed with its bare wire name, `(CustomType)`.
+- **Links.** The pages link each other with relative links and GitHub
+  heading anchors: the gq pages to one another and to the API guide, the
+  gobspect overview to gq and gobspect-mcp, the architecture page to the
+  API guide, and the wire format to the opaque types page. Output blocks
+  are tagged `text`.
+- **Snippets.** The format-options snippet now declares the value it
+  formats, and the opaque-types page's decoder is a compiled, tested
+  snippet (`decoder-func`) instead of a hand-written block that was not
+  valid Go. The renderer's internals moved from the API guide to the
+  architecture page.
 
 ## v0.4.0
 
