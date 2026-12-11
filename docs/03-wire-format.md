@@ -140,7 +140,7 @@ No type definition message is needed because `int` is a predefined type. Every s
 
 ## Type Definitions (wireType)
 
-A type definition message carries a `wireType` — a struct with seven optional fields, exactly one of which is set. The set field determines the kind:
+A type definition message carries a `wireType` — a struct with seven optional fields, exactly one of which is set. The set field determines the kind. gobspect rejects a definition that sets none or several, since the schema and the value decoder could otherwise disagree about the type's kind:
 
 ```go
 wireType struct {

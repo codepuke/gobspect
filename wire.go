@@ -404,13 +404,16 @@ func decodeWireGobEncoderType(r io.ByteReader) (*wireGobEncoderType, error) {
 }
 
 // decodeWireType decodes a gob-encoded wireType struct from r.
-// The wireType struct has 7 optional pointer fields (exactly one is set).
+// The wireType struct has 7 optional pointer fields, exactly one of which
+// must be set; a definition with none or several is rejected, because the
+// schema and the value decoder would otherwise disagree about its kind.
 // Field deltas: 1=ArrayT, 2=SliceT, 3=StructT, 4=MapT,
 //
 //	5=GobEncoderT, 6=BinaryMarshalerT, 7=TextMarshalerT.
 func decodeWireType(r io.ByteReader) (wireTypeDef, error) {
 	sr := newStructReader(r)
 	var def wireTypeDef
+	variants := 0
 	for field := sr.nextField(); field > 0; field = sr.nextField() {
 		var err error
 		switch field {
@@ -434,6 +437,13 @@ func decodeWireType(r io.ByteReader) (wireTypeDef, error) {
 		if err != nil {
 			return wireTypeDef{}, fmt.Errorf("decoding wireType field %d: %w", field, err)
 		}
+		variants++
 	}
-	return def, sr.err
+	if sr.err != nil {
+		return wireTypeDef{}, sr.err
+	}
+	if variants != 1 {
+		return wireTypeDef{}, fmt.Errorf("wireType sets %d variants, want exactly one", variants)
+	}
+	return def, nil
 }

@@ -324,7 +324,8 @@ func (sd *streamDecoder) typeDefMessage(rawID int64, mr *messageReader) error {
 
 // registerAndResolve registers a new type definition, converts it to TypeInfo,
 // back-fills TypeRef.Name for any existing types that reference this ID, and
-// records the index in byID for O(1) lookup.
+// records the index in byID for O(1) lookup. Nothing is registered unless the
+// whole definition is accepted, so the registry and Types never disagree.
 //
 // Definitions for reserved IDs (builtin and bootstrap types) and duplicate
 // definitions are rejected, matching the stdlib decoder: accepting either
@@ -337,13 +338,14 @@ func (sd *streamDecoder) registerAndResolve(id int, def wireTypeDef) error {
 	if _, dup := sd.registry[id]; dup {
 		return fmt.Errorf("duplicate definition for type ID %d", id)
 	}
-	sd.registry[id] = def
 	ti, err := sd.wireTypeToTypeInfo(id, def)
 	if err != nil {
 		return fmt.Errorf("converting wireType to TypeInfo for ID %d: %w", id, err)
 	}
-	// Back-fill the TypeRefs that were waiting for this ID. Duplicate IDs are
-	// rejected above, so this is the only definition the waiters can ever get.
+	sd.registry[id] = def
+	// Back-fill the TypeRefs that were waiting for this ID, including any the
+	// conversion above just made for a self-reference. Duplicate IDs are
+	// rejected above, so this is the only definition the waiters can get.
 	if name := wireTypeDefName(def); name != "" {
 		for _, ref := range sd.pendingRefs[id] {
 			ref.Name = name

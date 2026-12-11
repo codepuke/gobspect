@@ -237,6 +237,51 @@ func TestHostile_ReservedTypeID(t *testing.T) {
 	assert.Contains(t, err.Error(), "reserved")
 }
 
+// TestHostile_WireTypeVariantCount ensures a type definition must set
+// exactly one wireType variant. With two set, TypeByID reported one kind
+// while values decoded as another; with none, the ID was registered for
+// value decoding but missing from Types.
+func TestHostile_WireTypeVariantCount(t *testing.T) {
+	common := structBody(fieldEntry(1, gobStr("Both")), fieldEntry(2, gobInt(65)))
+	arrayT := structBody(fieldEntry(1, common), fieldEntry(2, gobInt(2)), fieldEntry(3, gobInt(3)))
+	field := structBody(fieldEntry(1, gobStr("X")), fieldEntry(2, gobInt(2)))
+	structT := structBody(fieldEntry(1, common), fieldEntry(2, append(gobUint(1), field...)))
+	// A struct value {X: 7} for type 65.
+	value := frame(append(gobInt(65), append(gobUint(1), append(gobInt(7), 0)...)...))
+
+	tests := []struct {
+		name     string
+		wireType []byte
+		want     string
+	}{
+		{"array and struct", structBody(fieldEntry(1, arrayT), fieldEntry(3, structT)), "2 variants"},
+		{"no variant", structBody(), "0 variants"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stream := append(frame(append(gobInt(-65), tt.wireType...)), value...)
+			s := New().Stream(bytes.NewReader(stream))
+			vals, err := s.Collect()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.want)
+			assert.Empty(t, vals)
+			_, ok := s.TypeByID(65)
+			assert.False(t, ok)
+		})
+	}
+}
+
+// TestRegisterAndResolve_RejectedDefinitionLeavesNoTrace ensures a
+// definition that fails conversion is not left in the registry that value
+// decoding consults while missing from Types.
+func TestRegisterAndResolve_RejectedDefinitionLeavesNoTrace(t *testing.T) {
+	sd := newStreamDecoder(wrapWithLimit(bytes.NewReader(nil), 0))
+	require.Error(t, sd.registerAndResolve(65, wireTypeDef{}))
+	assert.NotContains(t, sd.registry, 65)
+	assert.Empty(t, sd.types)
+	assert.Empty(t, sd.byID)
+}
+
 // TestHostile_TrailingBytesAfterValue ensures extra bytes after a decoded
 // value are reported rather than silently ignored.
 func TestHostile_TrailingBytesAfterValue(t *testing.T) {
