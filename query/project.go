@@ -23,9 +23,7 @@ const ProjectionTypeName = "gobspect:projection"
 // The returned StructValue carries TypeName == ProjectionTypeName. It
 // returns false if v is not a StructValue or MapValue.
 func buildProjection(v gobspect.Value, cols []projCol) (gobspect.Value, bool) {
-	switch v.(type) {
-	case gobspect.StructValue, gobspect.MapValue:
-	default:
+	if k := v.Kind(); k != gobspect.KindStruct && k != gobspect.KindMap {
 		return nil, false
 	}
 	out := make([]gobspect.Field, len(cols))

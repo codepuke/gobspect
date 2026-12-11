@@ -101,21 +101,21 @@ func (p containsPred) match(v gobspect.Value) bool {
 	if !ok {
 		return false
 	}
-	var found bool
-	switch col := gobspect.Unwrap(fv).(type) {
-	case gobspect.SliceValue:
-		found = anyStringMatches(col.Elems, p.g)
-	case gobspect.ArrayValue:
-		found = anyStringMatches(col.Elems, p.g)
-	case gobspect.MapValue:
-		for _, e := range col.Entries {
-			if k, ok := keyString(e.Key); ok && p.g.match(k) {
-				found = true
-				break
-			}
-		}
-	default:
+	col := gobspect.Unwrap(fv)
+	if !isCollection(col) {
 		return false
+	}
+	// A slice or array matches by its string elements, a map by its string
+	// keys.
+	found := false
+	for st, c := range gobspect.Children(col) {
+		if st.Kind == gobspect.StepMapValue {
+			continue
+		}
+		if s, ok := keyString(c); ok && p.g.match(s) {
+			found = true
+			break
+		}
 	}
 	return found != p.negate
 }
@@ -127,17 +127,6 @@ func (p cmpPred) match(v gobspect.Value) bool {
 	}
 	c, ok := p.lit.compare(gobspect.Unwrap(fv))
 	return ok && p.op.holds(c)
-}
-
-// anyStringMatches reports whether any element is a string (after
-// unwrapping) that matches g. Non-string elements are skipped.
-func anyStringMatches(elems []gobspect.Value, g glob) bool {
-	for _, e := range elems {
-		if sv, ok := gobspect.Unwrap(e).(gobspect.StringValue); ok && g.match(sv.V) {
-			return true
-		}
-	}
-	return false
 }
 
 func (p andPred) appendTo(b *strings.Builder) {

@@ -91,7 +91,9 @@ func (w *walker) fresh() int {
 func (w *walker) walk(cur gobspect.Value, id, i int) bool {
 	cur = gobspect.Unwrap(cur)
 	if cur == nil {
-		return true
+		// A Go nil Value, which only a hand-built tree holds, is a nil node,
+		// as gobspect.Children and gobspect.Walk yield it.
+		cur = gobspect.NilValue{}
 	}
 	w.deepest = max(w.deepest, i)
 	if i == len(w.segs) {
@@ -250,8 +252,11 @@ func keyString(k gobspect.Value) (string, bool) {
 // isCollection reports whether a filter on v selects among v's elements
 // rather than testing v itself.
 func isCollection(v gobspect.Value) bool {
-	switch v.(type) {
-	case gobspect.SliceValue, gobspect.ArrayValue, gobspect.MapValue:
+	if v == nil {
+		return false
+	}
+	switch v.Kind() {
+	case gobspect.KindSlice, gobspect.KindArray, gobspect.KindMap:
 		return true
 	}
 	return false
@@ -260,41 +265,20 @@ func isCollection(v gobspect.Value) bool {
 // elements iterates over the elements of a slice or array, or the values of
 // a map, with their positions. Other nodes have none.
 func elements(v gobspect.Value) iter.Seq2[int, gobspect.Value] {
-	return func(yield func(int, gobspect.Value) bool) {
-		switch n := v.(type) {
-		case gobspect.SliceValue:
-			for i, e := range n.Elems {
-				if !yield(i, e) {
-					return
-				}
-			}
-		case gobspect.ArrayValue:
-			for i, e := range n.Elems {
-				if !yield(i, e) {
-					return
-				}
-			}
-		case gobspect.MapValue:
-			for i, e := range n.Entries {
-				if !yield(i, e.Value) {
-					return
-				}
-			}
-		}
+	if !isCollection(v) {
+		return func(func(int, gobspect.Value) bool) {}
 	}
+	return children(v)
 }
 
 // children iterates over the nodes a descent recurses into: struct field
-// values, slice and array elements, and map values. Each child's position
-// matches the one stepField reports, so node identities agree.
+// values, slice and array elements, and map values, but not map keys. Each
+// child's position is its index in the parent, the one stepField reports,
+// so node identities agree.
 func children(v gobspect.Value) iter.Seq2[int, gobspect.Value] {
-	n, ok := v.(gobspect.StructValue)
-	if !ok {
-		return elements(v)
-	}
 	return func(yield func(int, gobspect.Value) bool) {
-		for i, f := range n.Fields {
-			if !yield(i, f.Value) {
+		for st, c := range gobspect.Children(v) {
+			if st.Kind != gobspect.StepMapKey && !yield(st.Index, c) {
 				return
 			}
 		}

@@ -105,3 +105,34 @@ func TestProjectionUnwrapsEveryStep(t *testing.T) {
 	assert.Equal(t, "Owner", sv.Fields[1].Name)
 	assert.Equal(t, makeString("ann"), sv.Fields[1].Value)
 }
+
+// TestGoNilValueBehavesAsNilValue checks that a Go nil Value, which only a
+// hand-built tree holds, is a nil node wherever it sits, as Walk, Format and
+// ToJSON treat it. It used to be skipped as if missing.
+func TestGoNilValueBehavesAsNilValue(t *testing.T) {
+	t.Parallel()
+	rec := gobspect.StructValue{TypeName: "R", Fields: []gobspect.Field{{Name: "X"}}}
+	list := gobspect.SliceValue{Elems: []gobspect.Value{nil, rec}}
+	m := gobspect.MapValue{Entries: []gobspect.MapEntry{{Key: gobspect.StringValue{V: "k"}}}}
+
+	tests := []struct {
+		name string
+		root gobspect.Value
+		expr string
+		want []gobspect.Value
+	}{
+		{"root", nil, "", []gobspect.Value{gobspect.NilValue{}}},
+		{"field", rec, "X", []gobspect.Value{gobspect.NilValue{}}},
+		{"element by index", list, "0", []gobspect.Value{gobspect.NilValue{}}},
+		{"wildcard", list, "*", []gobspect.Value{gobspect.NilValue{}, rec}},
+		{"map value", m, "k", []gobspect.Value{gobspect.NilValue{}}},
+		{"descent", list, "..X", []gobspect.Value{gobspect.NilValue{}}},
+		{"through a nil", rec, "X.Y", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, All(tt.root, tt.expr))
+		})
+	}
+}

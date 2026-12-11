@@ -32,56 +32,34 @@ func Keys(root gobspect.Value, expr string) ([]string, bool) {
 	return KeysPath(root, mustParse("query.Keys", expr))
 }
 
-// keysOf returns the navigable keys of v, unwrapping InterfaceValue first.
+// keysOf returns the navigable keys of v, unwrapping InterfaceValue first:
+// a struct's field names, a slice's or array's indices, or a map's string
+// keys. Scalars, opaques and nil have none, and neither does a non-empty
+// map without a string key.
 func keysOf(v gobspect.Value) ([]string, bool) {
 	v = gobspect.Unwrap(v)
-	switch n := v.(type) {
-	case gobspect.StructValue:
-		if len(n.Fields) == 0 {
-			return []string{}, true
-		}
-		keys := make([]string, len(n.Fields))
-		for i, f := range n.Fields {
-			keys[i] = f.Name
-		}
-		return keys, true
-
-	case gobspect.SliceValue:
-		if len(n.Elems) == 0 {
-			return []string{}, true
-		}
-		keys := make([]string, len(n.Elems))
-		for i := range n.Elems {
-			keys[i] = strconv.Itoa(i)
-		}
-		return keys, true
-
-	case gobspect.ArrayValue:
-		if len(n.Elems) == 0 {
-			return []string{}, true
-		}
-		keys := make([]string, len(n.Elems))
-		for i := range n.Elems {
-			keys[i] = strconv.Itoa(i)
-		}
-		return keys, true
-
-	case gobspect.MapValue:
-		if len(n.Entries) == 0 {
-			return []string{}, true
-		}
-		var keys []string
-		for _, e := range n.Entries {
-			if k, ok := keyString(e.Key); ok {
+	if v == nil || !v.Kind().IsComposite() {
+		return nil, false
+	}
+	keys := []string{}
+	n := 0 // keys and map entries seen
+	for st, c := range gobspect.Children(v) {
+		switch st.Kind {
+		case gobspect.StepField:
+			keys = append(keys, st.Name)
+		case gobspect.StepIndex:
+			keys = append(keys, strconv.Itoa(st.Index))
+		case gobspect.StepMapKey:
+			if k, ok := keyString(c); ok {
 				keys = append(keys, k)
 			}
+		default:
+			continue // a map value
 		}
-		if len(keys) == 0 {
-			return nil, false
-		}
-		return keys, true
+		n++
 	}
-
-	// Scalar, OpaqueValue, NilValue, nil — no keys.
-	return nil, false
+	if len(keys) == 0 && n > 0 {
+		return nil, false
+	}
+	return keys, true
 }

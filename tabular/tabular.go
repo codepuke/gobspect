@@ -614,19 +614,13 @@ func CellString(v gobspect.Value) string {
 
 // cellString implements CellString with the given byte rendering options.
 func cellString(v gobspect.Value, opts ...gobspect.FormatOption) string {
-	switch v := gobspect.Unwrap(v).(type) {
-	case nil, gobspect.NilValue:
+	u := gobspect.Unwrap(v)
+	switch {
+	case u == nil || u.Kind() == gobspect.KindNil:
 		return ""
-	case gobspect.StructValue:
-		return "(struct)"
-	case gobspect.SliceValue:
-		return "(slice)"
-	case gobspect.ArrayValue:
-		return "(array)"
-	case gobspect.MapValue:
-		return "(map)"
-	default:
-		s, _ := gobspect.FormatScalar(v, append(opts, gobspect.WithUnquotedStrings(true))...)
-		return s
+	case u.Kind().IsComposite():
+		return "(" + u.Kind().String() + ")" // "(struct)", "(map)", ...
 	}
+	s, _ := gobspect.FormatScalar(u, append(opts, gobspect.WithUnquotedStrings(true))...)
+	return s
 }

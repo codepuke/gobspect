@@ -360,8 +360,7 @@ func Format(v Value, opts ...FormatOption) string {
 // affect scalars are [WithBytesFormat], [WithMaxBytes], [WithRawOpaques],
 // [WithColor], [WithRedactTypes] and [WithUnquotedStrings].
 func FormatScalar(v Value, opts ...FormatOption) (string, bool) {
-	switch Unwrap(v).(type) {
-	case StructValue, MapValue, SliceValue, ArrayValue:
+	if u := Unwrap(v); u != nil && u.Kind().IsComposite() {
 		return "", false
 	}
 	var sb strings.Builder
@@ -619,8 +618,7 @@ func (r *renderer) opaque(v OpaqueValue) {
 // interface, as for [Unwrap].
 func (r *renderer) iface(v InterfaceValue, depth int) {
 	c := &r.cfg.color
-	switch v.Value.(type) {
-	case nil, NilValue:
+	if v.Value == nil || v.Value.Kind() == KindNil {
 		r.out.text(c.Nil, "nil")
 		return
 	}

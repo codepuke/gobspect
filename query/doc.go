@@ -41,7 +41,8 @@
 // InterfaceValue nodes are unwrapped transparently at every step, however
 // deeply they nest (see [gobspect.Unwrap]) — during navigation, in filters and
 // projections, when matching map keys (e.g. a map[any]T whose keys are
-// strings), and in returned values. A nil interface behaves as NilValue.
+// strings), and in returned values. A nil interface behaves as NilValue, and
+// so does a Go nil Value in a hand-built tree.
 // Out-of-bounds indices return (nil, false) rather than panicking.
 //
 // # Filters
