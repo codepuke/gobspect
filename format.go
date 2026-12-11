@@ -642,6 +642,29 @@ func formatComplex(re, im float64) string {
 	return "(" + strconv.FormatFloat(re, 'g', -1, 64) + ims + "i)"
 }
 
+// decodedText returns the text of an OpaqueValue's Decoded field, and
+// false when there is none. A decoder's result is already a string, bool or
+// predeclared number; a hand-built OpaqueValue can hold anything, so it is
+// normalized as a decoder's result would be (pointers followed, Stringers
+// called under recover), and a value that does not normalize counts as no
+// decoded form, so the raw bytes are shown instead.
+func decodedText(d any) (string, bool) {
+	if s, ok := d.(string); ok {
+		return s, true
+	}
+	if d == nil {
+		return "", false
+	}
+	n, err := normalizeDecoded(d)
+	if err != nil || n == nil {
+		return "", false
+	}
+	if s, ok := n.(string); ok {
+		return s, true
+	}
+	return fmt.Sprint(n), true
+}
+
 // opaque renders an OpaqueValue: its decoded form when there is one and
 // WithRawOpaques is off, otherwise its raw bytes prefixed with
 // "(TypeName) ". A decoded form that came from content sniffing rather than
@@ -650,14 +673,10 @@ func formatComplex(re, im float64) string {
 // (tabular cells) the marker is left out.
 func (r *renderer) opaque(v OpaqueValue) {
 	c := &r.cfg.color
-	if v.Decoded != nil && !r.cfg.rawOpaques {
+	if s, ok := decodedText(v.Decoded); ok && !r.cfg.rawOpaques {
 		if v.Guessed && v.DecodedBy != "" && !r.cfg.unquotedStrings {
 			r.out.text(c.OpaquePrefix, "("+escape.Name(v.DecodedBy)+"?)")
 			r.out.text(Style{}, " ")
-		}
-		s, ok := v.Decoded.(string)
-		if !ok {
-			s = fmt.Sprint(v.Decoded)
 		}
 		switch {
 		case r.cfg.unquotedStrings:

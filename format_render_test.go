@@ -588,3 +588,33 @@ func TestFormat_GuessedOpaqueMarker(t *testing.T) {
 		})
 	}
 }
+
+type panickyStringer struct{}
+
+func (panickyStringer) String() string { panic("boom") }
+
+// TestFormat_HandBuiltDecoded checks that a Decoded field set by hand, which
+// no decoder normalized, renders as a decoder's result would: through
+// pointers, and as the raw bytes when it has no usable text.
+func TestFormat_HandBuiltDecoded(t *testing.T) {
+	t.Parallel()
+	raw := []byte{0xab}
+	tests := []struct {
+		name    string
+		decoded any
+		want    string
+	}{
+		{"pointer to string", new("x"), "x"},
+		{"pointer to pointer to int", new(new(42)), "42"},
+		{"nil pointer", (*string)(nil), "(T) ab"},
+		{"panicking Stringer", panickyStringer{}, "(T) ab"},
+		{"float", 1.5, "1.5"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			v := gobspect.OpaqueValue{TypeName: "T", Raw: raw, Decoded: tt.decoded}
+			assert.Equal(t, tt.want, gobspect.Format(v))
+		})
+	}
+}
