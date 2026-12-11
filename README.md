@@ -347,6 +347,16 @@ case gobspect.OpaqueValue:
 }
 ```
 
+Every node also reports its kind as an enum (`v.Kind() == gobspect.KindStruct`), and `gobspect.Walk` visits a whole tree, map keys and interface values included, with the path to each node:
+
+```go
+for path, v := range gobspect.Walk(root) {
+    if v.Kind() == gobspect.KindOpaque {
+        fmt.Println(path) // e.g. .Orders[2].CreatedAt
+    }
+}
+```
+
 The full type definitions are documented in [docs/01-api.md](docs/01-api.md).
 
 ## Decoding limits

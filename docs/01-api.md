@@ -218,6 +218,36 @@ func Unwrap(v Value) Value // strips every InterfaceValue layer
 
 `Unwrap` handles nested interfaces (gob streams do produce them) and normalises a nil interface to `NilValue`, so it never returns an `InterfaceValue`.
 
+### Traversal
+
+Two iterators walk a tree without a type switch:
+
+```go
+func Children(v Value) iter.Seq2[Step, Value]
+func Walk(v Value) iter.Seq2[Path, Value]
+
+type Step struct {
+    Kind  StepKind // StepField, StepIndex, StepMapKey, StepMapValue, StepInterface
+    Name  string   // field name, or the interface's concrete type name
+    Index int      // position in Fields, Elems or Entries
+    Key   Value    // the entry's key, for StepMapKey and StepMapValue
+}
+
+type Path []Step
+```
+
+`Children` yields a node's direct children with the edge that reaches each: a struct's field values, a slice's or array's elements, each map entry's key and then its value, and an interface's concrete value. Scalars and opaques have none. `Walk` visits every node of a tree depth-first, each node before its children, starting with the root at an empty `Path`. It keeps its own stack, so it handles any depth, and breaking out of the loop is safe. The yielded `Path` is reused as the walk goes on; clone it (`slices.Clone`) to keep it. A Go nil `Value`, which only a hand-built tree can hold, is yielded as `NilValue`, so neither iterator ever yields nil.
+
+```go
+for path, v := range gobspect.Walk(root) {
+    if ov, ok := v.(gobspect.OpaqueValue); ok && ov.Decoded == nil {
+        fmt.Printf("undecoded %s at %s\n", ov.TypeName, path)
+    }
+}
+```
+
+`Path.String` renders a path in the syntax of `DecodeError.Path`, such as `.Orders[2].Tags["region"]`. `Step.Index` identifies a child even when a crafted stream repeats a field name or a map key. A `gobspect.Path` records where one node is, every interface edge included; a `query.Path` is a different thing, a parsed query expression that can match many nodes and looks through interfaces without naming them.
+
 ## Formatting
 
 `Format` renders any `Value` as a human-readable string; `FormatTo` writes the same output to an `io.Writer` and propagates write errors:

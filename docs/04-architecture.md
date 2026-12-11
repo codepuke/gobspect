@@ -25,7 +25,7 @@ type Value interface {
 }
 ```
 
-Concrete node types: `StructValue`, `MapValue`, `SliceValue`, `ArrayValue`, `IntValue`, `UintValue`, `FloatValue`, `ComplexValue`, `BoolValue`, `StringValue`, `BytesValue`, `NilValue`, `OpaqueValue`, `InterfaceValue`. Dispatch on them with a type switch, or on `Kind()`, which reports the node type as a small enum. See the API Guide page for the full type definitions.
+Concrete node types: `StructValue`, `MapValue`, `SliceValue`, `ArrayValue`, `IntValue`, `UintValue`, `FloatValue`, `ComplexValue`, `BoolValue`, `StringValue`, `BytesValue`, `NilValue`, `OpaqueValue`, `InterfaceValue`. Dispatch on them with a type switch, or on `Kind()`, which reports the node type as a small enum. `Children` and `Walk` iterate over a node's children and over a whole tree, with the `Step`s and `Path` that reach each node, so consumers that only need to visit nodes don't repeat the per-kind child logic. See the API Guide page for the full type definitions.
 
 ### Layer 2: presentation
 
