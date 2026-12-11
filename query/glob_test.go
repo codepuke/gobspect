@@ -14,10 +14,10 @@ import (
 // byte matches only the same byte, never U+FFFD, whether the pattern is a
 // plain literal, a literal spelled with escapes, or a wildcard pattern.
 // The sweep found the escaped-literal fast path compared "\*\xff" as
-// "*�", so it disagreed with "*\xff".
+// "*\uFFFD", so it disagreed with "*\xff".
 func TestGlobInvalidUTF8(t *testing.T) {
 	t.Parallel()
-	const fffd = "�"
+	const fffd = "\uFFFD"
 	tests := []struct {
 		name    string
 		pattern string
@@ -75,8 +75,8 @@ func TestGlobInvalidUTF8(t *testing.T) {
 // multibyte runes, U+FFFD, and invalid and truncated UTF-8.
 func TestGlobLiteralFastPath(t *testing.T) {
 	t.Parallel()
-	pieces := []string{"a", "b", `\*`, `\?`, `\[`, `\\`, `\a`, "é", "�", "\xff", "\xfe", "\xc3", "\xef\xbf", `\` + "\xff", `\é`}
-	subjectPieces := []string{"a", "b", "*", "?", "[", `\`, "é", "�", "\xff", "\xfe", "\xc3", "\xef\xbf", "\xbd"}
+	pieces := []string{"a", "b", `\*`, `\?`, `\[`, `\\`, `\a`, "é", "\uFFFD", "\xff", "\xfe", "\xc3", "\xef\xbf", `\` + "\xff", `\é`}
+	subjectPieces := []string{"a", "b", "*", "?", "[", `\`, "é", "\uFFFD", "\xff", "\xfe", "\xc3", "\xef\xbf", "\xbd"}
 	rng := rand.New(rand.NewPCG(1, 2))
 	build := func(from []string) string {
 		var b strings.Builder

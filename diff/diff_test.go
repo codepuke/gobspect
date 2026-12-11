@@ -810,7 +810,7 @@ func TestToJSON_InvalidUTF8Names(t *testing.T) {
 	_, err := diff.WriteStreamJSON(&buf, func(yield func(diff.ElemDelta, error) bool) { yield(diff.ElemDelta{Delta: d}, nil) }, "")
 	require.NoError(t, err)
 	assert.Contains(t, buf.String(), `"typeNameEncoding":"base64"`)
-	assert.NotContains(t, buf.String(), "�")
+	assert.NotContains(t, buf.String(), "\uFFFD")
 }
 
 // TestFormatChangedRenderingAlike is the regression test for changes whose
