@@ -150,16 +150,7 @@ type formatConfig struct {
 	color               ColorScheme
 	inlineWidth         int
 	mapOrder            MapOrder
-	hideIfaceTypeName   bool
 	unquotedStrings     bool
-}
-
-// withoutIfaceTypeName suppresses the "(TypeName) " prefix on interface
-// values. Internal only: [Comparer] uses it so that ignoring
-// InterfaceValue.TypeName also covers interfaces reached through the
-// composite comparison path, which compares rendered output.
-func withoutIfaceTypeName() FormatOption {
-	return func(c *formatConfig) { c.hideIfaceTypeName = true }
 }
 
 // WithIndent sets the indentation string used for nested output. Default: "  ".
@@ -622,7 +613,7 @@ func (r *renderer) iface(v InterfaceValue, depth int) {
 		r.out.text(c.Nil, "nil")
 		return
 	}
-	if v.TypeName != "" && !r.cfg.hideIfaceTypeName {
+	if v.TypeName != "" {
 		r.out.text(c.OpaquePrefix, "("+escape.Name(v.TypeName)+")")
 		r.out.text(Style{}, " ")
 	}

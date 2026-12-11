@@ -6,12 +6,6 @@ import (
 	"unicode/utf8"
 )
 
-// withoutIfaceTypeName served the Format-text comparison of composites,
-// which Comparer no longer does. format.go belongs to another change in
-// flight; delete the option and formatConfig.hideIfaceTypeName there, then
-// this reference.
-var _ = withoutIfaceTypeName
-
 // TestFoldRuneRepresentsOrbits checks foldRune over every code point: it
 // maps each character to a member of its simple case-folding orbit, the
 // same member for the whole orbit, so folded comparison is exactly
