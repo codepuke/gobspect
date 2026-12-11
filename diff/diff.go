@@ -134,8 +134,7 @@ func newDiffer(opts []Option) differ {
 }
 
 // Diff computes the structural difference between a and b. It returns nil
-// when the two sides are equal under the comparer. A nil a or b means the
-// value is absent on that side: the result is [Added] or [Removed].
+// when the two sides are equal under the comparer.
 //
 // Values of different kinds, such as IntValue{1} and FloatValue{1}, differ
 // as a whole ([Changed]). So do two composites whose type labels differ: a
@@ -144,22 +143,32 @@ func newDiffer(opts []Option) differ {
 // comparer ignores interface type names, so do two values in different
 // chains of interface layers.
 //
-// Diff takes time proportional to the size of the values.
+// A Go nil Value, as a or b or anywhere inside them, counts as NilValue, as
+// it does for [gobspect.Unwrap] and the comparer: Diff(nil, NilValue{}) is
+// nil, and Diff(nil, v) is a [Changed] from NilValue{}. No delta holds a Go
+// nil Value. An absent value is not a nil one: [Added] and [Removed] report
+// struct fields, map entries, elements and stream positions that only one
+// side has.
+//
+// Diff matches struct fields and map entries by hashing, never pairwise,
+// so it runs in time close to linear in the size of the values: sorting a
+// map's changed entries into key order, and keys that are themselves maps,
+// add at most a logarithmic factor.
 func Diff(a, b gobspect.Value, opts ...Option) Delta {
-	switch {
-	case a == nil && b == nil:
-		return nil
-	case a == nil:
-		return Added{Value: b}
-	case b == nil:
-		return Removed{Value: a}
-	}
 	return newDiffer(opts).diff(a, b)
 }
 
-// diff computes the delta between two present values. A Go nil inside a
-// composite counts as NilValue, as it does for the comparer.
+// orNil returns v, or NilValue for a Go nil Value.
+func orNil(v gobspect.Value) gobspect.Value {
+	if v == nil {
+		return gobspect.NilValue{}
+	}
+	return v
+}
+
+// diff computes the delta between two present values.
 func (d differ) diff(a, b gobspect.Value) Delta {
+	a, b = orNil(a), orNil(b)
 	if !d.c.IgnoreInterfaceTypeName && !sameChain(a, b) {
 		return Changed{Before: a, After: b}
 	}
@@ -219,12 +228,7 @@ func sameChain(a, b gobspect.Value) bool {
 
 // concrete returns v with every interface layer removed, and a Go nil as
 // NilValue.
-func concrete(v gobspect.Value) gobspect.Value {
-	if v = gobspect.Unwrap(v); v == nil {
-		return gobspect.NilValue{}
-	}
-	return v
-}
+func concrete(v gobspect.Value) gobspect.Value { return orNil(gobspect.Unwrap(v)) }
 
 func (d differ) diffStruct(a, b gobspect.StructValue) Delta {
 	var out []FieldDelta
@@ -268,10 +272,10 @@ func (d differ) diffStruct(a, b gobspect.StructValue) Delta {
 			}
 			removed, added := d.unmatched(g.as, g.bs)
 			for _, v := range removed {
-				out = append(out, FieldDelta{Name: name, Delta: Removed{Value: v}})
+				out = append(out, FieldDelta{Name: name, Delta: Removed{Value: orNil(v)}})
 			}
 			for _, v := range added {
-				out = append(out, FieldDelta{Name: name, Delta: Added{Value: v}})
+				out = append(out, FieldDelta{Name: name, Delta: Added{Value: orNil(v)}})
 			}
 		}
 	}
@@ -372,7 +376,7 @@ func (d differ) diffMap(a, b gobspect.MapValue) Delta {
 	for _, g := range order {
 		if len(g.as) == 1 && len(g.bs) == 1 {
 			if delta := d.diff(g.as[0].Value, g.bs[0].Value); delta != nil {
-				out = append(out, MapEntryDelta{Key: g.as[0].Key, Delta: delta})
+				out = append(out, MapEntryDelta{Key: orNil(g.as[0].Key), Delta: delta})
 			}
 			continue
 		}
@@ -380,10 +384,10 @@ func (d differ) diffMap(a, b gobspect.MapValue) Delta {
 		// entries, which keeps each leftover's own key.
 		removed, added := d.unmatchedEntries(g.as, g.bs)
 		for _, e := range removed {
-			out = append(out, MapEntryDelta{Key: e.Key, Delta: Removed{Value: e.Value}})
+			out = append(out, MapEntryDelta{Key: orNil(e.Key), Delta: Removed{Value: orNil(e.Value)}})
 		}
 		for _, e := range added {
-			out = append(out, MapEntryDelta{Key: e.Key, Delta: Added{Value: e.Value}})
+			out = append(out, MapEntryDelta{Key: orNil(e.Key), Delta: Added{Value: orNil(e.Value)}})
 		}
 	}
 	if len(out) == 0 {
@@ -461,9 +465,9 @@ func (d differ) diffElems(a, b []gobspect.Value) []ElemDelta {
 		var delta Delta
 		switch {
 		case i >= len(a):
-			delta = Added{Value: b[i]}
+			delta = Added{Value: orNil(b[i])}
 		case i >= len(b):
-			delta = Removed{Value: a[i]}
+			delta = Removed{Value: orNil(a[i])}
 		default:
 			delta = d.diff(a[i], b[i])
 		}
@@ -526,9 +530,9 @@ func DiffSeq(a, b iter.Seq2[gobspect.Value, error], opts ...Option) iter.Seq2[El
 			case !okA && !okB:
 				return
 			case !okA:
-				delta = Added{Value: vb}
+				delta = Added{Value: orNil(vb)}
 			case !okB:
-				delta = Removed{Value: va}
+				delta = Removed{Value: orNil(va)}
 			default:
 				delta = d.diff(va, vb)
 			}

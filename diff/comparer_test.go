@@ -26,17 +26,13 @@ var allComparers = []gobspect.Comparer{
 }
 
 // TestDiffAgreesWithEqual checks the package contract over random values
-// built to hit the comparer's edges: for every comparer, Diff reports no
-// change exactly when the comparer says the values are equal.
+// built to hit the comparer's edges, Go nil Values among them: for every
+// comparer, Diff reports no change exactly when the comparer says the
+// values are equal.
 func TestDiffAgreesWithEqual(t *testing.T) {
 	t.Parallel()
 	for seed := range uint64(3) {
-		vals := valuegen.New(seed).Values(150)
-		for i, v := range vals {
-			if v == nil {
-				vals[i] = gobspect.NilValue{} // a nil argument means "absent" to Diff
-			}
-		}
+		vals := append(valuegen.New(seed).Values(150), nil, gobspect.NilValue{})
 		for _, c := range allComparers {
 			opt := diff.WithComparer(c)
 			for _, a := range vals {

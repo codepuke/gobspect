@@ -564,6 +564,33 @@ func TestDiff_Deep_Unchanged_Returns_Nil(t *testing.T) {
 		"deeply-equal tree must diff to nil, not an empty composite delta")
 }
 
+// TestDiffGoNilIsNilValue is the regression test for Diff(nil, NilValue{})
+// returning Added although Equal called the two equal: a Go nil Value
+// counts as NilValue everywhere, and no delta carries one.
+func TestDiffGoNilIsNilValue(t *testing.T) {
+	t.Parallel()
+	assert.Nil(t, diff.Diff(nil, gobspect.NilValue{}))
+	assert.Nil(t, diff.Diff(gobspect.NilValue{}, nil))
+	assert.Nil(t, diff.Diff(nil, nil))
+	assert.Equal(t, diff.Changed{Before: gobspect.NilValue{}, After: gobspect.IntValue{V: 1}},
+		diff.Diff(nil, gobspect.IntValue{V: 1}))
+	assert.Equal(t, diff.Changed{Before: gobspect.IntValue{V: 1}, After: gobspect.NilValue{}},
+		diff.Diff(gobspect.IntValue{V: 1}, nil))
+	iface := gobspect.InterfaceValue{TypeName: "T", Value: gobspect.IntValue{V: 1}}
+	assert.Equal(t, diff.Changed{Before: gobspect.NilValue{}, After: iface}, diff.Diff(nil, iface))
+
+	// Inside composites: an element, field or entry that is a Go nil on
+	// one side only is reported as NilValue.
+	assert.Equal(t, diff.SliceDelta{Elems: []diff.ElemDelta{{Index: 1, Delta: diff.Added{Value: gobspect.NilValue{}}}}},
+		diff.Diff(gobspect.SliceValue{Elems: []gobspect.Value{nil}}, gobspect.SliceValue{Elems: []gobspect.Value{nil, nil}}))
+	assert.Equal(t, diff.StreamDelta{Entries: []diff.ElemDelta{{Index: 0, Delta: diff.Removed{Value: gobspect.NilValue{}}}}},
+		diff.DiffStreams([]gobspect.Value{nil}, nil))
+	m := gobspect.MapValue{Entries: []gobspect.MapEntry{{Key: nil, Value: nil}}}
+	assert.Equal(t, diff.MapDelta{Entries: []diff.MapEntryDelta{{Key: gobspect.NilValue{}, Delta: diff.Removed{Value: gobspect.NilValue{}}}}},
+		diff.Diff(m, gobspect.MapValue{}))
+	assert.Nil(t, diff.Diff(m, gobspect.MapValue{Entries: []gobspect.MapEntry{{Key: gobspect.NilValue{}, Value: gobspect.NilValue{}}}}))
+}
+
 // TestDiff_NilValue_VsMissing_Vs_Scalar covers the nil/absent interactions
 // that surface as Removed/Added (not as a fake Changed{nil,nil}).
 func TestDiff_NilValue_VsMissing_Vs_Scalar(t *testing.T) {
