@@ -310,9 +310,9 @@ func TestToJSONIndent_Basic(t *testing.T) {
 	assert.Contains(t, s, `"Y"`)
 }
 
-// TestToJSON_OpaqueDecodedNonJSONSafe verifies normalizeOpaqueDecoded converts
-// a non-JSON-serializable Decoded value to its string representation.
-// A channel value cannot be marshaled by encoding/json and triggers the fallback.
+// TestToJSON_OpaqueDecodedNonJSONSafe verifies that a hand-built Decoded
+// value with no JSON form, such as a channel, is written as its fmt.Sprint
+// text, as decoding normalizes it.
 func TestToJSON_OpaqueDecodedNonJSONSafe(t *testing.T) {
 	// Use a registered decoder that returns a non-JSON-serializable value (channel).
 	ch := make(chan int)
