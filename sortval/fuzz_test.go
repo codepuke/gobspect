@@ -37,8 +37,10 @@ func gobFixtures(tb testing.TB) [][]byte {
 //
 // Sorting must be a permutation — losing or duplicating a row is a data-loss
 // bug that a panic check would never catch — and it must be deterministic,
-// since sort.SliceStable with an inconsistent comparator can otherwise produce
-// a different order on every run.
+// since a stable sort with an inconsistent comparator can otherwise produce
+// a different order on every run. And the result must be in order under
+// SortSpec.Compare, which resolves keys afresh, so keys resolved once per
+// row by SortMatches must agree with it.
 func FuzzSortval(f *testing.F) {
 	keyFlags := []string{
 		"Name",
@@ -53,6 +55,11 @@ func FuzzSortval(f *testing.F) {
 		":asc",
 		"Name:",
 		"Name:sideways",
+		".",
+		".:desc",
+		"Addr.Zip,Name",
+		"Items.*.Price",
+		"Tags[Name=a,b].N",
 	}
 
 	fixtures := gobFixtures(f)
@@ -113,6 +120,12 @@ func FuzzSortval(f *testing.F) {
 					for i := range sorted {
 						if gobspect.Format(sorted[i]) != gobspect.Format(again[i]) {
 							t.Fatalf("sort not deterministic at index %d (keys %q)", i, keysFlag)
+						}
+					}
+
+					for i := 1; i < len(sorted); i++ {
+						if spec.Compare(sorted[i-1], sorted[i]) > 0 {
+							t.Fatalf("result out of order at index %d (keys %q)", i, keysFlag)
 						}
 					}
 
