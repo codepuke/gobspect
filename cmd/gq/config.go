@@ -1,0 +1,435 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/codepuke/gobspect"
+	"github.com/codepuke/gobspect/gq"
+	"github.com/codepuke/gobspect/query"
+	"github.com/codepuke/gobspect/sortval"
+	"github.com/codepuke/gobspect/tabular"
+)
+
+// mode is the job a gq invocation performs. Exactly one is active.
+type mode int
+
+const (
+	modeValues    mode = iota // print query results (no mode flag)
+	modeDiff                  // -diff
+	modeSchema                // -schema
+	modeTypes                 // -types
+	modeStats                 // -stats
+	modeAggregate             // -count, -sum, -min, -max, -avg
+)
+
+// config is a parsed and validated gq command line.
+type config struct {
+	// Input.
+	file       string
+	readLimit  int64
+	skipErrors bool
+
+	// Mode selectors.
+	diffPath             string
+	schema, types, stats bool
+	count                bool
+	sum, min, max, avg   string
+
+	// Output.
+	format       string
+	schemaFormat string
+	raw          bool
+	compact      bool
+	noHeaders    bool
+	hetero       string
+	nonfinite    string
+	bytes        string
+	maxBytes     int
+	timeFormat   string
+	color        bool
+	noColor      bool
+
+	// Selection.
+	index      int
+	offset     int
+	limit      int
+	sort       string
+	sortDesc   bool
+	sortFold   bool
+	sortDrop   bool
+	nullOnMiss bool
+
+	// Derived by parseConfig.
+	set         map[string]bool // flags passed explicitly, "f" folded into "file"
+	query       string          // normalized query expression
+	path        query.Path
+	mode        mode
+	modeFlag    string // the flag that selected mode, e.g. "-sum"; "" for modeValues
+	heteroMode  tabular.HeterogeneousMode
+	bytesFormat gobspect.BytesFormat
+	sortSpec    sortval.SortSpec
+	aggOp       gq.AggregateOp
+	aggExpr     string     // the aggregation path as typed
+	aggPath     query.Path // parsed aggExpr; empty for -count
+}
+
+// formats lists the -format values, in the order the usage text names them.
+var formats = []string{"pretty", "json", "jsonl", "csv", "tsv"}
+
+// newFlagSet defines every gq flag, bound to c.
+func newFlagSet(c *config) *flag.FlagSet {
+	fs := flag.NewFlagSet("gq", flag.ContinueOnError)
+
+	fs.StringVar(&c.file, "file", "", "input file (default: stdin)")
+	fs.StringVar(&c.file, "f", "", "input file (shorthand for -file)")
+	fs.StringVar(&c.format, "format", "pretty", "output format: pretty, json, jsonl, csv, or tsv")
+	fs.BoolVar(&c.schema, "schema", false, "print type schema and exit")
+	fs.StringVar(&c.schemaFormat, "schema-format", "go", "schema output format: go or json")
+	fs.BoolVar(&c.types, "types", false, "print raw type definitions as JSON and exit")
+	fs.BoolVar(&c.stats, "stats", false, "print stream-level statistics and exit")
+	fs.IntVar(&c.index, "index", -1, "print only the Nth value (0-based); -1 = all")
+	fs.StringVar(&c.bytes, "bytes", "hex", "byte rendering: hex, base64, or literal")
+	fs.IntVar(&c.maxBytes, "max-bytes", 64, "truncation limit for byte slices (0 = no limit)")
+	fs.BoolVar(&c.color, "color", false, "force color output on")
+	fs.BoolVar(&c.noColor, "no-color", false, "force color output off")
+	fs.BoolVar(&c.raw, "r", false, "raw string: for string results, omit surrounding quotes")
+	fs.BoolVar(&c.compact, "compact", false, "compact JSON output (no indentation)")
+	fs.BoolVar(&c.nullOnMiss, "null-on-miss", false, "print null/nothing instead of exiting 1 when path not found")
+	fs.StringVar(&c.timeFormat, "time-format", "", "layout for time.Time values (default: RFC3339Nano)")
+	fs.BoolVar(&c.noHeaders, "no-headers", false, "suppress header row in csv/tsv output")
+	fs.StringVar(&c.hetero, "hetero", "first", "heterogeneous-type handling for csv/tsv: first, reject, union, or partition")
+	fs.IntVar(&c.limit, "limit", 0, "stop after N results (0 = no limit)")
+	fs.IntVar(&c.offset, "offset", 0, "skip the first N results")
+	fs.StringVar(&c.sort, "sort", "", "comma-separated column names to sort by (each may take a :asc or :desc suffix)")
+	fs.BoolVar(&c.sortDesc, "sort-desc", false, "default direction for sort keys without an explicit suffix")
+	fs.BoolVar(&c.sortFold, "sort-fold", false, "case-insensitive string comparison in sort")
+	fs.BoolVar(&c.sortDrop, "sort-drop-missing", false, "exclude rows missing all sort keys")
+	fs.BoolVar(&c.skipErrors, "skip-errors", false, "skip value messages that fail to decode and continue")
+	fs.StringVar(&c.diffPath, "diff", "", "path to another .gob file; emit a structural diff against the input, aligned by index")
+	fs.BoolVar(&c.count, "count", false, "after filtering, print the number of matches and exit")
+	fs.StringVar(&c.sum, "sum", "", "path to a numeric field to sum over the matches and exit")
+	fs.StringVar(&c.min, "min", "", "path to a numeric field to take the minimum over and exit")
+	fs.StringVar(&c.max, "max", "", "path to a numeric field to take the maximum over and exit")
+	fs.StringVar(&c.avg, "avg", "", "path to a numeric field to average over the matches and exit")
+	fs.StringVar(&c.nonfinite, "nonfinite", "strings", "JSON rendering of NaN/±Inf floats: strings or null")
+	fs.Int64Var(&c.readLimit, "read-limit", 0, "max decompressed bytes to read from the input (0 = no limit)")
+
+	return fs
+}
+
+// parseConfig parses and validates args. Usage problems come back as an
+// *exitError with code 2, already reported where flag parsing reports them;
+// -h/-help prints usage to stdout and comes back as a silent exit 0.
+func parseConfig(args []string, stdout, stderr io.Writer) (*config, error) {
+	c := &config{}
+	fs := newFlagSet(c)
+	fs.SetOutput(stderr)
+	// Usage is printed here rather than by the flag package, so that -h goes
+	// to stdout with exit 0 while parse errors go to stderr with exit 2.
+	fs.Usage = func() {}
+	usage := func(w io.Writer) {
+		fmt.Fprintln(w, "usage: gq [flags] [query]")
+		fmt.Fprintln(w, "")
+		fmt.Fprintln(w, "flags:")
+		fs.SetOutput(w)
+		fs.PrintDefaults()
+		fs.SetOutput(stderr)
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			usage(stdout)
+			return nil, &exitError{code: exitOK}
+		}
+		usage(stderr)
+		return nil, &exitError{code: exitUsage}
+	}
+
+	// Record which flags were set explicitly: conflict validation must not
+	// mistake a default value for a user choice.
+	c.set = map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { c.set[f.Name] = true })
+	if c.set["f"] {
+		c.set["file"] = true
+		delete(c.set, "f")
+	}
+
+	switch rest := fs.Args(); len(rest) {
+	case 0:
+	case 1:
+		c.query = rest[0]
+	default:
+		fmt.Fprintln(stderr, "gq: too many arguments")
+		usage(stderr)
+		return nil, &exitError{code: exitUsage}
+	}
+	c.query = query.NormalizeQuery(c.query)
+
+	if err := c.checkValues(); err != nil {
+		return nil, err
+	}
+	if err := c.selectMode(); err != nil {
+		return nil, err
+	}
+	if err := c.checkCombinations(); err != nil {
+		return nil, err
+	}
+	if err := c.parseExpressions(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// checkValues validates each flag's value on its own.
+func (c *config) checkValues() error {
+	var ok bool
+	if !slices.Contains(formats, c.format) {
+		return usageErrorf("unknown -format value %q; use pretty, json, jsonl, csv, or tsv", c.format)
+	}
+	if c.schemaFormat = strings.ToLower(c.schemaFormat); c.schemaFormat != "go" && c.schemaFormat != "json" {
+		return usageErrorf("unknown -schema-format value %q; use go or json", c.schemaFormat)
+	}
+	if c.heteroMode, ok = tabular.ParseHeterogeneousMode(c.hetero); !ok {
+		return usageErrorf("unknown -hetero value %q; use first, reject, union, or partition", c.hetero)
+	}
+	if c.bytesFormat, ok = gobspect.ParseBytesFormat(c.bytes); !ok {
+		return usageErrorf("unknown -bytes value %q; use hex, base64, or literal", c.bytes)
+	}
+	if c.nonfinite != "strings" && c.nonfinite != "null" {
+		return usageErrorf("unknown -nonfinite value %q; use strings or null", c.nonfinite)
+	}
+	switch {
+	case c.limit < 0:
+		return usageErrorf("-limit must be non-negative")
+	case c.offset < 0:
+		return usageErrorf("-offset must be non-negative")
+	case c.maxBytes < 0:
+		return usageErrorf("-max-bytes must be non-negative")
+	case c.index < -1:
+		return usageErrorf("-index must be non-negative (or -1 for all)")
+	case c.readLimit < 0:
+		return usageErrorf("-read-limit must be non-negative")
+	}
+	return nil
+}
+
+// selectMode derives the mode from the mode-selector flags, rejecting
+// combinations that select more than one.
+func (c *config) selectMode() error {
+	if c.set["color"] && c.set["no-color"] {
+		return usageErrorf("cannot use -color and -no-color together")
+	}
+
+	aggs := []struct {
+		flag string
+		op   gq.AggregateOp
+		expr string
+	}{
+		{"count", gq.OpCount, ""},
+		{"sum", gq.OpSum, c.sum},
+		{"min", gq.OpMin, c.min},
+		{"max", gq.OpMax, c.max},
+		{"avg", gq.OpAvg, c.avg},
+	}
+	var aggSet []string
+	for _, a := range aggs {
+		if c.set[a.flag] {
+			aggSet = append(aggSet, "-"+a.flag)
+			c.aggOp, c.aggExpr = a.op, a.expr
+		}
+	}
+	if len(aggSet) > 1 {
+		return usageErrorf("aggregation flags %s are mutually exclusive", strings.Join(aggSet, ", "))
+	}
+
+	var selected []string
+	for _, m := range []struct {
+		flag string
+		mode mode
+	}{
+		{"diff", modeDiff},
+		{"schema", modeSchema},
+		{"types", modeTypes},
+		{"stats", modeStats},
+	} {
+		if c.set[m.flag] {
+			selected = append(selected, "-"+m.flag)
+			c.mode, c.modeFlag = m.mode, "-"+m.flag
+		}
+	}
+	if len(aggSet) == 1 {
+		selected = append(selected, aggSet[0])
+		c.mode, c.modeFlag = modeAggregate, aggSet[0]
+	}
+	if len(selected) > 1 {
+		return usageErrorf("%s select conflicting modes; use one", strings.Join(selected, ", "))
+	}
+	return nil
+}
+
+// universalFlags have an effect in every mode: input selection, decode
+// behavior, color suppression, and the mode selectors themselves.
+var universalFlags = []string{
+	"file", "read-limit", "skip-errors", "color", "no-color",
+	"diff", "schema", "types", "stats", "count", "sum", "min", "max", "avg",
+}
+
+// flagScopes maps every other flag to the modes where it has an effect, and
+// within each mode to the output formats it affects there (nil: all of
+// them). The output format is -schema-format in schema mode and -format
+// elsewhere. A flag passed outside its scope is a usage error: gq never
+// silently ignores a flag.
+var flagScopes = map[string]map[mode][]string{
+	"format":            {modeValues: nil, modeDiff: nil, modeStats: nil},
+	"schema-format":     {modeSchema: nil},
+	"index":             {modeValues: nil},
+	"offset":            {modeValues: nil},
+	"limit":             {modeValues: nil},
+	"sort":              {modeValues: nil},
+	"sort-desc":         {modeValues: nil},
+	"sort-fold":         {modeValues: nil},
+	"sort-drop-missing": {modeValues: nil},
+	"null-on-miss":      {modeValues: nil},
+	"r":                 {modeValues: {"pretty"}},
+	"compact":           {modeValues: {"json"}},
+	"nonfinite":         {modeValues: {"json", "jsonl"}},
+	"no-headers":        {modeValues: nil},
+	"hetero":            {modeValues: nil},
+	"bytes":             {modeValues: nil},
+	"max-bytes":         {modeValues: nil},
+	"time-format":       {modeValues: nil, modeDiff: nil, modeAggregate: nil},
+}
+
+// flagNeeds lists flags that only have an effect alongside another choice,
+// with the phrase that names it in the error message.
+var flagNeeds = map[string]struct {
+	ok      func(c *config) bool
+	without string
+}{
+	"sort-desc":         {func(c *config) bool { return c.set["sort"] }, "-sort"},
+	"sort-fold":         {func(c *config) bool { return c.set["sort"] }, "-sort"},
+	"sort-drop-missing": {func(c *config) bool { return c.set["sort"] }, "-sort"},
+}
+
+// formatHints add an explanation to a flag/format mismatch message.
+var formatHints = map[[2]string]string{
+	{"compact", "jsonl"}: " (jsonl is always compact)",
+}
+
+// modeFormats restricts -format in the modes that accept it.
+var modeFormats = map[mode][]string{
+	modeValues: formats,
+	modeDiff:   {"pretty", "json", "jsonl"},
+	modeStats:  {"pretty", "json"},
+}
+
+// outputFormat is the format that format-scoped flags are checked against.
+func (c *config) outputFormat() string {
+	if c.mode == modeSchema {
+		return c.schemaFormat
+	}
+	return c.format
+}
+
+// formatFlagName names the flag that sets outputFormat, for messages.
+func (c *config) formatFlagName() string {
+	if c.mode == modeSchema {
+		return "-schema-format"
+	}
+	return "-format"
+}
+
+// checkCombinations rejects flags that would have no effect in the selected
+// mode and output format, using the flagScopes and flagNeeds tables.
+func (c *config) checkCombinations() error {
+	for _, name := range allFlagNames {
+		if !c.set[name] || slices.Contains(universalFlags, name) {
+			continue
+		}
+		scope := flagScopes[name]
+		formatsInScope, ok := scope[c.mode]
+		if !ok {
+			if modes := slices.Collect(maps.Keys(scope)); c.mode == modeValues && len(modes) == 1 {
+				// A flag that belongs to one special mode, like -schema-format.
+				return usageErrorf("-%s has no effect without %s", name, modeName(modes[0]))
+			}
+			return usageErrorf("-%s has no effect with %s", name, c.modeFlag)
+		}
+		if formatsInScope != nil && !slices.Contains(formatsInScope, c.outputFormat()) {
+			return usageErrorf("-%s has no effect with %s %s%s",
+				name, c.formatFlagName(), c.outputFormat(), formatHints[[2]string{name, c.outputFormat()}])
+		}
+		if need, ok := flagNeeds[name]; ok && !need.ok(c) {
+			return usageErrorf("-%s has no effect without %s", name, need.without)
+		}
+	}
+
+	if c.query != "" && c.mode != modeValues && c.mode != modeAggregate {
+		return usageErrorf("query expression has no effect with %s", c.modeFlag)
+	}
+	if allowed, ok := modeFormats[c.mode]; ok && c.mode != modeValues && !slices.Contains(allowed, c.format) {
+		return usageErrorf("-format %s is not supported with %s; use %s", c.format, c.modeFlag, orList(allowed))
+	}
+	return nil
+}
+
+// modeName returns the flag that selects m, for messages.
+func modeName(m mode) string {
+	switch m {
+	case modeDiff:
+		return "-diff"
+	case modeSchema:
+		return "-schema"
+	case modeTypes:
+		return "-types"
+	case modeStats:
+		return "-stats"
+	case modeAggregate:
+		return "an aggregation flag"
+	default:
+		return "a mode flag"
+	}
+}
+
+// orList renders items as "a, b, or c".
+func orList(items []string) string {
+	if len(items) < 3 {
+		return strings.Join(items, " or ")
+	}
+	return strings.Join(items[:len(items)-1], ", ") + ", or " + items[len(items)-1]
+}
+
+// parseExpressions parses the query, sort, and aggregation expressions.
+func (c *config) parseExpressions() error {
+	var err error
+	if c.path, err = query.Parse(c.query); err != nil {
+		return usageErrorf("invalid query expression %q: %v", c.query, err)
+	}
+	if c.sort != "" {
+		if c.sortSpec, err = sortval.ParseSortSpec(c.sort, c.sortDesc, c.sortFold, c.sortDrop); err != nil {
+			return usageErrorf("%v", err)
+		}
+	}
+	if c.aggExpr != "" {
+		if c.aggPath, err = query.Parse(query.NormalizeQuery(c.aggExpr)); err != nil {
+			return usageErrorf("invalid aggregation path %q: %v", c.aggExpr, err)
+		}
+	}
+	return nil
+}
+
+// allFlagNames lists every gq flag in a stable order, for deterministic
+// validation messages. The shorthand "f" is folded into "file".
+var allFlagNames = []string{
+	"file", "format", "schema", "schema-format", "types", "stats", "index",
+	"bytes", "max-bytes", "color", "no-color", "r", "compact", "null-on-miss",
+	"time-format", "no-headers", "hetero", "limit", "offset", "sort",
+	"sort-desc", "sort-fold", "sort-drop-missing", "skip-errors", "diff",
+	"count", "sum", "min", "max", "avg", "nonfinite", "read-limit",
+}

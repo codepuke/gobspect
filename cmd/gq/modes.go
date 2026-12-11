@@ -1,0 +1,276 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+
+	"github.com/codepuke/gobspect"
+	"github.com/codepuke/gobspect/decompress"
+	"github.com/codepuke/gobspect/diff"
+	"github.com/codepuke/gobspect/gq"
+	"github.com/codepuke/gobspect/tabular"
+)
+
+// execute opens the input and runs the selected mode, writing to out. color
+// reports whether color output is on.
+func execute(c *config, stdin io.Reader, out *bufio.Writer, color bool) error {
+	in, closeIn, err := c.open(c.file, stdin)
+	if err != nil {
+		return err
+	}
+	defer closeIn()
+
+	ins := c.inspector()
+	switch c.mode {
+	case modeDiff:
+		return runDiff(c, ins, in, out, color)
+	case modeSchema:
+		return runSchema(c, ins.Stream(in), out, color)
+	case modeTypes:
+		return runTypes(ins.Stream(in), out)
+	case modeStats:
+		return runStats(c, ins.Stream(in), out)
+	case modeAggregate:
+		return runAggregate(c, ins.Stream(in), out)
+	default:
+		return runValues(c, ins.Stream(in), out, color)
+	}
+}
+
+// open opens path, or stdin when path is empty, behind transparent
+// decompression. The returned func releases both.
+func (c *config) open(path string, stdin io.Reader) (io.Reader, func(), error) {
+	opts := zipOptions(c.readLimit)
+	if path == "" {
+		r, err := decompress.Reader(stdin, opts...)
+		if err != nil {
+			return nil, nil, err
+		}
+		return r, func() { r.Close() }, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	r, err := decompress.Reader(f, opts...)
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return r, func() { r.Close(); f.Close() }, nil
+}
+
+// zipSlack is the headroom -read-limit grants a buffered zip archive over
+// the decompressed byte budget, for the archive's own headers and directory.
+const zipSlack = 1 << 20
+
+// zipOptions returns the decompress options for a -read-limit value. A zip
+// archive that must be buffered (one arriving on a pipe) may not exceed the
+// read limit plus zipSlack; with no read limit, decompress's own default cap
+// applies.
+func zipOptions(readLimit int64) []decompress.Option {
+	if readLimit <= 0 {
+		return nil
+	}
+	return []decompress.Option{decompress.WithMaxZipSize(readLimit + zipSlack)}
+}
+
+// inspector builds the decoder from the decode flags.
+func (c *config) inspector() *gobspect.Inspector {
+	var opts []gobspect.Option
+	if c.timeFormat != "" {
+		opts = append(opts, gobspect.WithTimeFormat(c.timeFormat))
+	}
+	if c.skipErrors {
+		opts = append(opts, gobspect.WithSkipCorruptValues(true))
+	}
+	if c.readLimit > 0 {
+		opts = append(opts, gobspect.WithReadLimit(c.readLimit))
+	}
+	return gobspect.New(opts...)
+}
+
+// runValues prints the query results: the default mode.
+func runValues(c *config, stream *gobspect.Stream, out *bufio.Writer, color bool) error {
+	pipeline := gq.Pipeline{
+		Path:   c.path,
+		Index:  c.index,
+		Offset: c.offset,
+		Limit:  c.limit,
+		Sort:   c.sortSpec,
+	}
+
+	var matched bool
+	var err error
+	if c.isTabular() {
+		dialect := tabular.CSV
+		if c.format == "tsv" {
+			dialect = tabular.TSV
+		}
+		tp := tabular.NewPrinter(out,
+			tabular.WithFormat(dialect),
+			tabular.WithNoHeaders(c.noHeaders),
+			tabular.WithStream(stream),
+			tabular.WithBytesFormat(c.bytesFormat),
+			tabular.WithMaxBytes(c.maxBytes),
+			tabular.WithHeterogeneousMode(c.heteroMode),
+		)
+		matched, err = pipeline.RunTabular(stream, tp)
+		// Flush even after an error: union mode holds its rows until now,
+		// and rows written before a decode error stand.
+		err = errors.Join(err, tp.Flush())
+	} else {
+		format, _ := gq.ParseFormat(c.format) // validated by parseConfig
+		var jsonOpts []gobspect.JSONOption
+		if c.nonfinite == "null" {
+			jsonOpts = append(jsonOpts, gobspect.WithNonFiniteAsNull(true))
+		}
+		matched, err = pipeline.RunRender(stream, out, gq.RenderOptions{
+			Format:  format,
+			Raw:     c.raw,
+			Compact: c.compact,
+			Color:   color,
+			FormatOptions: []gobspect.FormatOption{
+				gobspect.WithBytesFormat(c.bytesFormat),
+				gobspect.WithMaxBytes(c.maxBytes),
+			},
+			JSONOptions: jsonOpts,
+		})
+	}
+	if err != nil {
+		return err
+	}
+
+	if c.query != "" && !matched {
+		if c.nullOnMiss {
+			_, err := fmt.Fprintln(out, "null")
+			return err
+		}
+		return &exitError{code: exitFailure, err: fmt.Errorf("path %q not found", c.query)}
+	}
+	return nil
+}
+
+// isTabular reports whether values are written by the tabular printer.
+func (c *config) isTabular() bool { return c.format == "csv" || c.format == "tsv" }
+
+// runAggregate reduces the query matches to one number and prints it.
+func runAggregate(c *config, stream *gobspect.Stream, out *bufio.Writer) error {
+	matches := gq.Pipeline{Path: c.path, Index: gq.IndexAll}.Results(stream)
+	res, err := gq.Aggregate(matches, c.aggOp, c.aggPath)
+	if err != nil {
+		if errors.Is(err, gq.ErrNonNumeric) {
+			return usageErrorf("%s %q: %v", c.modeFlag, c.aggExpr, err)
+		}
+		return err
+	}
+	_, err = fmt.Fprintln(out, res.String())
+	return err
+}
+
+// runSchema prints the type schema.
+func runSchema(c *config, stream *gobspect.Stream, out *bufio.Writer, color bool) error {
+	schema, err := stream.Schema()
+	if err != nil {
+		return err
+	}
+	if c.schemaFormat == "json" {
+		doc, err := schema.JSONIndent("", "  ")
+		if err != nil {
+			return fmt.Errorf("marshaling schema: %w", err)
+		}
+		return writeLine(out, doc)
+	}
+	var opts []gobspect.SchemaFormatOption
+	if color {
+		opts = append(opts, gobspect.SchemaWithColor(gobspect.ANSIColorScheme))
+	}
+	return writeLine(out, []byte(schema.Format(opts...)))
+}
+
+// runTypes prints the raw type definitions as JSON.
+func runTypes(stream *gobspect.Stream, out *bufio.Writer) error {
+	if _, err := stream.Collect(); err != nil {
+		return err
+	}
+	doc, err := json.MarshalIndent(stream.Types(), "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshaling types: %w", err)
+	}
+	return writeLine(out, doc)
+}
+
+// runStats prints stream-level statistics.
+func runStats(c *config, stream *gobspect.Stream, out *bufio.Writer) error {
+	stats, err := stream.Stats()
+	if err != nil {
+		return err
+	}
+	if c.format == "json" {
+		doc, err := stats.JSONIndent("", "  ")
+		if err != nil {
+			return fmt.Errorf("marshaling stats: %w", err)
+		}
+		return writeLine(out, doc)
+	}
+	return stats.Format(out)
+}
+
+// runDiff compares the input with the -diff file and prints the delta.
+func runDiff(c *config, ins *gobspect.Inspector, in io.Reader, out *bufio.Writer, color bool) error {
+	other, closeOther, err := c.open(c.diffPath, nil)
+	if err != nil {
+		return fmt.Errorf("opening diff target: %w", err)
+	}
+	defer closeOther()
+
+	leftVals, err := ins.Stream(in).Collect()
+	if err != nil {
+		return fmt.Errorf("decoding input: %w", err)
+	}
+	rightVals, err := ins.Stream(other).Collect()
+	if err != nil {
+		return fmt.Errorf("decoding diff target: %w", err)
+	}
+	sd := diff.DiffStreams(leftVals, rightVals)
+
+	if c.format == "json" || c.format == "jsonl" {
+		doc, err := diff.StreamToJSONIndent(sd, "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshaling diff: %w", err)
+		}
+		if err := writeLine(out, doc); err != nil {
+			return err
+		}
+	} else {
+		var opts []diff.FormatOption
+		if color {
+			opts = append(opts, diff.WithColor(diff.ANSIColorScheme))
+		}
+		text := diff.FormatStream(sd, opts...)
+		if text == "" {
+			// Still emit a visible marker so callers can tell "no change"
+			// from "program didn't run".
+			text = "(no differences)\n"
+		}
+		if _, err := out.WriteString(text); err != nil {
+			return err
+		}
+	}
+	if diff.StreamHasChanges(sd) {
+		return &exitError{code: exitFailure} // diff-style: changes found
+	}
+	return nil
+}
+
+// writeLine writes b followed by a newline.
+func writeLine(w *bufio.Writer, b []byte) error {
+	if _, err := w.Write(b); err != nil {
+		return err
+	}
+	return w.WriteByte('\n')
+}

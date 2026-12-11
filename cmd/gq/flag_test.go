@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/gob"
+	"errors"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"syscall"
@@ -259,20 +261,21 @@ func TestPrintValue_ColorProducesANSI(t *testing.T) {
 
 // — Pipe error tests —————————————————————————————————————————————————————————
 
-// errorWriter is an io.Writer that returns an error after writing n bytes.
+// errorWriter is an io.Writer that accepts limit bytes, then fails with err,
+// the way a pipe fails once its reader has gone.
 type errorWriter struct {
-	limit int
-	n     int
-	err   error
+	limit  int
+	n      int
+	err    error
+	writes int
 }
 
 func (ew *errorWriter) Write(p []byte) (int, error) {
-	if ew.n >= ew.limit {
-		return 0, ew.err
-	}
+	ew.writes++
 	remaining := ew.limit - ew.n
 	if len(p) > remaining {
-		p = p[:remaining]
+		ew.n += remaining
+		return remaining, ew.err
 	}
 	ew.n += len(p)
 	return len(p), nil
@@ -326,36 +329,101 @@ func TestRun_OtherWriteError(t *testing.T) {
 	assert.NotEmpty(t, stderr.String(), "non-EPIPE error should produce stderr message")
 }
 
-// TestRun_AllPathSeqEarlyTermination verifies that when stdout errors, the
-// AllPathSeq loop stops early — i.e. we do not process more results than needed.
-func TestRun_AllPathSeqEarlyTermination(t *testing.T) {
-	type item struct{ Value string }
-	type container struct{ Items []item }
-
-	// Encode a container with many items so a wildcard query yields many results.
-	items := make([]item, 50)
-	for i := range items {
-		items[i] = item{Value: "x"}
+// TestRun_WriteErrorsSetExitCode verifies that every output path reports a
+// failed stdout write exactly once and exits 1, while a broken pipe exits 0
+// silently. -count and csv/tsv used to exit 0 on a write error, and a full
+// csv run printed the error twice.
+func TestRun_WriteErrorsSetExitCode(t *testing.T) {
+	type rec struct {
+		Name  string
+		Score int
 	}
-	c := container{Items: items}
+	diskFull := errors.New("disk full")
 
-	var buf bytes.Buffer
-	enc := gob.NewEncoder(&buf)
-	require.NoError(t, enc.Encode(c))
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "pretty", args: nil},
+		{name: "json", args: []string{"-format", "json"}},
+		{name: "jsonl", args: []string{"-format", "jsonl"}},
+		{name: "csv", args: []string{"-format", "csv"}},
+		{name: "tsv", args: []string{"-format", "tsv"}},
+		{name: "csv union", args: []string{"-format", "csv", "-hetero", "union"}},
+		{name: "count", args: []string{"-count"}},
+		{name: "sum", args: []string{"-sum", "Score"}},
+		{name: "min", args: []string{"-min", "Score"}},
+		{name: "max", args: []string{"-max", "Score"}},
+		{name: "avg", args: []string{"-avg", "Score"}},
+		{name: "schema", args: []string{"-schema"}},
+		{name: "types", args: []string{"-types"}},
+		{name: "stats", args: []string{"-stats"}},
+		{name: "null on miss", args: []string{"-null-on-miss", ".Missing"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := gobEncodeValues(t, rec{Name: "a", Score: 1}, rec{Name: "b", Score: 2})
+			var stderr bytes.Buffer
+			exitCode := run(tt.args, raw, &errorWriter{err: diskFull}, &stderr)
+			assert.Equal(t, 1, exitCode)
+			assert.Equal(t, "gq: disk full\n", stderr.String(), "reported exactly once")
+		})
+		t.Run(tt.name+" broken pipe", func(t *testing.T) {
+			raw := gobEncodeValues(t, rec{Name: "a", Score: 1}, rec{Name: "b", Score: 2})
+			var stderr bytes.Buffer
+			exitCode := run(tt.args, raw, &errorWriter{err: syscall.EPIPE}, &stderr)
+			assert.Equal(t, 0, exitCode)
+			assert.Empty(t, stderr.String())
+		})
+	}
+}
 
-	// Writer that errors after writing a small number of bytes.
+// TestRun_OutputIsBuffered verifies pretty output reaches stdout in a few
+// large writes rather than one or more writes per value.
+func TestRun_OutputIsBuffered(t *testing.T) {
+	type rec struct{ Name string }
+	raw := gobStream(t, rec{Name: "hello"}, 5000)
+	w := &errorWriter{limit: math.MaxInt}
+
+	var stderr bytes.Buffer
+	exitCode := run(nil, raw, w, &stderr)
+
+	require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
+	assert.Greater(t, w.n, 5000*10, "all values written")
+	assert.LessOrEqual(t, w.writes, w.n/(32<<10)+1, "output must be written in large chunks")
+}
+
+// TestRun_EarlyTerminationOnBrokenPipe verifies that once stdout fails, gq
+// stops decoding instead of draining the rest of the input.
+func TestRun_EarlyTerminationOnBrokenPipe(t *testing.T) {
+	type item struct{ Value string }
+
+	// Many top-level values, so the input is read lazily as output is
+	// produced, and far more output than one buffer flush.
+	raw := gobStream(t, item{Value: strings.Repeat("x", 100)}, 20000).(*bytes.Buffer).Bytes()
+	in := &countingReader{r: bytes.NewReader(raw)}
 	brokenPipe := &errorWriter{limit: 10, err: syscall.EPIPE}
 
 	var stderr bytes.Buffer
-	exitCode := run([]string{".Items.*"}, &buf, brokenPipe, &stderr)
+	exitCode := run(nil, in, brokenPipe, &stderr)
 
 	// EPIPE: should exit 0 silently.
 	assert.Equal(t, 0, exitCode)
 	assert.Empty(t, stderr.String())
+	assert.Equal(t, 1, brokenPipe.writes, "no write after the first failure")
+	assert.Less(t, in.n, len(raw)/2, "decoding must stop soon after the pipe breaks")
+}
 
-	// The writer should not have received all 50 items worth of output
-	// (each item formats to more than 10 bytes total), confirming early exit.
-	assert.LessOrEqual(t, brokenPipe.n, 10)
+// countingReader counts the bytes read through it.
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
 }
 
 // gobEncodeToFile encodes v as gob into a temp file and returns the file path.
