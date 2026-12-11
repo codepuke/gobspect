@@ -170,6 +170,15 @@ no deprecated aliases.
   and so do self-referential or very long anonymous types. `query.SchemaAt`
   results change to match. *Migration:* update golden files and anything that
   parses schema text.
+- **`Format` sorts map entries by a 256-byte prefix.** Old: entries sorted by
+  their whole rendered key, ties broken by `CanonicalKey` bytes. New: by the
+  first 256 bytes of each key's plain rendering, made unindented (as at the
+  top level), and keys that render alike that far by a structural order that
+  tells apart exactly what `CanonicalKey` does, then the same for their
+  values. Output is unchanged wherever keys differ in their first 256 bytes;
+  only entries whose keys render alike that far (NaN keys, repeated keys,
+  keys equal up to the `WithMaxBytes` cut or past 256 bytes) can move.
+  *Migration:* regenerate golden files that pin the order of such entries.
 
 #### Comparison, diff and sorting
 
@@ -226,6 +235,20 @@ no deprecated aliases.
   ends in `:desc` needs an explicit direction after it (`Labels.x:desc:asc`).
   *Migration:* none unless a key relied on an unknown direction being an
   error.
+- **Maps with composite or tied keys order by key, then value.** Old:
+  `Compare` put the entries of a map with composite keys (structs, maps,
+  slices, arrays) in the byte order of their `Comparer.Key`s, and entries
+  whose keys tie (NaN keys, keys equal under `Fold`, repeated keys) in the
+  byte order of their values' `Key`s, in which -1 sorts after 5. New: entries
+  are taken in key order and tied keys in value order, both by `Compare`,
+  which is what the docs always said. `Compare`, `sortval` and `diff`'s map
+  delta order change for such maps only. *Migration:* none needed; results
+  that depended on the old order were unspecified.
+- **`Comparer.Key` and `CanonicalKey` encode differently.** A map's entries,
+  and a struct's fields under `Key`, are now written in the order above
+  instead of in the byte order of their encodings. Both keys are still
+  opaque, injective and stable within a build. *Migration:* do not compare
+  keys persisted by an earlier version with new ones.
 
 #### Query
 
@@ -388,8 +411,8 @@ no deprecated aliases.
   `Format`, now shared by `tabular`, `diff` and `gq`.
 - **`CanonicalKey(v) string`**, an injective binary key for structural
   identity: names byte for byte, floats by bit pattern, payloads untruncated,
-  map entries in any order; stream type IDs and `OpaqueValue.Decoded`
-  excluded. `Format` uses it to order map entries whose keys render alike.
+  map entries in any order; stream type IDs, and what a decoder made of `Raw`
+  (`Decoded`, `DecodedBy`, `Guessed`, `DecodeErr`), excluded.
 - **`WithUnquotedStrings(bool)`** writes strings and decoded opaque text bare
   and unescaped, for writers that escape cells themselves.
 - **`ToJSONTo(w, v, opts...)`** streams JSON to an `io.Writer`, and
@@ -400,8 +423,8 @@ no deprecated aliases.
 #### Comparison, diff and sorting
 
 - **`Comparer.Key(v) string`**, a comparer-aware canonical key, equal for two
-  values exactly when `Comparer.Equal` holds, for hashing and matching in
-  linear time.
+  values exactly when `Comparer.Equal` holds, for hashing and matching, in
+  time close to linear in the size of the value.
 - **`diff.Option` and `diff.WithComparer(gobspect.Comparer)`.** `Diff` and
   `DiffStreams` take `...Option`, and the comparer's `IgnoreInterfaceTypeName`
   and `Fold` apply at every depth.
@@ -515,9 +538,10 @@ no deprecated aliases.
 
 #### Formatting and JSON
 
-- **`Format` and `FormatTo` render in one streaming pass**, in time and memory
-  linear in the output. A 4000-deep linked list went from 30 s and 220 GB
-  allocated to 0.3 s.
+- **`Format` and `FormatTo` render in one streaming pass**, in time linear in
+  the output (sorting large maps adds a logarithmic factor) and memory that
+  grows with the value, not the output. A 4000-deep linked list went from 30 s
+  and 220 GB allocated to 0.3 s.
 - **Names and text from the stream are escaped when printed.** Struct type and
   field names, collection type labels, interface and opaque type prefixes,
   opaque decoded strings, schema names, `Stats.Format` names, `diff.Format`
@@ -695,6 +719,15 @@ no deprecated aliases.
   and an invalid-UTF-8 string `decoded` gets `decodedEncoding: "base64"`, so a
   decoded string that merely looks like base64 is never ambiguous.
 - **A NaN or infinite opaque `decoded` ignored `WithNonFiniteAsNull`.**
+- **`Format` was cubic in depth on map keys** that render on several lines,
+  and on keys that render alike. Every key was rendered whole into a string
+  to sort by and copied again by every enclosing key, and ties were broken
+  with `CanonicalKey` of whole subtrees. A 19.7 KB `map[*Node]int` chain 2000
+  deep took 31 s, allocated 99 GB and wrote 40 MB; it now takes 12 ms and 4
+  MB, and a key up to 256 bytes is rendered exactly once.
+- **Inline-fit probes built indentation they never wrote**: a probe that
+  stopped at a line break still closed every collection it was in, and grew
+  its own indentation cache to the full depth each time.
 
 #### Comparison, diff and sorting
 
@@ -722,6 +755,14 @@ no deprecated aliases.
   `nameEncoding` marker, the convention of the root `ToJSON`.
 - **`ParseSortSpec` failed on `[A=x"y],B`**: its scanner toggled quoting at
   every `"`, even inside an unquoted pattern.
+- **Comparison, keys and diff were superlinear in nesting depth** on maps
+  whose keys tie or are composite. Comparing two maps sorted both entry
+  lists, breaking ties with `Comparer.Key` of whole subtrees, and `Key`
+  copied every member's encoding into its parent at each level. A 30 KB
+  stream of NaN-keyed maps 500 deep took 2.8 s in `CompareValues` (22 s at
+  1000); `Equal`, `Key`, `CanonicalKey` and `diff.Diff` were quadratic.
+  Each call now canonicalizes every struct and map once, so all of them are
+  close to linear: depth 1000 compares in about 1 ms.
 
 #### Query
 
