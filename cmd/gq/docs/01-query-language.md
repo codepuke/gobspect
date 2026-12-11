@@ -128,7 +128,7 @@ gq -f data.gob '.Orders[Discount!!]'
 | `"v[0-9]*"` | `v`, a digit, then anything; `[^0-9]` negates the class |
 | `"\*"` | a literal `*`: `\` makes the next character literal |
 
-Unlike shell globs, `*` crosses `/`, so `[Path=/var/*]` matches `/var/log/app.log` as well as `/var/run`. `?` counts one character, not one byte, so `é` is one. An unquoted pattern ends at the first `]`, so a pattern with a character class must be in double quotes; inside a class, escape a literal `-` or `]` with `\`. A malformed pattern (an unclosed or empty class, a reversed range like `[z-a]`, a trailing `\`) is a query syntax error (exit 2), not a pattern that silently never matches.
+Unlike shell globs, `*` crosses `/`, so `[Path=/var/*]` matches `/var/log/app.log` as well as `/var/run`. `?` counts one character, not one byte, so `é` is one; in a string that is not valid UTF-8, each invalid byte is one character and matches only the same byte, never `U+FFFD`. An unquoted pattern ends at the first `]`, so a pattern with a character class must be in double quotes; inside a class, escape a literal `-` or `]` with `\`. A malformed pattern (an unclosed or empty class, a reversed range like `[z-a]`, a trailing `\`) is a query syntax error (exit 2), not a pattern that silently never matches.
 
 ```sh
 gq -f data.gob '.Orders[Status=active]'      # exact match
@@ -157,7 +157,7 @@ gq -f data.gob '.Items[Price>=0.5]'
 gq -f data.gob '.Flags[Enabled==true]'
 ```
 
-Bool literals are case-insensitive (`true`, `True`, `TRUE`); any other word after `==` on a bool is a query syntax error (exit 2). Integer comparisons are exact across the full 64-bit signed and unsigned ranges; floating-point comparison is used only when the field is a float or the literal has float syntax (a `.` or an exponent).
+Bool literals are case-insensitive (`true`, `True`, `TRUE`); any other word after `==` on a bool is a query syntax error (exit 2). A literal written as an integer is compared exactly, against integer and float fields alike and beyond the 64-bit ranges too, so a float holding exactly 2^64 matches `==18446744073709551616` but not `==18446744073709551617`. A literal with float syntax (a `.` or an exponent) is rounded to `float64` first.
 
 > **Gotcha: gob does not send zero values.** gob omits a struct field holding `false`, `0`, or `""`, so on struct records `[Enabled==false]` and `[Count==0]` never match anything: the field is not there to compare. Use the absence filter instead, `[Enabled!!]` or `[Count!!]`. Map records keep every entry, so on them `==false` and `==0` work as written.
 

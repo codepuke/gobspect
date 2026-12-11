@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -72,9 +73,10 @@ type numLit struct {
 	iOK bool
 	u   uint64 // litInt, when uOK
 	uOK bool
-	neg bool    // litBigInt: below the int64 range rather than above uint64
-	f   float64 // litInt, litBigInt, litFloat: nearest float64 (±Inf beyond range)
-	b   bool    // litBool
+	neg bool     // litBigInt: below the int64 range rather than above uint64
+	big *big.Int // litBigInt: the exact value
+	f   float64  // litFloat: nearest float64 (±Inf beyond range)
+	b   bool     // litBool
 }
 
 // parseNumLit parses the literal of a comparison filter. Integer syntax (an
@@ -84,7 +86,6 @@ type numLit struct {
 func parseNumLit(src string, op cmpOp) (numLit, error) {
 	lit := numLit{src: src}
 	if isIntegerSyntax(src) {
-		lit.f = parseFloatSaturating(src)
 		if i, err := strconv.ParseInt(src, 10, 64); err == nil {
 			lit.i, lit.iOK = i, true
 		}
@@ -97,6 +98,7 @@ func parseNumLit(src string, op cmpOp) (numLit, error) {
 		if !lit.iOK && !lit.uOK {
 			lit.kind = litBigInt
 			lit.neg = src[0] == '-'
+			lit.big, _ = new(big.Int).SetString(src, 10) // integer syntax always parses
 		}
 		return lit, nil
 	}
@@ -148,18 +150,11 @@ func isDigits(s string) bool {
 	return true
 }
 
-// parseFloatSaturating parses a string already known to be valid number
-// syntax, mapping out-of-range values to ±Inf.
-func parseFloatSaturating(s string) float64 {
-	f, _ := strconv.ParseFloat(s, 64) // ErrRange still yields ±Inf
-	return f
-}
-
 // compare compares v against the literal: c < 0 when v is less, 0 when
 // equal, > 0 when greater. ok is false when the two are not comparable (a
 // non-numeric value, a NaN on either side, or a bool against a number).
-// Integer fields compare exactly against every literal; float fields compare
-// as float64.
+// Integer fields compare exactly against every literal, and float fields
+// against integer literals; a float literal is rounded to float64 first.
 func (lit numLit) compare(v gobspect.Value) (c int, ok bool) {
 	switch n := v.(type) {
 	case gobspect.BoolValue:
@@ -204,7 +199,9 @@ func (lit numLit) compare(v gobspect.Value) (c int, ok bool) {
 				return -cmpIntFloat(lit.i, n.V), true
 			}
 			return -cmpUintFloat(lit.u, n.V), true
-		case litBigInt, litFloat:
+		case litBigInt:
+			return cmpFloatBig(n.V, lit.big), true
+		case litFloat:
 			return cmpOrdered(n.V, lit.f), true
 		}
 	}
@@ -259,4 +256,14 @@ func cmpUintFloat(x uint64, f float64) int {
 		return c
 	}
 	return cmpOrdered(0, f-t)
+}
+
+// cmpFloatBig compares a non-NaN float64 with an integer exactly. Both
+// convert to big.Float without rounding: SetFloat64 keeps all 53 bits, and
+// SetInt widens a zero-precision Float to the integer's length.
+func cmpFloatBig(f float64, n *big.Int) int {
+	if math.IsInf(f, 0) {
+		return int(math.Copysign(1, f))
+	}
+	return new(big.Float).SetFloat64(f).Cmp(new(big.Float).SetInt(n))
 }

@@ -204,11 +204,11 @@ Bool literals are case-insensitive: `true`, `True`, `TRUE` all match `BoolValue{
 
 How a literal compares depends on how it is written:
 
-- **Integer syntax** — an optional sign and decimal digits (`42`, `+5`, `-0`, `18446744073709551615`) — compares **exactly** against integer fields across the full `int64`/`uint64` range, including literals beyond both ranges (every integer field is below `99999999999999999999`).
+- **Integer syntax** — an optional sign and decimal digits (`42`, `+5`, `-0`, `18446744073709551615`) — compares **exactly** against every numeric field, including literals beyond both the `int64` and `uint64` ranges: every integer field is below `99999999999999999999`, and a float field holding exactly 2^64 equals `18446744073709551616` but not `18446744073709551617`.
 - **Anything else** `strconv.ParseFloat` accepts — decimals, exponents, hex floats, `Inf` (`1.5`, `1e3`, `0x1p4`, `-Inf`) — is rounded to `float64` once, then compared exactly against integer fields (the integer is never rounded). A literal beyond the `float64` range saturates to `±Inf`, so `[N<1e400]` matches every finite number.
 - **`NaN`** never compares true, under every operator.
 
-`FloatValue` fields compare as `float64`; a `NaN` field never matches.
+A `FloatValue` field compares exactly against an integer literal and as `float64` against any other; a `NaN` field never matches.
 
 ```go
 query.All(root, "Items[Count==5]")

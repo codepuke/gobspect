@@ -790,21 +790,21 @@ func TestParseIndexKeepsRawToken(t *testing.T) {
 }
 
 // TestParseNumLit covers literal classification: only sign+digits literals
-// get exact integer handling; hex floats, NaN, Inf and out-of-range floats
-// are floats.
+// get exact integer handling, beyond the 64-bit ranges too; hex floats,
+// NaN, Inf and out-of-range floats are floats.
 func TestParseNumLit(t *testing.T) {
 	tests := []struct {
 		src  string
 		kind litKind
 		f    float64
 	}{
-		{"5", litInt, 5},
-		{"+5", litInt, 5},
+		{"5", litInt, 0},
+		{"+5", litInt, 0},
 		{"-0", litInt, 0},
-		{"18446744073709551615", litInt, 18446744073709551615},
-		{"99999999999999999999", litBigInt, 99999999999999999999},
-		{"-99999999999999999999", litBigInt, -99999999999999999999},
-		{strings.Repeat("9", 400), litBigInt, math.Inf(1)},
+		{"18446744073709551615", litInt, 0},
+		{"99999999999999999999", litBigInt, 0},
+		{"-99999999999999999999", litBigInt, 0},
+		{strings.Repeat("9", 400), litBigInt, 0},
 		{"0x1p4", litFloat, 16},
 		{"1.5", litFloat, 1.5},
 		{"1e3", litFloat, 1000},
@@ -823,7 +823,10 @@ func TestParseNumLit(t *testing.T) {
 			lit, err := parseNumLit(tt.src, cmpEq)
 			require.NoError(t, err)
 			assert.Equal(t, tt.kind, lit.kind)
-			assert.Equal(t, tt.f, lit.f)
+			assert.Equal(t, tt.f, lit.f, "integer literals keep no float")
+			if tt.kind == litBigInt {
+				assert.Equal(t, strings.TrimPrefix(tt.src, "+"), lit.big.String(), "big literals are exact")
+			}
 		})
 	}
 }

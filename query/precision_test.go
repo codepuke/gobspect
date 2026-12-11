@@ -2,6 +2,7 @@ package query
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -108,6 +109,39 @@ func TestNumericPrecision(t *testing.T) {
 		assert.Len(t, All(items, "[A>-9223372036854775809]"), 1)
 		assert.Empty(t, All(items, "[A==-9223372036854775809]"))
 		assert.Empty(t, All(items, "[A<-9223372036854775809]"))
+	})
+
+	t.Run("Float against integer patterns beyond uint64 and int64", func(t *testing.T) {
+		// A float64 of exactly 2^64 once passed [F==2^64+1]: the literal
+		// was rounded to the nearest float64, 2^64, before comparing.
+		items := makeSlice(makeStruct("Item", makeField("F", makeFloat(0x1p64))))
+		for expr, want := range map[string]bool{
+			"[F==18446744073709551617]": false,
+			"[F<18446744073709551617]":  true,
+			"[F>18446744073709551615]":  true,
+			"[F==18446744073709551616]": true,
+			"[F>=18446744073709551616]": true,
+			"[F>18446744073709551616]":  false,
+		} {
+			assert.Equal(t, want, len(All(items, expr)) == 1, expr)
+		}
+
+		below := makeSlice(makeStruct("Item", makeField("F", makeFloat(-0x1p63-2048))))
+		for expr, want := range map[string]bool{
+			"[F==-9223372036854777856]": true,
+			"[F==-9223372036854777857]": false,
+			"[F>-9223372036854777857]":  true,
+			"[F<-9223372036854777855]":  true,
+			"[F<-9223372036854775809]":  true,
+		} {
+			assert.Equal(t, want, len(All(below, expr)) == 1, expr)
+		}
+
+		huge := makeSlice(makeStruct("Item", makeField("F", makeFloat(math.MaxFloat64))))
+		assert.Len(t, All(huge, "[F>99999999999999999999]"), 1)
+		inf := makeSlice(makeStruct("Item", makeField("F", makeFloat(math.Inf(-1)))))
+		assert.Len(t, All(inf, "[F<-99999999999999999999]"), 1)
+		assert.Empty(t, All(inf, "[F==-"+strings.Repeat("9", 400)+"]"))
 	})
 
 	t.Run("Cross-type comparison", func(t *testing.T) {

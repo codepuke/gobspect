@@ -113,10 +113,10 @@
 // test only the string elements (or keys) of a collection field.
 //
 // Comparison literals with integer syntax ("42", "-7") are compared exactly
-// against integer fields across the full int64 and uint64 ranges, including
-// literals beyond both. Any other number strconv.ParseFloat accepts ("1.5",
-// "1e3", "0x1p4", "Inf") is rounded to float64 first; literals past the
-// float64 range become ±Inf. A NaN literal never compares true.
+// against integer and float fields alike, including literals beyond both the
+// int64 and uint64 ranges. Any other number strconv.ParseFloat accepts
+// ("1.5", "1e3", "0x1p4", "Inf") is rounded to float64 first; literals past
+// the float64 range become ±Inf. A NaN literal never compares true.
 //
 // See the package README for the full path syntax reference and examples.
 package query
