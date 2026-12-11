@@ -222,3 +222,5 @@ gq -time-format 'Jan 2, 2006' -f data.gob '.Orders.*.PlacedAt'
 ```
 
 See the [Go time package documentation](https://pkg.go.dev/time#pkg-constants) for the full layout reference.
+
+The layout changes only how a time is written, in every output format and in `-diff` output. It never changes which values match: filters test strings and numbers, not a time's text, and times sort by instant. So it has no effect with the aggregation flags, which print only a count or a number, and passing it there is a usage error.

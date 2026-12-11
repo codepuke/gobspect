@@ -69,7 +69,7 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 | `-no-headers` | false | Suppress header row; `csv`/`tsv` only |
 | `-csv-safe` | false | Prefix a single quote to cells a spreadsheet would run as formulas (CSV injection); `csv`/`tsv` only |
 | `-null-on-miss` | false | Print `null` (nothing, in `csv`/`tsv`) instead of exiting 1 when the query matches nothing; requires a query |
-| `-time-format` | RFC3339Nano | Go time layout for `time.Time` values |
+| `-time-format` | RFC3339Nano | Go time layout for `time.Time` values; values and `-diff` only |
 | `-hetero` | `first` | Heterogeneous-type handling for `csv`/`tsv`: `first`, `reject`, `union`, or `partition` (see below) |
 | `-limit N` | 0 | Stop after N results (0 = no limit) |
 | `-offset N` | 0 | Skip the first N results |

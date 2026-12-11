@@ -90,6 +90,20 @@ func TestFlagValidation(t *testing.T) {
 			wantStderr: []string{"gq: -time-format has no effect with -schema"},
 		},
 		{
+			// The layout changes only how a time renders; filters and
+			// aggregation never read that text.
+			name:       "count with time-format",
+			args:       []string{"-count", "-time-format", "2006-01-02", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -time-format has no effect with -count"},
+		},
+		{
+			name:       "sum with time-format",
+			args:       []string{"-sum", "X", "-time-format", "2006", "-f", tmpFile.Name(), ".Items.*"},
+			wantExit:   2,
+			wantStderr: []string{"gq: -time-format has no effect with -sum"},
+		},
+		{
 			name:       "conflicting aggregation flags",
 			args:       []string{"-count", "-sum", "Score", "-f", tmpFile.Name()},
 			wantExit:   2,

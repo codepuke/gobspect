@@ -66,7 +66,7 @@ Covered in depth on the Output Formats page.
 | `-r` | false | Raw string: omit quotes for string results; `pretty` only. Also applies to strings wrapped in an interface value (common for top-level `any` fields). Control characters other than tab, newline and CR are printed as escapes such as `\x1b` |
 | `-bytes` | `hex` | Byte slice rendering: `hex`, `base64`, or `literal`; `pretty`, `csv`, `tsv` only |
 | `-max-bytes N` | 64 | Truncation limit for byte slices; 0 = no limit; `pretty`, `csv`, `tsv` only |
-| `-time-format` | RFC3339Nano | Go time layout for `time.Time` values |
+| `-time-format` | RFC3339Nano | Go time layout for `time.Time` values; output only, so it applies to values and `-diff` but not to aggregation, whose filters never read a time's text |
 | `-color` | auto | Force color on; only for output that has color: `pretty` values, `pretty` diffs, and `go` schemas |
 | `-no-color` | auto | Force color off; accepted in every mode |
 
@@ -115,7 +115,7 @@ Also covered on the Selecting, Sorting, and Paging page. The three modifier flag
 | `-schema` | `-schema-format`, `-color` (with `go`) | no | — |
 | `-types` | none | no | — |
 | `-stats` | `-format` | no | `pretty`, `json` |
-| aggregation | `-time-format` | yes | — |
+| aggregation | none | yes | — |
 
 So `-format csv` with `-stats`, `-sort` with `-schema`, `-color` with `-types`, or a query expression alongside `-diff` are all usage errors rather than no-ops.
 

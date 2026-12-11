@@ -322,7 +322,7 @@ var flagScopes = map[string]map[mode][]string{
 	"bytes":             {modeValues: byteFormats},
 	"max-bytes":         {modeValues: byteFormats},
 	"color":             {modeValues: {"pretty"}, modeDiff: {"pretty"}, modeSchema: {"go"}},
-	"time-format":       {modeValues: nil, modeDiff: nil, modeAggregate: nil},
+	"time-format":       {modeValues: nil, modeDiff: nil},
 }
 
 // flagNeeds lists flags that only have an effect alongside another choice,
