@@ -195,7 +195,8 @@ func TestStats_DoesNotRetainValues(t *testing.T) {
 	assert.Equal(t, 8000, st.ValueMessages)
 }
 
-// TestStats_JSON checks the JSON keys and that kinds are strings.
+// TestStats_JSON checks the JSON keys and that kinds are strings, in the
+// compact and the indented form.
 func TestStats_JSON(t *testing.T) {
 	t.Parallel()
 	st, err := gobspect.New().Stream(bytes.NewReader(statsStreams(t)["scalars"])).Stats()
@@ -210,6 +211,41 @@ func TestStats_JSON(t *testing.T) {
 	} {
 		assert.Contains(t, string(got), key)
 	}
+
+	indented, err := st.JSONIndent("", "  ")
+	require.NoError(t, err)
+	assert.Contains(t, string(indented), "\n  \"valueMessages\": 8,\n")
+	assert.JSONEq(t, string(got), string(indented))
+}
+
+// TestStats_FieldPresenceCountsSentFields checks that field presence counts
+// the fields each value carries on the wire. gob omits zero-valued fields, so
+// a field set to its zero value is not present.
+func TestStats_FieldPresenceCountsSentFields(t *testing.T) {
+	t.Parallel()
+	type rec struct {
+		A int
+		B string
+		C int
+	}
+	data := encodeStream(t,
+		rec{A: 1, B: "x", C: 2},
+		rec{A: 0, B: "y", C: 3}, // A is zero, so not sent
+		rec{A: 4},               // only A is sent
+	).Bytes()
+
+	st, err := gobspect.New().Stream(bytes.NewReader(data)).Stats()
+	require.NoError(t, err)
+	assert.Equal(t, 3, st.ValueMessages)
+	assert.Equal(t, 1, st.TypeDefMessages)
+	assert.Equal(t, 4, st.TotalMessages)
+	require.Len(t, st.ByType, 1)
+	assert.Equal(t, 3, st.ByType[0].ValueCount)
+	assert.Equal(t, map[string]int{"A": 2, "B": 2, "C": 2}, st.ByType[0].FieldPresence)
+
+	var sb strings.Builder
+	require.NoError(t, st.Format(&sb))
+	assert.Contains(t, sb.String(), "messages: 4 (values: 3, type defs: 1)\n")
 }
 
 // statsStamped holds an opaque pointer field. gob sends a pointer field's

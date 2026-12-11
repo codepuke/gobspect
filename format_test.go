@@ -401,6 +401,29 @@ func TestFormat_WithRedactTypes_CombinedWithRedactKeys(t *testing.T) {
 
 // — WithBytesFormat tests ——————————————————————————————————————————————————————
 
+// TestParseBytesFormat checks each accepted name, case-insensitively, and
+// the fallback for an unknown one.
+func TestParseBytesFormat(t *testing.T) {
+	tests := []struct {
+		in     string
+		want   gobspect.BytesFormat
+		wantOK bool
+	}{
+		{"hex", gobspect.BytesHex, true},
+		{"base64", gobspect.BytesBase64, true},
+		{"literal", gobspect.BytesLiteral, true},
+		{"HEX", gobspect.BytesHex, true},
+		{"unknown", gobspect.BytesHex, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			got, ok := gobspect.ParseBytesFormat(tt.in)
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestFormat_BytesHex_Default(t *testing.T) {
 	got := formatFirst(t, WrapBytes{V: []byte{0xde, 0xad, 0xbe, 0xef}})
 	assert.Equal(t, "WrapBytes{\n  V: deadbeef\n}", got)

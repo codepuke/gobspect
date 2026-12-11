@@ -166,3 +166,44 @@ func TestOpaqueEncoding_Values(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(out), `"encoding":"binary"`)
 }
+
+// TestValue_TypeID checks that composite and opaque values report their
+// GobTypeID, and that scalars and interface values report 0.
+func TestValue_TypeID(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		v    gobspect.Value
+		want int
+	}{
+		{"struct", gobspect.StructValue{TypeName: "S", GobTypeID: 17}, 17},
+		{"map", gobspect.MapValue{TypeName: "M", GobTypeID: 22}, 22},
+		{"slice", gobspect.SliceValue{TypeName: "S", GobTypeID: 33}, 33},
+		{"array", gobspect.ArrayValue{TypeName: "A", GobTypeID: 44}, 44},
+		{"opaque", gobspect.OpaqueValue{TypeName: "X", GobTypeID: 55, Encoding: gobspect.EncodingGob}, 55},
+		{"struct without ID", gobspect.StructValue{TypeName: "S"}, 0},
+		{"int", gobspect.IntValue{V: 42}, 0},
+		{"uint", gobspect.UintValue{V: 99}, 0},
+		{"float", gobspect.FloatValue{V: 3.14}, 0},
+		{"complex", gobspect.ComplexValue{Real: 1, Imag: 2}, 0},
+		{"bool", gobspect.BoolValue{V: true}, 0},
+		{"string", gobspect.StringValue{V: "hello"}, 0},
+		{"bytes", gobspect.BytesValue{V: []byte{1, 2, 3}}, 0},
+		{"nil", gobspect.NilValue{}, 0},
+		{"interface", gobspect.InterfaceValue{TypeName: "T", Value: gobspect.StructValue{GobTypeID: 70}}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, tt.v.TypeID())
+		})
+	}
+
+	t.Run("decoded", func(t *testing.T) {
+		vals := decode(t, Point{X: 1, Y: 2})
+		sv, ok := vals[0].(gobspect.StructValue)
+		require.True(t, ok)
+		assert.NotZero(t, sv.TypeID(), "a decoded struct carries its stream type ID")
+		assert.Equal(t, sv.GobTypeID, sv.TypeID())
+	})
+}

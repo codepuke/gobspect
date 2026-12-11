@@ -163,3 +163,19 @@ func TestFormatSchema_LongAnonymousChain(t *testing.T) {
 		assert.LessOrEqual(t, len(line), 300, "no expression is written out at full length")
 	}
 }
+
+// TestSchema_TypeByName checks the lookup of a declaration by name.
+func TestSchema_TypeByName(t *testing.T) {
+	t.Parallel()
+	schema := gobspect.FormatSchema([]gobspect.TypeInfo{
+		{ID: 65, Name: "Alpha", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "X", TypeID: 2}}},
+		{ID: 66, Name: "Beta", Kind: gobspect.TypeSlice, Elem: &gobspect.TypeRef{ID: 6, Name: "string"}},
+	})
+	alpha, ok := schema.TypeByName("Alpha")
+	require.True(t, ok)
+	assert.Equal(t, "Alpha", alpha.Name)
+	assert.Equal(t, gobspect.TypeStruct, alpha.Kind)
+
+	_, ok = schema.TypeByName("Missing")
+	assert.False(t, ok)
+}
