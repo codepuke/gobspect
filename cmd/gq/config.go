@@ -199,7 +199,7 @@ func parseConfig(args []string, stdout, stderr io.Writer) (*config, error) {
 func (c *config) checkValues() error {
 	var ok bool
 	if !slices.Contains(formats, c.format) {
-		return usageErrorf("unknown -format value %q; use pretty, json, jsonl, csv, or tsv", c.format)
+		return usageErrorf("unknown -format value %q; use %s", c.format, orList(formats))
 	}
 	if c.schemaFormat = strings.ToLower(c.schemaFormat); c.schemaFormat != "go" && c.schemaFormat != "json" {
 		return usageErrorf("unknown -schema-format value %q; use go or json", c.schemaFormat)
@@ -336,11 +336,11 @@ var formatHints = map[[2]string]string{
 	{"compact", "jsonl"}: " (jsonl is always compact)",
 }
 
-// modeFormats restricts -format in the modes that accept it.
+// modeFormats narrows the -format values accepted by the special modes
+// that take -format at all.
 var modeFormats = map[mode][]string{
-	modeValues: formats,
-	modeDiff:   {"pretty", "json", "jsonl"},
-	modeStats:  {"pretty", "json"},
+	modeDiff:  {"pretty", "json", "jsonl"},
+	modeStats: {"pretty", "json"},
 }
 
 // outputFormat is the format that format-scoped flags are checked against.
@@ -387,7 +387,7 @@ func (c *config) checkCombinations() error {
 	if c.query != "" && c.mode != modeValues && c.mode != modeAggregate {
 		return usageErrorf("query expression has no effect with %s", c.modeFlag)
 	}
-	if allowed, ok := modeFormats[c.mode]; ok && c.mode != modeValues && !slices.Contains(allowed, c.format) {
+	if allowed, ok := modeFormats[c.mode]; ok && !slices.Contains(allowed, c.format) {
 		return usageErrorf("-format %s is not supported with %s; use %s", c.format, c.modeFlag, orList(allowed))
 	}
 	return nil
