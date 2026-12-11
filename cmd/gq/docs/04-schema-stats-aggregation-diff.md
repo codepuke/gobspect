@@ -187,7 +187,7 @@ The file named by `-diff` is the **before** side and the main input (`-f` or std
 - **Slices and arrays compare position by position.** An element inserted near the front shows every later element as changed, not as one insertion.
 - **The concrete type behind an interface counts.** A field of type `any` that held `Miles(5)` and now holds `Kilos(5)` is a change, shown with both type names, even though both print as `5`.
 - **Numbers compare exactly.** `-0` and `0` differ (gob keeps the sign), every `NaN` equals every other, and type labels such as a struct's or a map's type name are part of the value.
-- **JSON output keeps numbers exact**: integers past 2^53, such as `18446744073709551615`, are written in full, not rounded through `float64`.
+- **JSON output keeps numbers and names exact**: integers past 2^53, such as `18446744073709551615`, are written in full, not rounded through `float64`, and a type or field name that is not valid UTF-8 is written as base64 with a `typeNameEncoding` or `nameEncoding` marker, as in `-format json` output.
 
 Both streams are read in step, one value from each at a time, and each differing position is written as soon as it is found, so `-diff` handles streams larger than memory. A decode error in either stream still exits 2, after the positions already written; with `-format json` or `jsonl` the document is then incomplete.
 

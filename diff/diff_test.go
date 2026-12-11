@@ -1,6 +1,8 @@
 package diff_test
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -755,4 +757,57 @@ func TestToJSON_Nested_RoundTripsThroughEncodingJSON(t *testing.T) {
 	assert.Equal(t, float64(0), first["index"])
 	firstDelta := first["delta"].(map[string]any)
 	assert.Equal(t, "struct", firstDelta["kind"])
+}
+
+// TestToJSON_InvalidUTF8Names is the regression test for diff JSON passing
+// names through json.Marshal, which turned invalid UTF-8 into U+FFFD. Names
+// are lossless, as in gobspect.ToJSON: base64 with an "...Encoding" marker.
+func TestToJSON_InvalidUTF8Names(t *testing.T) {
+	t.Parallel()
+	a := structVal("T\xff", intField("F\xfe", 1), intField("ok", 1))
+	b := structVal("T\xff", intField("F\xfe", 2), intField("ok", 2))
+	d := diff.Diff(a, b)
+
+	for name, render := range map[string]func() ([]byte, error){
+		"ToJSON":       func() ([]byte, error) { return diff.ToJSON(d) },
+		"ToJSONIndent": func() ([]byte, error) { return diff.ToJSONIndent(d, "", "  ") },
+		"StreamToJSON": func() ([]byte, error) {
+			doc, err := diff.StreamToJSON(diff.StreamDelta{Entries: []diff.ElemDelta{{Delta: d}}})
+			if err != nil {
+				return nil, err
+			}
+			var stream struct {
+				Entries []struct{ Delta json.RawMessage }
+			}
+			if err := json.Unmarshal(doc, &stream); err != nil {
+				return nil, err
+			}
+			return stream.Entries[0].Delta, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			out, err := render()
+			require.NoError(t, err)
+			var got struct {
+				TypeName         string
+				TypeNameEncoding string
+				Fields           []map[string]any
+			}
+			require.NoError(t, json.Unmarshal(out, &got))
+			assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("T\xff")), got.TypeName)
+			assert.Equal(t, "base64", got.TypeNameEncoding)
+			require.Len(t, got.Fields, 2)
+			assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("F\xfe")), got.Fields[0]["name"])
+			assert.Equal(t, "base64", got.Fields[0]["nameEncoding"])
+			assert.Equal(t, "ok", got.Fields[1]["name"])
+			assert.NotContains(t, got.Fields[1], "nameEncoding", "valid names get no marker")
+		})
+	}
+
+	var buf bytes.Buffer
+	_, err := diff.WriteStreamJSON(&buf, func(yield func(diff.ElemDelta, error) bool) { yield(diff.ElemDelta{Delta: d}, nil) }, "")
+	require.NoError(t, err)
+	assert.Contains(t, buf.String(), `"typeNameEncoding":"base64"`)
+	assert.NotContains(t, buf.String(), "�")
 }

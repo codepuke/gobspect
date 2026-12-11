@@ -2,6 +2,7 @@ package diff
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -199,8 +200,11 @@ func oneLine(v gobspect.Value) string {
 // ToJSON serializes a Delta as a discriminated-union JSON document. Each
 // node carries a "kind" field identifying which Delta variant it is, and
 // each value is embedded as [gobspect.ToJSON] renders it, unchanged, so no
-// number loses precision. JSON output is always plain; color options do
-// not apply.
+// number loses precision. Names are lossless too, as in gobspect.ToJSON: a
+// struct delta's "typeName" or a field delta's "name" that is not valid
+// UTF-8 is written as base64, followed by the marker "typeNameEncoding" or
+// "nameEncoding" with the value "base64". JSON output is always plain;
+// color options do not apply.
 func ToJSON(d Delta) ([]byte, error) { return json.Marshal(deltaToMap(d)) }
 
 // ToJSONIndent is like ToJSON with indentation.
@@ -304,9 +308,13 @@ func deltaToMap(d Delta) map[string]any {
 	case StructDelta:
 		fields := make([]map[string]any, 0, len(dd.Fields))
 		for _, f := range dd.Fields {
-			fields = append(fields, map[string]any{"name": f.Name, "delta": deltaToMap(f.Delta)})
+			field := map[string]any{"delta": deltaToMap(f.Delta)}
+			putName(field, "name", f.Name)
+			fields = append(fields, field)
 		}
-		return map[string]any{"kind": "struct", "typeName": dd.TypeName, "fields": fields}
+		m := map[string]any{"kind": "struct", "fields": fields}
+		putName(m, "typeName", dd.TypeName)
+		return m
 	case MapDelta:
 		entries := make([]map[string]any, 0, len(dd.Entries))
 		for _, e := range dd.Entries {
@@ -328,6 +336,19 @@ func elemDeltasToJSON(elems []ElemDelta) []map[string]any {
 		out = append(out, map[string]any{"index": e.Index, "delta": deltaToMap(e.Delta)})
 	}
 	return out
+}
+
+// putName sets m[key] to the name s from the stream, losslessly, as
+// gobspect.ToJSON writes names: one that is not valid UTF-8, which a JSON
+// string cannot carry, is written as base64 with m[key+"Encoding"] set to
+// "base64".
+func putName(m map[string]any, key, s string) {
+	if utf8.ValidString(s) {
+		m[key] = s
+		return
+	}
+	m[key] = base64.StdEncoding.EncodeToString([]byte(s))
+	m[key+"Encoding"] = "base64"
 }
 
 // valueToJSON embeds gobspect.ToJSON's rendering of v as it is. Decoding it
