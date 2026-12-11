@@ -57,7 +57,14 @@ func FuzzTabular(f *testing.F) {
 	ins := gobspect.New(gobspect.WithSkipCorruptValues(true), gobspect.WithReadLimit(1<<20))
 
 	f.Fuzz(func(t *testing.T, data []byte, knob uint8) {
-		delim := fuzzDelimiters[int(knob)%len(fuzzDelimiters)]
+		// One dialect slot past the CSV delimiters selects TSV.
+		dialect := int(knob) % (len(fuzzDelimiters) + 1)
+		format, delim := CSV, '\t'
+		if dialect < len(fuzzDelimiters) {
+			delim = fuzzDelimiters[dialect]
+		} else {
+			format = TSV
+		}
 		mode := fuzzModes[int(knob/8)%len(fuzzModes)]
 		noHeaders := knob&0x80 != 0
 		bytesFormat := []gobspect.BytesFormat{
@@ -73,6 +80,7 @@ func FuzzTabular(f *testing.F) {
 
 		var buf bytes.Buffer
 		p := NewPrinter(&buf,
+			WithFormat(format),
 			WithDelimiter(delim),
 			WithHeterogeneousMode(mode),
 			WithNoHeaders(noHeaders),
@@ -100,6 +108,10 @@ func FuzzTabular(f *testing.F) {
 		if mode != HeterogeneousFirstWins && mode != HeterogeneousReject {
 			return
 		}
+		if format == TSV {
+			checkTSVRectangular(t, buf.Bytes())
+			return
+		}
 		if !validCSVDelimiter(delim) {
 			return
 		}
@@ -123,4 +135,21 @@ func FuzzTabular(f *testing.F) {
 // validCSVDelimiter mirrors the rules encoding/csv enforces on Comma.
 func validCSVDelimiter(r rune) bool {
 	return r != 0 && r != '"' && r != '\r' && r != '\n' && r != 0xFFFD
+}
+
+// checkTSVRectangular asserts that TSV output is one record per line with
+// the same number of tabs on every line: escaping must keep every tab,
+// newline and carriage return inside a cell from leaking out of it.
+func checkTSVRectangular(t *testing.T, out []byte) {
+	t.Helper()
+	lines := bytes.Split(bytes.TrimSuffix(out, []byte("\n")), []byte("\n"))
+	want := bytes.Count(lines[0], []byte("\t"))
+	for i, line := range lines {
+		if bytes.IndexByte(line, '\r') >= 0 {
+			t.Fatalf("TSV line %d contains a raw carriage return: %q", i, line)
+		}
+		if got := bytes.Count(line, []byte("\t")); got != want {
+			t.Fatalf("TSV line %d has %d tabs, want %d\noutput: %q", i, got, want, out)
+		}
+	}
 }

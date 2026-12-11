@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/gob"
+	"errors"
 	"strings"
 	"testing"
 
@@ -142,7 +143,7 @@ func TestPrinterCSVStruct(t *testing.T) {
 
 func TestPrinterTSV(t *testing.T) {
 	var buf bytes.Buffer
-	p := tabular.NewPrinter(&buf, tabular.WithDelimiter('\t'), tabular.WithBytesFormat(gobspect.BytesHex), tabular.WithMaxBytes(64))
+	p := tabular.NewPrinter(&buf, tabular.WithFormat(tabular.TSV), tabular.WithBytesFormat(gobspect.BytesHex), tabular.WithMaxBytes(64))
 
 	sv := gobspect.StructValue{
 		Fields: []gobspect.Field{
@@ -158,6 +159,88 @@ func TestPrinterTSV(t *testing.T) {
 	require.Len(t, lines, 2)
 	assert.Equal(t, "A\tB", lines[0])
 	assert.Equal(t, "x\t1", lines[1])
+}
+
+// TestPrinterTSVEscaping pins the TSV dialect: no CSV quoting ever, and the
+// four special characters inside a cell become backslash escapes, so each
+// record stays on one line with exactly one tab per column boundary.
+func TestPrinterTSVEscaping(t *testing.T) {
+	tests := []struct {
+		name string
+		cell string
+		want string
+	}{
+		{name: "quotes stay literal", cell: `say "hi"`, want: `say "hi"`},
+		{name: "comma needs no quoting", cell: "a,b", want: "a,b"},
+		{name: "leading space needs no quoting", cell: " x", want: " x"},
+		{name: "tab", cell: "a\tb", want: `a\tb`},
+		{name: "newline", cell: "a\nb", want: `a\nb`},
+		{name: "carriage return", cell: "a\r\nb", want: `a\r\nb`},
+		{name: "backslash", cell: `C:\dir`, want: `C:\\dir`},
+		{name: "escape sequence text is not double-escaped", cell: `\t`, want: `\\t`},
+		{name: "empty", cell: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			p := tabular.NewPrinter(&buf, tabular.WithFormat(tabular.TSV))
+			require.NoError(t, p.WriteValue(gobspect.StructValue{Fields: []gobspect.Field{
+				{Name: "Key", Value: gobspect.StringValue{V: "k"}},
+				{Name: "Val", Value: gobspect.StringValue{V: tt.cell}},
+			}}))
+			require.NoError(t, p.Flush())
+			assert.Equal(t, "Key\tVal\nk\t"+tt.want+"\n", buf.String())
+		})
+	}
+}
+
+// TestPrinterTSVIgnoresDelimiter verifies WithDelimiter only shapes CSV.
+func TestPrinterTSVIgnoresDelimiter(t *testing.T) {
+	var buf bytes.Buffer
+	p := tabular.NewPrinter(&buf, tabular.WithFormat(tabular.TSV), tabular.WithDelimiter(';'))
+	require.NoError(t, p.WriteValue(gobspect.StructValue{Fields: []gobspect.Field{
+		{Name: "A", Value: gobspect.StringValue{V: "x;y"}},
+		{Name: "B", Value: gobspect.IntValue{V: 1}},
+	}}))
+	require.NoError(t, p.Flush())
+	assert.Equal(t, "A\tB\nx;y\t1\n", buf.String())
+}
+
+// TestPrinterCSVTabDelimiterStillQuotes documents the CSV-with-tabs dialect
+// that WithDelimiter('\t') selects, distinct from TSV.
+func TestPrinterCSVTabDelimiterStillQuotes(t *testing.T) {
+	var buf bytes.Buffer
+	p := tabular.NewPrinter(&buf, tabular.WithDelimiter('\t'))
+	require.NoError(t, p.WriteValue(gobspect.StringValue{V: `say "hi"`}))
+	require.NoError(t, p.Flush())
+	assert.Equal(t, "value\n\"say \"\"hi\"\"\"\n", buf.String())
+}
+
+// TestPrinterTSVPartition verifies the partition separator is a bare blank
+// line in TSV too.
+func TestPrinterTSVPartition(t *testing.T) {
+	var buf bytes.Buffer
+	p := tabular.NewPrinter(&buf, tabular.WithFormat(tabular.TSV), tabular.WithHeterogeneousMode(tabular.HeterogeneousPartition))
+	require.NoError(t, p.WriteValue(gobspect.StructValue{GobTypeID: 65, Fields: []gobspect.Field{{Name: "A", Value: gobspect.IntValue{V: 1}}}}))
+	require.NoError(t, p.WriteValue(gobspect.StructValue{GobTypeID: 66, Fields: []gobspect.Field{{Name: "B", Value: gobspect.StringValue{V: "x\ty"}}}}))
+	require.NoError(t, p.Flush())
+	assert.Equal(t, "A\n1\n\nB\nx\\ty\n", buf.String())
+}
+
+// failWriter fails every write with err.
+type failWriter struct{ err error }
+
+func (f failWriter) Write([]byte) (int, error) { return 0, f.err }
+
+// TestPrinterWriteErrors verifies both dialects surface the sink's write
+// error from Flush.
+func TestPrinterWriteErrors(t *testing.T) {
+	sentinel := errors.New("disk full")
+	for _, f := range []tabular.Format{tabular.CSV, tabular.TSV} {
+		p := tabular.NewPrinter(failWriter{err: sentinel}, tabular.WithFormat(f))
+		require.NoError(t, p.WriteValue(gobspect.StringValue{V: "x"}), "rows are buffered until Flush")
+		assert.ErrorIs(t, p.Flush(), sentinel, "format %d", f)
+	}
 }
 
 func TestPrinterNoHeaders(t *testing.T) {

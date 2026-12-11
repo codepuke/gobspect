@@ -2,6 +2,7 @@
 package tabular
 
 import (
+	"bufio"
 	"encoding/csv"
 	"encoding/hex"
 	"fmt"
@@ -55,12 +56,44 @@ func ParseHeterogeneousMode(s string) (HeterogeneousMode, bool) {
 	}
 }
 
+// Format selects the dialect a [Printer] writes.
+type Format int
+
+const (
+	// CSV is comma-separated values in the RFC 4180 style of encoding/csv: a
+	// cell containing the delimiter, a double quote, CR or LF (or starting
+	// with a space) is wrapped in double quotes, and embedded quotes are
+	// doubled. [WithDelimiter] changes the delimiter.
+	CSV Format = iota
+
+	// TSV is tab-separated values with no quoting at all. Inside a cell, a
+	// tab, newline, carriage return or backslash is written as the
+	// two-character escape \t, \n, \r or \\ respectively (the PostgreSQL text
+	// format convention, compatible with the IANA text/tab-separated-values
+	// registration, which forbids tabs and newlines in fields). Every record
+	// is therefore exactly one line, and every tab is a column separator.
+	// [WithDelimiter] does not apply.
+	TSV
+)
+
+// tsvEscaper applies the TSV cell escapes in a single pass, so the backslash
+// an escape introduces is never itself escaped again.
+var tsvEscaper = strings.NewReplacer(`\`, `\\`, "\t", `\t`, "\n", `\n`, "\r", `\r`)
+
 // Option is a functional option for [NewPrinter].
 type Option func(*Printer)
 
-// WithDelimiter sets the CSV/TSV column delimiter.
+// WithFormat selects the output dialect: [CSV] (the default) or [TSV].
+func WithFormat(f Format) Option {
+	return func(p *Printer) { p.format = f }
+}
+
+// WithDelimiter sets the [CSV] column delimiter (default ','). It has no
+// effect on [TSV] output, which always separates columns with a tab and
+// never quotes. To write CSV-quoted, tab-delimited output instead, combine
+// the CSV format with WithDelimiter('\t').
 func WithDelimiter(r rune) Option {
-	return func(p *Printer) { p.w.Comma = r }
+	return func(p *Printer) { p.delimiter = r }
 }
 
 // WithNoHeaders suppresses the header row when b is true.
@@ -89,7 +122,8 @@ func WithStream(s *gobspect.Stream) Option {
 	return func(p *Printer) { p.stream = s }
 }
 
-// Printer writes gobspect.Value nodes as CSV or TSV rows.
+// Printer writes gobspect.Value nodes as CSV or TSV rows; see [Format] for
+// the quoting and escaping rules of each dialect.
 //
 // Column order is determined by the canonical type definition for the first
 // struct received, looked up via stream.TypeByID. For projection structs
@@ -105,8 +139,9 @@ func WithStream(s *gobspect.Stream) Option {
 // writes them on [Printer.Flush], because the full column set is not known
 // until the last row; the other modes stream row-by-row.
 type Printer struct {
-	w          *csv.Writer
-	rawWriter  io.Writer
+	w          rowWriter
+	format     Format
+	delimiter  rune
 	stream     *gobspect.Stream
 	noHeaders  bool
 	headerDone bool
@@ -129,20 +164,63 @@ type Printer struct {
 }
 
 // NewPrinter creates a Printer that writes to out.
-// Defaults: comma delimiter, headers on, HeterogeneousFirstWins, BytesHex, no truncation.
+// Defaults: CSV with a comma delimiter, headers on, HeterogeneousFirstWins,
+// BytesHex, no truncation.
 func NewPrinter(out io.Writer, opts ...Option) *Printer {
-	w := csv.NewWriter(out)
-	w.Comma = ','
 	p := &Printer{
-		w:           w,
-		rawWriter:   out,
+		delimiter:   ',',
 		bytesFormat: gobspect.BytesHex,
 	}
 	for _, o := range opts {
 		o(p)
 	}
+	if p.format == TSV {
+		p.w = &tsvWriter{w: bufio.NewWriter(out)}
+	} else {
+		cw := csv.NewWriter(out)
+		cw.Comma = p.delimiter
+		p.w = cw
+	}
 	return p
 }
+
+// rowWriter is the record-level writer behind a Printer; *csv.Writer
+// satisfies it, and tsvWriter implements the TSV dialect.
+type rowWriter interface {
+	Write(record []string) error
+	Flush()
+	Error() error
+}
+
+// tsvWriter writes unquoted, backslash-escaped TSV records. Like csv.Writer
+// it buffers output until Flush, and reports the first write error from
+// Write, Flush or Error.
+type tsvWriter struct {
+	w   *bufio.Writer
+	err error
+}
+
+func (t *tsvWriter) Write(record []string) error {
+	if t.err != nil {
+		return t.err
+	}
+	for i, cell := range record {
+		if i > 0 {
+			t.w.WriteByte('\t') // bufio errors are sticky; checked below
+		}
+		tsvEscaper.WriteString(t.w, cell)
+	}
+	t.err = t.w.WriteByte('\n')
+	return t.err
+}
+
+func (t *tsvWriter) Flush() {
+	if err := t.w.Flush(); err != nil && t.err == nil {
+		t.err = err
+	}
+}
+
+func (t *tsvWriter) Error() error { return t.err }
 
 // HeterogeneousMode reports the printer's configured heterogeneous-type
 // handling mode.
@@ -229,8 +307,10 @@ func (p *Printer) writeStructRow(sv gobspect.StructValue) error {
 				p.rowCount, incomingName, p.lockedName)
 
 		case HeterogeneousPartition:
-			p.w.Flush()
-			fmt.Fprintln(p.rawWriter)
+			// An empty record is a bare newline in both dialects.
+			if err := p.w.Write(nil); err != nil {
+				return err
+			}
 			p.lockedTypeID = sv.GobTypeID
 			p.lockedName = incomingName
 			p.lockedScalar = false
@@ -342,8 +422,9 @@ func (p *Printer) writeScalarRow(v gobspect.Value) error {
 				p.rowCount, p.lockedName)
 
 		case HeterogeneousPartition:
-			p.w.Flush()
-			fmt.Fprintln(p.rawWriter)
+			if err := p.w.Write(nil); err != nil {
+				return err
+			}
 			p.lockedScalar = true
 			p.lockedTypeID = 0
 			p.lockedName = "(scalar)"
@@ -360,7 +441,7 @@ func (p *Printer) writeScalarRow(v gobspect.Value) error {
 }
 
 // Flush writes any rows buffered by [HeterogeneousUnion] as one rectangular
-// table, then flushes the underlying CSV writer and returns any write error.
+// table, then flushes the underlying writer and returns any write error.
 func (p *Printer) Flush() error {
 	if len(p.unionRows) > 0 {
 		if !p.noHeaders && !p.headerDone {

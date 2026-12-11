@@ -235,6 +235,8 @@ A1,9.99
 B5,4.50
 ```
 
+CSV quotes cells that contain a comma, quote, or line break (RFC 4180). TSV never quotes: a tab, newline, carriage return, or backslash inside a cell is written as `\t`, `\n`, `\r`, or `\\` (the PostgreSQL text-format convention), so every record is one line and every tab separates columns.
+
 **Heterogeneous struct types** — if the query matches structs of two different Go types, the `-hetero` flag controls the behavior (default: `first`):
 
 | Mode | Behavior |

@@ -396,12 +396,12 @@ func run(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int
 
 	var tp *tabular.Printer
 	if *formatFlag == "csv" || *formatFlag == "tsv" {
-		delim := rune(',')
+		dialect := tabular.CSV
 		if *formatFlag == "tsv" {
-			delim = '\t'
+			dialect = tabular.TSV
 		}
 		tp = tabular.NewPrinter(stdout,
-			tabular.WithDelimiter(delim),
+			tabular.WithFormat(dialect),
 			tabular.WithNoHeaders(*noHeadersFlag),
 			tabular.WithStream(stream),
 			tabular.WithBytesFormat(bytesFormat),

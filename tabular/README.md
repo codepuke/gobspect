@@ -16,7 +16,7 @@ stream := ins.Stream(r)
 var buf bytes.Buffer
 tp := tabular.NewPrinter(&buf,
     tabular.WithStream(stream),
-    tabular.WithDelimiter(','),
+    tabular.WithFormat(tabular.CSV), // or tabular.TSV
 )
 
 for v, err := range stream.Values() {
@@ -38,18 +38,36 @@ fmt.Print(buf.String())
 func NewPrinter(out io.Writer, opts ...Option) *Printer
 ```
 
-Defaults: comma delimiter, headers enabled, `HeterogeneousFirstWins`, `BytesHex`, no byte truncation.
+Defaults: CSV with a comma delimiter, headers enabled, `HeterogeneousFirstWins`, `BytesHex`, no byte truncation.
 
 ## Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `WithDelimiter(r rune)` | `','` | Column separator. Use `'\t'` for TSV. |
+| `WithFormat(f Format)` | `CSV` | Output dialect: `CSV` or `TSV` (see [Dialects](#dialects)). |
+| `WithDelimiter(r rune)` | `','` | CSV column separator. Has no effect on `TSV`. |
 | `WithNoHeaders(b bool)` | `false` | Suppress the header row when true. |
 | `WithHeterogeneousMode(m HeterogeneousMode)` | `HeterogeneousFirstWins` | Controls mixed-type rows. |
 | `WithBytesFormat(f gobspect.BytesFormat)` | `gobspect.BytesHex` | Rendering format for `BytesValue` cells. |
 | `WithMaxBytes(n int)` | `0` (no limit) | Truncate byte slices to at most n bytes before encoding. |
 | `WithStream(s *gobspect.Stream)` | `nil` | Enables canonical column ordering via `stream.TypeByID`. |
+
+### Dialects
+
+`CSV` follows RFC 4180 as implemented by `encoding/csv`: a cell that contains the delimiter, a double quote, CR or LF, or that starts with a space, is wrapped in double quotes, and embedded quotes are doubled. `WithDelimiter` swaps the comma for another separator, such as `;`.
+
+`TSV` is tab-separated values with **no quoting**. Inside a cell, four characters are written as two-character backslash escapes, following the PostgreSQL text-format convention. This is compatible with the IANA `text/tab-separated-values` registration, which forbids tabs and newlines inside fields:
+
+| Character | Written as |
+|-----------|------------|
+| tab | `\t` |
+| newline | `\n` |
+| carriage return | `\r` |
+| backslash | `\\` |
+
+Every TSV record is therefore exactly one line, and every tab is a column separator, so `cut -f`, `awk -F'\t'` and PostgreSQL's `COPY ... FROM` read it directly. A quote is just a quote: `say "hi"` is written as-is.
+
+`CSV` with `WithDelimiter('\t')` is a different dialect: tab-separated, but CSV-quoted. Choose it only for a consumer that expects CSV quoting with tabs.
 
 ### WithStream
 
@@ -77,7 +95,7 @@ Writes a single value as a tabular row. On the first call it emits the header ro
 func (p *Printer) Flush() error
 ```
 
-Flushes the underlying `csv.Writer` and returns any write error. Always call `Flush` after all rows have been written.
+Writes any rows buffered by union mode, flushes the underlying writer, and returns any write error. Rows are buffered in both dialects, so always call `Flush` after all rows have been written, and check its error.
 
 ## Heterogeneous modes
 
@@ -120,7 +138,7 @@ bob,17,3
 
 ### partition mode
 
-`HeterogeneousPartition` flushes, emits a blank line, then starts a new section with a fresh header whenever the struct type changes.
+`HeterogeneousPartition` emits a blank line, then starts a new section with a fresh header whenever the struct type changes.
 
 ```
 Name,Score

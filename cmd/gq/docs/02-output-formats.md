@@ -14,7 +14,7 @@ The `-format` flag selects one of five output formats:
 | `json` | Scripting, machine consumption |
 | `jsonl` | Streaming one value per line into tools like `jq` |
 | `csv` | Spreadsheets, data import |
-| `tsv` | Tab-separated variant of csv |
+| `tsv` | Line-oriented tools (`cut`, `awk`, `sort`) and database bulk loads |
 
 ```sh
 gq -f data.gob                     # pretty, the default
@@ -135,6 +135,10 @@ SKU,Price
 A1,9.99
 B5,4.50
 ```
+
+CSV output follows RFC 4180: a cell containing a comma, a double quote, or a line break is wrapped in double quotes, and embedded quotes are doubled (`"say ""hi"""`).
+
+TSV output never quotes. Instead, a tab, newline, carriage return, or backslash inside a cell is written as the escape `\t`, `\n`, `\r`, or `\\`, following the PostgreSQL text-format convention. Every record is one line and every tab separates columns, so `cut -f2` or `awk -F'\t'` always lands on the right field, and PostgreSQL's `COPY ... FROM` loads the file as-is. A quote is just a quote: `say "hi"` comes out unchanged.
 
 Suppress the header row with `-no-headers` — handy when appending to an existing file or feeding tools that expect data only:
 

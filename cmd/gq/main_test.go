@@ -528,3 +528,16 @@ func TestRun_NonFiniteJSON(t *testing.T) {
 	require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
 	assert.Contains(t, stdout.String(), `"v": null`)
 }
+
+// TestRun_TSVIsNotQuotedCSV verifies -format tsv writes real TSV: no CSV
+// quoting, and tabs, newlines and backslashes inside a cell escaped.
+func TestRun_TSVIsNotQuotedCSV(t *testing.T) {
+	type rec struct{ Name, Note string }
+	r := gobEncodeValues(t, rec{Name: `say "hi"`, Note: "a\tb\nc\\d"})
+
+	var stdout, stderr bytes.Buffer
+	exitCode := run([]string{"-format", "tsv"}, r, &stdout, &stderr)
+
+	require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
+	assert.Equal(t, "Name\tNote\nsay \"hi\"\ta\\tb\\nc\\\\d\n", stdout.String())
+}
