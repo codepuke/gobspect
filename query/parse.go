@@ -26,6 +26,41 @@ func Parse(expr string) (Path, error) {
 	return Path{segs: segs}, nil
 }
 
+// SplitPaths splits a comma-separated list of path expressions, such as
+// the keys of gq's -sort flag, at the commas outside filters: the commas a
+// path would read as projection separators. The lexer and the filter
+// grammar of [Parse] decide what a filter spans, so a comma inside one,
+// in a quoted pattern or not, stays in its piece: "Tags[Name=a,b],Score"
+// and `[Note="x,y"],Score` are two pieces each, and so is `[A=x"y],B`,
+// whose quote is plain pattern text.
+//
+// The pieces are returned as written, whitespace included, and are not
+// validated: parse each with [Parse]. A filter that does not parse ends
+// the splitting, so the rest of expr is one piece and parsing it reports
+// the problem. Since a list item cannot be a projection, a map key that
+// contains a comma cannot be named in a list.
+func SplitPaths(expr string) []string {
+	p := parser{lex: lexer{src: expr}}
+	var parts []string
+	start := 0
+	for {
+		switch t := p.lex.peek(); t.kind {
+		case tokEOF:
+			return append(parts, expr[start:])
+		case tokLBrack:
+			if _, err := p.parseAtom(); err != nil {
+				return append(parts, expr[start:])
+			}
+		case tokComma:
+			p.lex.next()
+			parts = append(parts, expr[start:t.pos])
+			start = t.pos + len(t.text)
+		default:
+			p.lex.next()
+		}
+	}
+}
+
 // — lexer ———————————————————————————————————————————————————————————————————
 
 type tokKind uint8

@@ -372,6 +372,8 @@ gq -offset 20 -limit 10 -f data.gob '.Orders.*'
 
 `-sort` accepts a single sort key or a comma-separated list of keys and sorts all matches before emitting output. A key is a column name or, more generally, a path into each match in the query syntax: `Name`, `Address.Zip` for a nested field, or `.` for the match itself, which sorts scalar results such as `.Items.*.Price`. Sorting works on match sets produced by both direct struct queries (`.Orders.*`) and [projection queries](#tabular--format-csv-and--format-tsv) (`.Items.*.SKU,Price,Address/Zip`).
 
+A comma inside a filter (`Items[SKU="A,B"].Qty`) belongs to its key; every other comma separates keys. Only `:asc` and `:desc` (any letter case) are directions: any other colon is part of the path, so `-sort Labels.app:tier` sorts by the map key `app:tier`, and a misspelling such as `Name:dsc` names a field `Name:dsc`. For a key that itself ends in `:desc`, add a direction after it: `Labels.x:desc:asc`.
+
 ### Flags
 
 | Flag | Default | Description |

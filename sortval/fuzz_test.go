@@ -60,6 +60,8 @@ func FuzzSortval(f *testing.F) {
 		"Addr.Zip,Name",
 		"Items.*.Price",
 		"Tags[Name=a,b].N",
+		`[A=x"y],B:desc`,
+		"Labels.app:tier:DESC",
 	}
 
 	fixtures := gobFixtures(f)

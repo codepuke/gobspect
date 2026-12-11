@@ -58,7 +58,11 @@ type ParseOptions struct {
 func ParseSortSpec(expr string, opts ParseOptions) (SortSpec, error)
 ```
 
-`expr` is the syntax of gq's `-sort` flag: a comma-separated list of keys, each a query path with an optional leading `.` (`.` alone is the value itself) and an optional direction suffix, `:asc` or `:desc` (case-insensitive). Keys without a suffix take `opts.Desc`. Commas and colons inside a filter or a quoted pattern (`Tags[Name=a,b]`, `Log[At=12:30]`) belong to the path. Returns an error if `expr` is empty, a key is empty, a suffix is not a direction, or a path does not parse.
+`expr` is the syntax of gq's `-sort` flag: a comma-separated list of keys, each a query path with an optional leading `.` (`.` alone is the value itself) and an optional direction suffix, `:asc` or `:desc` (case-insensitive). Keys without a suffix take `opts.Desc`. Returns an error if `expr` is empty, a key is empty, a direction has no path before it, or a path does not parse.
+
+Keys are split with `query.SplitPaths`, which uses the query parser's own reading of filters: a comma inside a filter, quoted pattern or not, belongs to the path (`Tags[Name=a,b]`, `[Note="x,y"]`, `[A=x"y]`), and every comma outside one separates keys.
+
+Only `:asc` and `:desc` are directions. Any other colon is part of the path, where it is an ordinary name character, so `Labels.app:tier` sorts by the map key `app:tier`, and a misspelled direction such as `Name:dsc` sorts by a field named `Name:dsc`, which is usually missing. A key whose last name itself ends in `:asc` or `:desc` needs an explicit direction after it: `Labels.x:desc:asc` sorts ascending by the key `x:desc`. A map key that contains a comma cannot be a sort key, as no query path can name it outside a projection.
 
 ```go
 // Sort by "Name" ascending, then "Score" descending.

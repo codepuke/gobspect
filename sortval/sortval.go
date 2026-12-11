@@ -58,15 +58,21 @@ type ParseOptions struct {
 //	ParseSortSpec("Address.Zip", ParseOptions{})        → a nested field
 //	ParseSortSpec(".", ParseOptions{})                  → the values themselves
 //
-// Commas and colons inside a filter ("Tags[Name=a,b]", "[At=12:30]") or a
-// quoted pattern do not split keys or start a suffix. Returns an error if
-// expr is empty, a key is empty, a suffix is not a direction, or a path
-// does not parse.
+// Keys are split as [query.SplitPaths] splits them, at the commas outside
+// filters, so "Tags[Name=a,b]" is one key. Only ":asc" and ":desc" are
+// directions; any other colon is part of the path, where it is an ordinary
+// name character: "Labels.app:tier" selects the map key "app:tier", and
+// "Name:dsc" the field "Name:dsc". A key whose last name itself ends in
+// ":asc" or ":desc" needs an explicit direction after it, as in
+// "Labels.x:desc:asc". A map key containing a comma cannot be a sort key.
+//
+// Returns an error if expr is empty, a key is empty, a direction has no
+// path before it, or a path does not parse.
 func ParseSortSpec(expr string, opts ParseOptions) (SortSpec, error) {
 	if strings.TrimSpace(expr) == "" {
 		return SortSpec{}, errors.New("sort keys must not be empty")
 	}
-	parts := splitKeys(expr)
+	parts := query.SplitPaths(expr)
 	keys := make([]SortKey, 0, len(parts))
 	for _, p := range parts {
 		raw := strings.TrimSpace(p)
@@ -74,19 +80,11 @@ func ParseSortSpec(expr string, opts ParseOptions) (SortSpec, error) {
 			return SortSpec{}, errors.New("sort keys must not contain empty keys")
 		}
 		text, desc := raw, opts.Desc
-		if colon := strings.LastIndexByte(raw, ':'); colon >= 0 && isDirection(raw[colon+1:]) {
-			switch suffix := strings.ToLower(strings.TrimSpace(raw[colon+1:])); suffix {
-			case "asc":
-				desc = false
-			case "desc":
-				desc = true
-			default:
-				return SortSpec{}, fmt.Errorf("sort key %q: unknown direction %q (want asc or desc)", raw, raw[colon+1:])
-			}
-			text = strings.TrimSpace(raw[:colon])
-			if text == "" {
+		if before, d, ok := cutDirection(raw); ok {
+			if before == "" {
 				return SortSpec{}, fmt.Errorf("sort key %q: path before direction is empty", raw)
 			}
+			text, desc = before, d
 		}
 		path, err := query.Parse(query.NormalizeQuery(text))
 		if err != nil {
@@ -97,39 +95,21 @@ func ParseSortSpec(expr string, opts ParseOptions) (SortSpec, error) {
 	return SortSpec{Keys: keys, Comparer: opts.Comparer, DropMissing: opts.DropMissing}, nil
 }
 
-// splitKeys splits expr at the commas outside brackets and quotes.
-func splitKeys(expr string) []string {
-	var parts []string
-	depth, quoted, start := 0, false, 0
-	for i := 0; i < len(expr); i++ {
-		switch c := expr[i]; {
-		case quoted && c == '\\':
-			i++ // skip the escaped byte
-		case c == '"':
-			quoted = !quoted
-		case quoted:
-		case c == '[':
-			depth++
-		case c == ']':
-			depth = max(depth-1, 0)
-		case c == ',' && depth == 0:
-			parts = append(parts, expr[start:i])
-			start = i + 1
-		}
+// cutDirection cuts a ":asc" or ":desc" suffix (in any letter case, with
+// optional whitespace around it) off key. ok is false when key has neither;
+// any other colon belongs to the path.
+func cutDirection(key string) (path string, desc, ok bool) {
+	colon := strings.LastIndexByte(key, ':')
+	if colon < 0 {
+		return key, false, false
 	}
-	return append(parts, expr[start:])
-}
-
-// isDirection reports whether the text after a key's last colon is meant
-// as a direction: empty or letters only. Anything else, such as "30]" in
-// "[At=12:30]", belongs to the path.
-func isDirection(s string) bool {
-	for _, c := range strings.TrimSpace(s) {
-		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z') {
-			return false
-		}
+	switch suffix := strings.TrimSpace(key[colon+1:]); {
+	case strings.EqualFold(suffix, "asc"):
+		return strings.TrimSpace(key[:colon]), false, true
+	case strings.EqualFold(suffix, "desc"):
+		return strings.TrimSpace(key[:colon]), true, true
 	}
-	return true
+	return key, false, false
 }
 
 // keys appends the spec's keys resolved against v to dst, a missing key as

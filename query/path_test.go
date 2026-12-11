@@ -1064,3 +1064,53 @@ func TestPath_IsEmpty(t *testing.T) {
 	assert.False(t, parsed("Name").IsEmpty())
 	assert.False(t, parsed("Customer.Name").IsEmpty())
 }
+
+func TestSplitPaths(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		expr string
+		want []string
+	}{
+		{"one path", "Name", []string{"Name"}},
+		{"empty", "", []string{""}},
+		{"two paths", "Name,Score", []string{"Name", "Score"}},
+		{"whitespace kept", " Name , Score ", []string{" Name ", " Score "}},
+		{"empty pieces", ",Name,", []string{"", "Name", ""}},
+		{"comma in an unquoted pattern", "Tags[Name=a,b].N,Score", []string{"Tags[Name=a,b].N", "Score"}},
+		{"comma in a quoted pattern", `[Note="x,y"],Score`, []string{`[Note="x,y"]`, "Score"}},
+		{"bracket in a quoted pattern", `[Note="x],y"],Score`, []string{`[Note="x],y"]`, "Score"}},
+		{"quote inside an unquoted pattern", `[A=x"y],B`, []string{`[A=x"y]`, "B"}},
+		{"quote then comma inside an unquoted pattern", `[A=x"y,z],B`, []string{`[A=x"y,z]`, "B"}},
+		{"existence filters", "[A!],[B!!],C", []string{"[A!]", "[B!!]", "C"}},
+		{"OR groups", "[A=1]|[B=2],C", []string{"[A=1]|[B=2]", "C"}},
+		{"colons are name characters", "M.a:b,Name:desc", []string{"M.a:b", "Name:desc"}},
+		{"a quote outside a filter splits like any text", `"a,b"`, []string{`"a`, `b"`}},
+		{"unclosed filter ends the splitting", "[A=x,B", []string{"[A=x,B"}},
+		{"unclosed quoted pattern ends the splitting", `Name,[A="x,B`, []string{"Name", `[A="x,B`}},
+		{"malformed filter ends the splitting", "[A,B],C", []string{"[A,B],C"}},
+		{"invalid glob ends the splitting", `[A="[z-a]"],B`, []string{`[A="[z-a]"],B`}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, SplitPaths(tc.expr))
+		})
+	}
+}
+
+// TestSplitPathsMatchesParse checks that SplitPaths splits exactly where
+// the parser sees a projection comma: a path that parses without one is a
+// single piece, and the pieces of a projection are its columns.
+func TestSplitPathsMatchesParse(t *testing.T) {
+	t.Parallel()
+	for _, expr := range []string{
+		`Items[SKU="A,B"].Qty`, `Log[At=12:30].Msg`, `[A=x"y]`, `..[N="a]b,c"]`,
+		`[A=1]|[B="2,3"]`, `Orders.*[Status!=a,b].ID`,
+	} {
+		_, err := Parse(expr)
+		require.NoError(t, err, expr)
+		assert.Equal(t, []string{expr}, SplitPaths(expr), expr)
+	}
+	assert.Equal(t, []string{"SKU", "Price", "Address/Zip"}, SplitPaths("SKU,Price,Address/Zip"))
+}

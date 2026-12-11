@@ -69,7 +69,9 @@ gq -sort Customer.Address.Zip -f data.gob '.Orders.*'
 gq -sort . -f data.gob '.Orders.*.Items.*.Price'
 ```
 
-A key that matches several values in one match (`Items.*.Price`) sorts by the first of them. Commas and colons inside a filter, as in `Items[SKU=A,B].Qty` or `Log[At=12:30].Msg`, are part of the key, not separators.
+A key that matches several values in one match (`Items.*.Price`) sorts by the first of them. A comma inside a filter, as in `Items[SKU=A,B].Qty` or `Items[Note="x,y"].Qty`, is part of the key; every comma outside a filter separates keys, so a map key that contains a comma cannot be a sort key.
+
+Only `:asc` and `:desc` (in any letter case) are directions. Any other colon belongs to the path, where it is an ordinary name character: `-sort Labels.app:tier` sorts by the map key `app:tier`, and `Log[At=12:30].Msg` is one key. A misspelled direction is therefore a path too: `Name:dsc` sorts by a field named `Name:dsc`, which is usually missing. To sort by a key that itself ends in `:asc` or `:desc`, add an explicit direction after it: `Labels.x:desc:asc`.
 
 Two more flags tune comparison behavior:
 

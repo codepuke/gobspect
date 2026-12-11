@@ -386,6 +386,21 @@ for addr := range query.AllPathSeq(root, p) {
 
 The one-off string counterpart is `AllSeq(root, expr)`, which panics on invalid expressions just like `All`.
 
+### Splitting a list of paths: `SplitPaths`
+
+```go
+func SplitPaths(expr string) []string
+```
+
+`SplitPaths` splits a comma-separated list of path expressions, such as the keys of gq's `-sort` flag, at the commas outside filters: the commas a path would read as projection separators. It reads filters exactly as `Parse` does, so a comma inside one stays in its piece, whether the pattern is quoted or not, and a `"` in the middle of an unquoted pattern is plain text:
+
+```go
+query.SplitPaths(`Tags[Name=a,b].N,Score`) // ["Tags[Name=a,b].N", "Score"]
+query.SplitPaths(`[Note="x,y"],[A=x"y],B`) // [`[Note="x,y"]`, `[A=x"y]`, "B"]
+```
+
+The pieces keep their whitespace and are not validated; parse each with `Parse`. A filter that does not parse ends the splitting, so the rest of the list is one piece and parsing it reports the problem. Since a list item cannot be a projection, a list cannot name a map key that contains a comma.
+
 ### `Keys` for exploration
 
 `Keys` returns the navigable keys at a given path — useful when you do not know the schema ahead of time.

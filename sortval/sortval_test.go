@@ -83,6 +83,14 @@ func TestParseSortSpec(t *testing.T) {
 		{name: "the value itself, descending", expr: ".:desc", want: []string{":desc"}},
 		{name: "colon inside a filter", expr: "Items[At=12:30].Qty", want: []string{"Items[At=12:30].Qty"}},
 		{name: "comma inside a filter", expr: `Tags[Name="a,b"].N,Score`, want: []string{"Tags[Name=a,b].N", "Score"}},
+		{name: "quote inside an unquoted pattern", expr: `[A=x"y],B:desc`, want: []string{`[A="x\"y"]`, "B:desc"}},
+		{name: "whitespace around the direction", expr: "Name : desc", want: []string{"Name:desc"}},
+		{name: "mixed-case direction", expr: "Name:Asc", opts: sortval.ParseOptions{Desc: true}, want: []string{"Name"}},
+		{name: "colon in a map key", expr: "Labels.app:tier", want: []string{"Labels.app:tier"}},
+		{name: "colon in a map key, with a direction", expr: "Labels.app:tier:desc", want: []string{"Labels.app:tier:desc"}},
+		{name: "a suffix that is not a direction is path", expr: "M.a:b,Name:sideways", want: []string{"M.a:b", "Name:sideways"}},
+		{name: "trailing colon is path", expr: "Name:", want: []string{"Name:"}},
+		{name: "key ending in a direction word", expr: "Labels.x:desc:asc", opts: sortval.ParseOptions{Desc: true}, want: []string{"Labels.x:desc"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,10 +117,11 @@ func TestParseSortSpecErrors(t *testing.T) {
 		{"blank", "  ", "must not be empty"},
 		{"leading comma", ",Name", "empty keys"},
 		{"trailing comma", "Name,", "empty keys"},
-		{"unknown direction", "Name:sideways", `unknown direction "sideways"`},
-		{"empty direction", "Name:", "unknown direction"},
 		{"empty path before colon", ":desc", "path before direction is empty"},
+		{"empty path before colon, spaced", " : ASC ", "path before direction is empty"},
 		{"bad path", "Name[", `sort key "Name["`},
+		{"unclosed quoted pattern", `Name,[A="x,B`, `sort key "[A=\"x,B"`},
+		{"projection in a key", "A,B c", `sort key "B c"`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -245,6 +254,28 @@ func TestSortKeyPaths(t *testing.T) {
 	scalars := []gobspect.Value{gobspect.IntValue{V: 3}, gobspect.FloatValue{V: 1.5}, gobspect.UintValue{V: 2}}
 	got = sortval.SortMatches(sortval.SeqOf(scalars), sortval.SortSpec{Keys: ascKeys("")})
 	assert.Equal(t, []gobspect.Value{scalars[1], scalars[2], scalars[0]}, got)
+}
+
+// TestSortByMapKeyWithColon checks that ParseSortSpec reads a colon that
+// does not start a direction as part of the path, so a map key such as
+// "app:tier" can be a sort key, with or without a direction after it.
+func TestSortByMapKeyWithColon(t *testing.T) {
+	row := func(tier string) gobspect.Value {
+		return gobspect.StructValue{Fields: []gobspect.Field{
+			{Name: "Labels", Value: gobspect.MapValue{Entries: []gobspect.MapEntry{
+				{Key: gobspect.StringValue{V: "app:tier"}, Value: gobspect.StringValue{V: tier}},
+			}}},
+		}}
+	}
+	rows := []gobspect.Value{row("b"), row("c"), row("a")}
+	for expr, want := range map[string][]gobspect.Value{
+		"Labels.app:tier":      {rows[2], rows[0], rows[1]},
+		"Labels.app:tier:DESC": {rows[1], rows[0], rows[2]},
+	} {
+		spec, err := sortval.ParseSortSpec(expr, sortval.ParseOptions{})
+		require.NoError(t, err, expr)
+		assert.Equal(t, want, sortval.SortMatches(sortval.SeqOf(rows), spec), expr)
+	}
 }
 
 // TestSortMixedNumbersInInterface is the sweep's gq -sort case: an any
