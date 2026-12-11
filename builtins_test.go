@@ -24,11 +24,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// renderer is the signature of a built-in's render function.
-type renderer = func(raw []byte, timeLayout string) (string, error)
+// blobRenderer is the signature of a built-in's render function.
+type blobRenderer = func(raw []byte, timeLayout string) (string, error)
 
 // requireRender renders raw and fails the test on error.
-func requireRender(t *testing.T, render renderer, raw []byte) string {
+func requireRender(t *testing.T, render blobRenderer, raw []byte) string {
 	t.Helper()
 	s, err := render(raw, "")
 	require.NoError(t, err, "raw %x", raw)
@@ -445,7 +445,7 @@ func TestRenderNetip(t *testing.T) {
 		return b
 	}
 	valid := []struct {
-		render renderer
+		render blobRenderer
 		v      interface {
 			MarshalBinary() ([]byte, error)
 			String() string
@@ -465,7 +465,7 @@ func TestRenderNetip(t *testing.T) {
 	}
 	invalid := []struct {
 		name   string
-		render renderer
+		render blobRenderer
 		raw    []byte
 	}{
 		{"zero Addr", renderAddr, marshal(netip.Addr{})},
