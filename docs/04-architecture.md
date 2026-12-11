@@ -29,6 +29,8 @@ Concrete node types: `StructValue`, `MapValue`, `SliceValue`, `ArrayValue`, `Int
 
 `Format(v Value, opts ...FormatOption) string` walks the AST and produces readable text; `FormatTo` writes the same output to an `io.Writer`. Options such as `WithIndent`, `WithMaxBytes`, `WithBytesFormat`, `WithColor`, and the redaction options adjust the rendering without ever touching the underlying AST.
 
+The renderer writes straight to its writer. The only lookahead is the decision whether a map, slice or array fits on one line, made by a probe that renders into a counter and stops at the inline width or the first line break; a collection found to fit renders its children inline without probing them again. Map keys are rendered once each, for both sorting and output. So rendering takes time and memory proportional to its output, even for deep or adversarial trees. Names from the stream are escaped as they are written, never in the AST, and `FormatScalar` exposes the scalar renderer to the `tabular`, `diff` and `gq` packages so that every surface renders a value alike.
+
 :::examples format-options
 
 Formatting is not the only consumer of the AST. The same `Value` tree feeds several other output surfaces, all covered in depth on the API Guide page:

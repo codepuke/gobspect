@@ -230,7 +230,8 @@ Several `Format` options interact with opaque values:
 - `WithMaxBytes(n)` caps how many raw bytes are rendered before the `…` suffix. Default 64; zero means no limit.
 - `WithBytesFormat(f)` selects the raw-bytes rendering: `BytesHex` (lowercase hex, the default), `BytesBase64`, or `BytesLiteral` (a Go `[]byte{0x0a, …}` literal).
 - `WithRawOpaques(true)` renders the raw bytes instead of the decoded form even when `Decoded` is set — useful for inspecting the wire bytes a decoder consumed. The decoded form remains available in `OpaqueValue.Decoded`.
-- `WithRedactTypes` matches against `OpaqueValue.TypeName`, so opaque values can be redacted by type name like any other value.
+- `WithRedactTypes` matches against `OpaqueValue.TypeName`, so opaque values can be redacted by type name like any other value. A directly encoded opaque value often has an empty `TypeName` (see above); it is matched through the qualified name of the interface that holds it when there is one.
+- A decoded string is printed bare when printable and Go-quoted otherwise, like every other name from the stream, so a custom decoder cannot put terminal escape sequences into `Format` output.
 
 And on the decoding side, `WithTimeFormat(layout)` (an option to `New`, not `Format`) controls the layout of decoded `time.Time` values.
 

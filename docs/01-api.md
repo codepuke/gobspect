@@ -219,7 +219,11 @@ func Format(v Value, opts ...FormatOption) string
 func FormatTo(w io.Writer, v Value, opts ...FormatOption) error
 ```
 
-Structs are always rendered as indented field trees. Maps, slices, and arrays are inlined when the formatted form fits within the inline width (default 72 characters) and indented otherwise. Map entries are sorted by formatted key for deterministic output.
+Structs are always rendered as indented field trees. Maps, slices, and arrays are inlined when their whole single-line form fits within the inline width (default 72 runes) and indented otherwise. Map entries are sorted by their rendered key; keys that render alike (NaN keys, keys that differ only past the `WithMaxBytes` cut, opaque keys with equal decoded text) are ordered by `CanonicalKey`, then by the `CanonicalKey` of their values, so the output never depends on wire order.
+
+The renderer streams its output to the writer and looks ahead only to decide whether a collection fits on one line, with a probe that gives up after the inline width. Rendering therefore takes time proportional to the output, however deep or hostile the tree.
+
+Every name taken from the stream (struct type and field names, map key and element type labels, the `(TypeName)` prefix of interface and opaque values) and every opaque decoded string is written bare when it is printable, and Go-quoted with escapes otherwise. String values are always quoted. A crafted stream therefore cannot put terminal escape sequences or forged lines into the output. The AST itself keeps every name raw.
 
 The full option set:
 
@@ -233,9 +237,20 @@ func WithMapOrder(order MapOrder) FormatOption    // MapOrderSorted (default) or
 func WithColor(scheme ColorScheme) FormatOption   // syntax highlighting via a ColorScheme
 func WithRedactKeys(cfg RedactConfig) FormatOption
 func WithRedactTypes(cfg RedactTypesConfig) FormatOption
+func WithUnquotedStrings(b bool) FormatOption     // strings and decoded text bare and unescaped, for cell writers
 ```
 
 :::examples format-options
+
+### Scalars
+
+`FormatScalar` is the one scalar renderer behind `Format`, the `tabular` and `diff` packages and `gq`:
+
+```go
+func FormatScalar(v Value, opts ...FormatOption) (string, bool)
+```
+
+It renders a bool, number, string, `[]byte`, nil or opaque value, or an interface holding one, exactly as `Format` does, and returns `false` for composites. Floats keep a `.0` suffix when integer-valued, so they read differently from ints; `NaN`, `+Inf` and `-Inf` render as such. `WithUnquotedStrings(true)` writes strings and opaque decoded text bare, exactly as stored, for writers such as CSV that quote and escape cells themselves; that text can hold any byte, so never send it to a terminal unescaped.
 
 ### Byte rendering
 
@@ -266,9 +281,11 @@ type RedactConfig struct {
 }
 ```
 
-`WithRedactKeys` matches struct field names and formatted map keys exactly (case-sensitive; no globs or regex). `WithRedactTypes` takes a `RedactTypesConfig` with a `Types` list checked against `StructValue`, `InterfaceValue`, and `OpaqueValue` type names. The two may be combined.
+`WithRedactKeys` matches exactly (case-sensitive; no globs or regex): struct fields by name, map entries with string keys by the key's raw value (`"password"`, not the quoted rendering), and bool or numeric keys by their rendering (`"42"`). Interface wrappers around a key are looked through; other keys never match.
 
-When `TextLength` is 0, single-line values are replaced by fill characters matching their rendered rune length, while multi-line values (such as nested structs) are replaced by exactly three fill characters (`***`). Set `TextLength > 0` to always emit that exact count.
+`WithRedactTypes` takes a `RedactTypesConfig` with a `Types` list checked against `StructValue`, `InterfaceValue`, and `OpaqueValue` type names. gob names one type two ways: a directly encoded value carries its bare name (`Time`), and a value stored in an interface carries the package-qualified name it was registered under (`time.Time`). A configured name matches either. A bare name such as `Time` also matches qualified names with that bare form, and a qualified one such as `time.Time` also matches a value whose only name is the bare `Time`, so either spelling redacts every `time.Time`. A qualified name never matches a differently qualified interface value (`mytime.Time`), but since a direct value carries no package, it does match a direct value of any type with the same bare name. Leading `*`s are ignored. The two options may be combined.
+
+When `TextLength` is 0, single-line values are replaced by fill characters matching their rendered rune length, while multi-line values (such as nested structs) are replaced by exactly three fill characters (`***`). This applies to both options. Set `TextLength > 0` to always emit that exact count.
 
 :::examples redact-output
 
@@ -332,7 +349,7 @@ func (s *Schema) JSONIndent(prefix, indent string) ([]byte, error)
 func (s *Schema) TypeByName(name string) (*TypeDecl, bool)
 ```
 
-`String` produces a Go-style type declaration block. `SchemaWithColor` and `SchemaWithIndent` are the rendering options; `JSON` emits a machine-readable array of declarations for code generators and compatibility checkers.
+`String` produces a Go-style type declaration block. `SchemaWithColor` and `SchemaWithIndent` are the rendering options; `JSON` emits a machine-readable array of declarations for code generators and compatibility checkers. Names are escaped as `Format` escapes them when rendered, but stored raw in the `Schema`, so `TypeByName` and `query.SchemaAt` look them up exactly as the stream spells them.
 
 If you already hold a `[]TypeInfo` (from `Stream.Types`), `FormatSchema` converts it directly:
 
@@ -340,7 +357,15 @@ If you already hold a `[]TypeInfo` (from `Stream.Types`), `FormatSchema` convert
 func FormatSchema(types []TypeInfo) *Schema
 ```
 
-Types with mechanically generated names (like `"[]int"`) are excluded from the top level; anonymous types appear only inline within other declarations.
+Every named type is declared under its gob name. Anonymous composites, which gob names the way `reflect` prints them (`[]main.Item`, `map[string]*main.Node`), and anonymous struct literals are not declared; they are written inline, built from the type graph, so they refer to other types by their declared names (`[]Item`, `map[string]Node`). gob sends some struct and opaque types with no name at all: map key and element types, array element types, and the element types of slices of pointers, whenever the type is first reached that way. Each one gets a synthetic declaration, named after the type as it appears in its parent's reflect name (`zzKey` from `map[main.zzKey]string`) when that name is free, and `typeN`, after its type ID, otherwise. An anonymous composite that refers to itself, or whose inline form would be very long, is declared as `typeN` too. Each expression is computed once, so building a schema takes time proportional to the type table, whatever cycles a crafted stream defines.
+
+## Canonical keys
+
+```go
+func CanonicalKey(v Value) string
+```
+
+`CanonicalKey` returns a binary string that identifies a value up to structural identity, for sorting, hashing and matching values rather than for display. It is injective: two values share a key if and only if they are structurally identical. That means the same node kinds; the same names, byte for byte (type, field and interface names, opaque `TypeName` and `Encoding`, and the `TypeName`, `KeyType` and `ElemType` labels of composites); the same scalar payloads, with floats compared by bit pattern (a `NaN` equals a `NaN` with the same payload, and `-0` differs from `0`) and strings, bytes and raw blobs compared untruncated; elements in the same order; and, for maps, the same entries in any order. `GobTypeID`, which is scoped to one stream, and `OpaqueValue.Decoded`, which a decoder derives from `Raw`, do not participate. A Go nil `Value`, and an `InterfaceValue` holding one, count as `NilValue`, as in `Unwrap`.
 
 ## Stream statistics
 

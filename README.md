@@ -254,6 +254,14 @@ These options are passed to `Format(v, ...FormatOption)`:
 | `WithBytesFormat(f)` | `FormatOption` | How `BytesValue` and `OpaqueValue.Raw` are rendered: `BytesHex` (default), `BytesBase64`, or `BytesLiteral`. When set explicitly, the printable-UTF-8 shortcut is suppressed. |
 | `WithRedactKeys(cfg)` | `FormatOption` | Redact values at render time when the field or map-key name matches. See [Redacting sensitive fields](#redacting-sensitive-fields). |
 | `WithRedactTypes(cfg)` | `FormatOption` | Redact values whose type name matches. Supports custom fill character and length. May be combined with `WithRedactKeys`. |
+| `WithInlineWidth(n)` | `FormatOption` | Widest single-line form, in runes, of a map, slice or array rendered inline. Default: 72. Negative = always indented. |
+| `WithMapOrder(o)` | `FormatOption` | `MapOrderSorted` (default: by rendered key, ties broken by `CanonicalKey`) or `MapOrderInsertion` (wire order). |
+| `WithColor(scheme)` | `FormatOption` | Syntax highlighting, e.g. `ANSIColorScheme`. |
+| `WithUnquotedStrings(bool)` | `FormatOption` | Write strings and decoded opaque text bare and unescaped, for writers that escape cells themselves. |
+
+Names from the stream (type, field and type-label names) and decoded opaque strings are printed bare when printable and Go-quoted otherwise; string values are always quoted. A crafted stream cannot put terminal escape sequences or forged lines into `Format` output. Rendering streams to the writer and takes time linear in the output, however deep the tree.
+
+`FormatScalar(v, opts...)` renders one scalar (bool, number, string, bytes, nil, opaque, or an interface holding one) exactly as `Format` would, and reports `false` for composites. The `tabular`, `diff` and `gq` packages use it, so a value reads the same everywhere.
 
 `WithTimeFormat(layout)` is an **`Inspector`-level option** passed to `New()`, not to `Format()`. It re-registers the `time.Time` decoder with a custom Go time layout. Default: `time.RFC3339Nano`.
 
@@ -298,7 +306,11 @@ out := gobspect.Format(v,
 
 Both options may be combined; a value is redacted if it matches either rule.
 
-Key matching for struct fields is by exact field name. For map entries, matching is by the formatted key string (e.g., `"\"password\""` for a string map key `"password"`). Case-sensitive exact match only.
+Key matching for struct fields is by exact field name. For map entries with string keys, matching is by the key's raw value (`"password"` matches the key `"password"`); bool and numeric keys match their rendering (`"42"`), and interface wrappers around a key are looked through. Case-sensitive exact match only.
+
+Type matching ignores leading `*`s and accepts either spelling of a type gob names two ways: a value encoded directly carries the bare name (`Time`), while a value in an interface field carries the qualified name it was registered under (`time.Time`). `"Time"` and `"time.Time"` both redact every `time.Time`. A qualified name never matches a differently qualified interface value, but since a direct value carries no package, `"time.Time"` also redacts a direct value of another type named `Time`.
+
+With `TextLength: 0`, a single-line value becomes as many fill characters as its rendering has runes, and a multi-line value becomes three.
 
 ## Built-in opaque decoders
 
