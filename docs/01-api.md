@@ -360,7 +360,7 @@ By default an `InterfaceValue`'s `TypeName` participates in comparison — for a
 
 Six subpackages build on the core AST.
 
-**`github.com/codepuke/gobspect/query`** — path-based navigation of `Value` trees without type switches: `query.Get(root, "Orders.0.Customer.Name")`, wildcards (`Orders.*.Name`), negative indexes, recursive descent (`..Price`), and filters (`..[Status=active]`). The convenience functions (`Get`, `All`, `Keys`, `AllSeq`) panic on syntactically invalid path expressions, following the `regexp.MustCompile` convention; `Parse` plus the path-typed variants (`GetPath`, `AllPath`, ...) give error-based handling.
+**`github.com/codepuke/gobspect/query`** — path-based navigation of `Value` trees without type switches: `query.Get(root, "Orders.0.Customer.Name")`, wildcards (`Orders.*.Name`), negative indexes, recursive descent (`..Price`), and filters (`..[Status=active]`). The string-taking convenience functions (`Get`, `All`, `AllSeq`, `Keys`, `MustGet`, `MustAll`) panic on syntactically invalid path expressions, following the `regexp.MustCompile` convention, and `MustGet`/`MustAll` also panic when nothing matches; `Parse` plus the path-typed variants (`GetPath`, `AllPath`, ...) give error-based handling.
 
 :::examples query-get
 
