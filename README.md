@@ -120,7 +120,7 @@ for v, err := range stream.Values() {
 
 `Values` returns an `iter.Seq2[Value, error]` that yields each decoded value as it is read, without buffering the entire stream first. An early `break` is safe and stops decoding immediately. A reader that doesn't implement `io.ByteReader` is wrapped in a `bufio.Reader`, so it may have been read ahead of the last value; pass a `*bytes.Reader` or your own `*bufio.Reader` if you need to resume reading exactly where decoding stopped.
 
-> **Note:** A `Stream` is single-use. Calling `Values` on an already-consumed `Stream` panics. Create a new `Stream` with `ins.Stream(r)` for each pass.
+> **Note:** A `Stream` is single-use. Calling `Values`, `Messages`, or `Stats` on a `Stream` that has already been read yields `gobspect.ErrStreamConsumed` instead of reading. `Collect` and `Schema` finish whatever a decoding pass left. Create a new `Stream` with `ins.Stream(r)` for each pass.
 
 **When to prefer `Values` over `Collect`:**
 - The stream is large and you want to process or discard each value before reading the next.
@@ -355,7 +355,9 @@ Hard limits are always enforced regardless of options: 64 MiB per message, 65536
 
 The decoder does not panic on malformed input. All errors are returned. `Stream.Collect` returns partial results alongside any error: a stream that decodes successfully up to a corrupt message returns those values plus the error. The `Values` iterator similarly stops and yields `(nil, err)` on the first error.
 
-Every stream error is a `*gobspect.DecodeError` carrying the message index, the byte offset where decoding stopped, and a path to the failing item (`.Lines[1].Qty`). A stream truncated partway through a message matches `io.ErrUnexpectedEOF` under `errors.Is`; a stream that ends cleanly between messages just ends the iteration.
+Every stream decoding error is a `*gobspect.DecodeError` carrying the message index, the byte offset where decoding stopped, and a path to the failing item (`.Lines[1].Qty`). A stream truncated partway through a message matches `io.ErrUnexpectedEOF` under `errors.Is`; a stream that ends cleanly between messages just ends the iteration.
+
+Framing errors, read-limit errors, and bad type definitions are fatal and sticky: once a `Stream` has returned one, every later call returns the same error rather than reading on from a position it can no longer trust. A single value that fails to decode is not fatal; `WithSkipCorruptValues` skips such values and keeps going.
 
 ## Query
 

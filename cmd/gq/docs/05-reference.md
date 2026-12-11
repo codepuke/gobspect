@@ -26,7 +26,7 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 |------|---------|-------------|
 | `-f`, `-file` | stdin | Input file path; if omitted, reads from stdin. Compressed input (gzip, zstd, xz, bzip2, single-file zip) is detected by content and decompressed automatically — see the Overview page |
 | `-read-limit N` | 0 | Maximum decompressed bytes to read from the input; 0 = no limit. Errors out instead of decoding past the cap |
-| `-skip-errors` | false | Skip value messages that fail to decode and continue; type-definition errors remain fatal |
+| `-skip-errors` | false | Skip values that fail to decode and continue; framing errors (truncation, bad lengths, `-read-limit`) and type-definition errors remain fatal |
 
 ### Mode selectors
 
@@ -131,7 +131,10 @@ So `-format csv` with `-stats`, `-sort` with `-schema`, `-color` with `-types`, 
 
 ## Robustness and untrusted input
 
-**Partially corrupt streams.** By default, the first value message that fails to decode aborts the run with exit 1. With `-skip-errors`, `gq` skips the failing value message and continues with the rest of the stream — useful for salvaging data from a truncated or partially corrupted file. Type-definition errors remain fatal even with `-skip-errors`: once a type definition is unreadable, every later value referencing it would be garbage, so there is nothing safe to continue with.
+**Partially corrupt streams.** By default, the first value that fails to decode aborts the run with exit 1. With `-skip-errors`, `gq` skips the failing value and continues with the rest of the stream — useful for salvaging the intact records of a partially corrupted file. Some errors remain fatal even with `-skip-errors`:
+
+- **Framing errors** — a truncated stream, a corrupt length prefix, or input past the `-read-limit` cap. Once a message boundary is lost, `gq` can no longer tell where the next message starts, so the run stops there with exit 1. In the default streaming output, a file truncated mid-message still prints every value before the cut, then the error.
+- **Type-definition errors**, including a definition that an interface value pulls in from a later message. Once a type definition is unreadable, every later value referencing it would be garbage, so there is nothing safe to continue with.
 
 ```sh
 gq -skip-errors -f damaged.gob

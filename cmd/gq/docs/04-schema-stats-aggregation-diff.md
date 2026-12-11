@@ -53,11 +53,53 @@ gq -schema -schema-format json -f data.gob
 
 The output is a JSON array of type declarations with `name`, `kind`, and kind-specific keys (`fields`, `target`, `annotation`).
 
-For a lower-level view, `-types` prints the raw wire-format type definitions as JSON — the type IDs, field deltas, and element type references exactly as they appear in the stream. It is mostly useful for debugging gob encodings themselves; for everyday "what's in this file" questions, `-schema` is the friendlier answer.
+For a lower-level view, `-types` prints the raw wire-format type definitions as JSON — each type's stream-scoped ID, name and kind, its fields with their type IDs, and its key and element type references, exactly as they appear in the stream. It is mostly useful for debugging gob encodings themselves; for everyday "what's in this file" questions, `-schema` is the friendlier answer.
 
 ```sh
 gq -types -f data.gob
 ```
+
+For a stream holding one `[]LineItem`:
+
+```json
+[
+  {
+    "id": 66,
+    "name": "",
+    "kind": "slice",
+    "elem": {
+      "id": 64,
+      "name": "LineItem"
+    }
+  },
+  {
+    "id": 64,
+    "name": "LineItem",
+    "kind": "struct",
+    "fields": [
+      {
+        "name": "SKU",
+        "typeId": 6
+      },
+      {
+        "name": "Quantity",
+        "typeId": 2
+      },
+      {
+        "name": "PlacedAt",
+        "typeId": 65
+      }
+    ]
+  },
+  {
+    "id": 65,
+    "name": "Time",
+    "kind": "gob-encoder"
+  }
+]
+```
+
+Definitions appear in wire order, and an unnamed type such as the slice has an empty `name`. Keys are lowercase, as in `-schema -schema-format json`, and `kind` is one of `struct`, `map`, `slice`, `array`, `gob-encoder`, `binary-marshaler`, or `text-marshaler`; keys that don't apply to a kind are omitted.
 
 ## Stream statistics
 
@@ -79,14 +121,14 @@ by type:
     ...
 ```
 
-The per-type breakdown lists how many values of each type appear and how many bytes they occupy. For struct types it goes one level deeper: a field-presence table showing what fraction of values carry each field. Because gob omits zero-valued fields on the wire, presence percentages double as a quick profile of your data — a field at 12% is zero-valued in 88% of records.
+The per-type breakdown lists how many values of each type appear and how many bytes they occupy. Types are those of the top-level values as written on the wire, so a stream of plain `int` or `string` values gets an `int` or `string` row marked `(builtin)`. The counts include the extra messages gob writes when an interface field holds a type the stream has not seen yet — its type definitions count as type-definition messages, the rest toward the value that pulled them in. For struct types it goes one level deeper: a field-presence table showing what fraction of values carry each field. Because gob omits zero-valued fields on the wire, presence percentages double as a quick profile of your data — a field at 12% is zero-valued in 88% of records.
 
 The `opaque values` line counts binary blobs from `GobEncoder`-style types: how many `gq` decoded with a built-in decoder (such as `time.Time` or `math/big.Int`) versus how many it could only show as raw bytes.
 
-Pair with `-format json` for machine-readable statistics suitable for scripting or trend tracking:
+Pair with `-format json` for machine-readable statistics suitable for scripting or trend tracking. The keys are lowercase (`totalMessages`, `byType`, `valueCount`, `bodyBytes`, `fieldPresence`, ...) and each type's `kind` is a string:
 
 ```sh
-gq -stats -format json -f data.gob | jq '.ByType[0]'
+gq -stats -format json -f data.gob | jq '.byType[0]'
 ```
 
 `-stats` supports only two output formats: `pretty` (the default) and `json`. Anything else is a usage error.

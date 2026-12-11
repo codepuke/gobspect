@@ -78,7 +78,13 @@ for v, err := range ins.Stream(r).Values() {
 
 `Collect` drains the remainder of the stream and returns all values at once. If iteration was partially consumed, it returns only the values not yet yielded; on error it returns the values collected so far alongside the error.
 
-A `Stream` is **single-use**: calling `Values` (or `Messages`) a second time, or after a draining helper, panics. It is not safe for concurrent use, and it does not own its reader — close the underlying `io.Reader` yourself if needed.
+A `Stream` is **single-use**. `Values`, `Messages`, and `Stats` each read the stream from its start, so they need a fresh `Stream`: called on one that has already been read, they return (or yield, as the first and only element) the sentinel `ErrStreamConsumed` instead of reading. `Collect` and `Schema` drain whatever a decoding pass left — after a partial `Values` loop they pick up where it stopped, and after a completed pass `Collect` returns nothing — but they too return `ErrStreamConsumed` after `Messages`, which reads frames without registering type definitions. To read the data again, create a new `Stream`.
+
+```go
+var ErrStreamConsumed = errors.New("gobspect: stream already consumed")
+```
+
+A `Stream` is not safe for concurrent use, and it does not own its reader — close the underlying `io.Reader` yourself if needed.
 
 ### Type metadata during iteration
 
@@ -90,6 +96,20 @@ func (s *Stream) TypeByID(id int) (TypeInfo, bool)
 ```
 
 `Types` returns the live slice of `TypeInfo` in wire order; it grows as decoding proceeds, and the returned slice must not be mutated (copy with `slices.Clone` for a snapshot). By the time a value is yielded, every type its type graph references is already present and cross-references (`TypeRef.Name`) are resolved. `TypeByID` gives O(1) lookup by stream-scoped type ID — pair it with a value's `TypeID()` method to find the definition for the value you just received.
+
+```go
+type TypeInfo struct {
+    ID     int         `json:"id"`
+    Name   string      `json:"name"`
+    Kind   TypeKind    `json:"kind"`
+    Fields []FieldInfo `json:"fields,omitempty"` // KindStruct: {name, typeId}
+    Key    *TypeRef    `json:"key,omitempty"`    // KindMap: {id, name}
+    Elem   *TypeRef    `json:"elem,omitempty"`   // KindMap, KindSlice, KindArray
+    Len    int         `json:"len,omitempty"`    // KindArray
+}
+```
+
+`TypeKind` is one of `KindStruct`, `KindMap`, `KindSlice`, `KindArray`, `KindGobEncoder`, `KindBinaryMarshaler`, or `KindTextMarshaler`. Its zero value is `KindInvalid`, so a kind that was never set can't pass for a struct; `KindBuiltin` marks the types gob predefines (`int`, `string`, ...), which never appear in `Types` but do in `Stats`. A `TypeKind` marshals to text as its `String` form — `"struct"`, `"gob-encoder"`, and so on — so `json.Marshal(stream.Types())` produces the same lowercase keys and string kinds as `Schema.JSON`.
 
 :::examples stream-types
 
@@ -111,7 +131,7 @@ type MessageInfo struct {
 func (m MessageInfo) IsTypeDef() bool
 ```
 
-This is a cheap way to profile per-message sizes or locate message boundaries. `Messages` consumes the stream just like `Values` does, and unlike `Values` it does not register type definitions — if you need both decoded values and framing, run two streams over the data.
+This is a cheap way to profile per-message sizes or locate message boundaries. `Messages` consumes the stream just like `Values` does, and unlike `Values` it does not register type definitions — if you need both decoded values and framing, run two streams over the data. It reports frames, not values: an interface value that continues into later messages shows up as several messages, the later ones starting with a type definition or with the concrete type's ID. `Stats` accounts for those continuation messages as part of their value.
 
 ### Skip counting
 
@@ -119,11 +139,11 @@ This is a cheap way to profile per-message sizes or locate message boundaries. `
 func (s *Stream) SkipCount() int
 ```
 
-Reports how many corrupt value messages have been skipped so far under `WithSkipCorruptValues`. Always zero in strict mode.
+Reports how many corrupt values have been skipped so far under `WithSkipCorruptValues`; a skipped value counts once, however many continuation messages it spanned. Always zero in strict mode.
 
 ### Errors
 
-Every error a `Stream` returns — from `Values`, `Collect`, `Messages`, `Schema`, or `Stats` — is a `*DecodeError`:
+Every decoding error a `Stream` returns — from `Values`, `Collect`, `Messages`, `Schema`, or `Stats` — is a `*DecodeError`:
 
 ```go
 type DecodeError struct {
@@ -140,6 +160,10 @@ func (e *DecodeError) Unwrap() error
 `Path` uses Go-like syntax: `.Field` for a struct field, `[3]` for a slice or array element, `["key"]` for the value under a scalar map key, `{key 3}` or `{value 3}` for the key or value of the fourth map entry when the key can't be shown, and `.(T)` for an interface's concrete value. Paths deeper than 32 segments keep their outer and inner 16. `Path` is empty for failures outside a value, such as framing or type definitions.
 
 Use `errors.AsType[*gobspect.DecodeError]` (or `errors.As`) to read the position, and `errors.Is` to match the cause. A stream that ends partway through a message — including in the middle of a value whose interface fields continue into a later message — matches `io.ErrUnexpectedEOF`. A stream that ends cleanly between messages simply ends the iteration, so no error ever matches `io.EOF`.
+
+Some errors are **fatal**: framing errors (a bad length prefix, a truncated stream, an I/O error, the `WithReadLimit` cap), a message whose type ID can't be read, and a bad type definition, whether it arrives between values or inside one. After a fatal error the decoder can no longer tell where the next message starts or which types later values use, so the error is sticky: every later call on the `Stream` — `Values`, `Messages`, `Collect`, `Schema`, `Stats` — returns that same error instead of reading on. A value that fails to decode inside an intact message is not fatal: `Values` stops with its error, but the stream stands at the next message, and `Collect` carries on from there. `WithSkipCorruptValues` skips exactly these non-fatal failures.
+
+The one error that isn't a `*DecodeError` is `ErrStreamConsumed`, which reports misuse rather than bad data.
 
 ## The Value AST
 
@@ -293,7 +317,7 @@ Two edge cases keep the output lossless and valid:
 func (s *Stream) Schema() (*Schema, error)
 ```
 
-Each value message is decoded and discarded at once — only type information survives, so memory doesn't grow with the number of values — and a partial schema is returned alongside any error. There is no types-only fast path; the stream must be fully decoded to reach every definition, because an interface value can carry definitions in the middle of its bytes.
+Each value message is decoded and discarded at once — only type information survives, so memory doesn't grow with the number of values — and a partial schema is returned alongside any error. Like `Collect`, `Schema` may follow a partial `Values` loop or `Stats`, and still covers every type definition since the start of the stream. There is no types-only fast path; the stream must be fully decoded to reach every definition, because an interface value can carry definitions in the middle of its bytes.
 
 :::examples schema-extract
 
@@ -326,9 +350,11 @@ Types with mechanically generated names (like `"[]int"`) are excluded from the t
 func (s *Stream) Stats() (*Stats, error)
 ```
 
-`Stats` reports total message and body-byte counts, the split between type-definition and value messages, opaque decoder coverage (`DecodedOpaques` / `UndecodedOpaques`), and the count of messages skipped under `WithSkipCorruptValues`. Its `ByType` slice of `TypeStats` breaks values down by top-level type — value count, total body bytes, and per-field presence rates (`FieldPresence`), which reveal how often gob omitted each zero-valued struct field.
+`Stats` reports total message and body-byte counts, the split between type-definition and value messages, opaque decoder coverage (`DecodedOpaques` / `UndecodedOpaques`), and the count of values skipped under `WithSkipCorruptValues`. Its `ByType` slice of `TypeStats` breaks values down by top-level wire type — value count, total body bytes, and per-field presence rates (`FieldPresence`), which reveal how often gob omitted each zero-valued struct field.
 
-A `Stats` always describes a completely drained stream; on error, `Stats` returns `(nil, err)` rather than a partial pass. Render with `Stats.Format(w)` for a human-readable table, or `Stats.JSON()` / `Stats.JSONIndent` for aggregation across many files.
+The counts cover every message, including the continuation messages an interface value pulls in: each one counts once, as a type-definition message or as one of its value's messages, so `TotalMessages` equals `TypeDefMessages + ValueMessages` unless values were skipped. Top-level scalars are grouped by their builtin wire type (`int`, `string`, ...) with `Kind` `KindBuiltin`. `ByType` is sorted by value count, then name, then type ID, so the order is deterministic.
+
+A `Stats` always describes a completely drained stream; on error, `Stats` returns `(nil, err)` rather than a partial pass. It discards each value once counted, so memory stays flat on large streams. Render with `Stats.Format(w)` for a human-readable table, or `Stats.JSON()` / `Stats.JSONIndent` for aggregation across many files. The JSON uses lowercase keys like the rest of the library's JSON (`totalMessages`, `byType`, `typeId`, `valueCount`, `fieldPresence`, ...), and kinds are strings.
 
 ## Comparing values
 

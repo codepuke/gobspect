@@ -73,10 +73,12 @@ Register your own decoder with `Inspector.RegisterDecoder`, keyed by type name. 
 
 Gob streams are sequential and self-describing: type definitions arrive inline, interleaved with values. The decoder maintains a per-stream type registry and processes messages in order:
 
-1. Read the message byte count.
+1. Read the message byte count, then the whole message body.
 2. If the type ID is negative, it is a type definition. Decode it and register it.
-3. If the type ID is positive, it is a value. Look up the type and decode the value into the AST.
+3. If the type ID is positive, it is a value. Look up the type and decode the value into the AST. An interface field whose concrete type is new to the stream can continue into later messages, which carry the type definitions it needs and then the rest of the value; those are read as part of the same value.
 4. Repeat until EOF.
+
+Every accessor on a `Stream` runs this one loop and projects its results: `Values` keeps the decoded values, `Messages` reads only the frames, and `Stats` counts every message the loop reads, continuation messages included. Message bodies are fully buffered before decoding, so values are decoded straight from the byte slice; decoded strings, byte slices and opaque blobs are copies, so a retained value never keeps its message's buffer alive.
 
 The decoder yields one `Value` per top-level `Encode` call in the original stream; a stream may contain any number of values. On the wire, gob wraps non-struct top-level values in a synthetic single-field struct — gobspect strips that wrapper, so an encoded `int` yields an `IntValue` directly.
 
@@ -89,7 +91,7 @@ stream := ins.Stream(r)
 
 :::examples stream-values
 
-Because type IDs are scoped to a single stream, each call to `Inspector.Stream` builds a fresh registry; a `Stream` is single-use.
+Because type IDs are scoped to a single stream, each call to `Inspector.Stream` builds a fresh registry; a `Stream` is single-use. `Values`, `Messages` and `Stats` read from the start of the stream, so calling one on a `Stream` that has already been read returns `ErrStreamConsumed` rather than silently starting mid-stream; `Collect` and `Schema` drain whatever a decoding pass left.
 
 ## Packages
 
@@ -114,9 +116,11 @@ The `gq` and `decompress` subpackages are libraries in their own right so that f
 
 The decoder operates on untrusted input. It never panics: all size fields are bounds-checked before allocation, and every failure is returned as an error. Partial results are preserved where possible — `Stream.Collect` returns the values decoded before an error alongside the error itself.
 
-Every error a `Stream` returns is a `*gobspect.DecodeError`, which records the index of the message being read, the byte offset where decoding stopped, and a path to the failing item inside the value, such as `.Orders[3].Customer.(main.Person).Name`. The path is collected as the recursive decoder unwinds, at constant cost per level, and rendered once. The cause sits in `Err` and is visible to `errors.Is`: a stream that ends partway through a message matches `io.ErrUnexpectedEOF`, so a truncated file is never mistaken for a clean end. Only a stream that ends exactly between messages finishes without an error.
+Every decoding error a `Stream` returns is a `*gobspect.DecodeError`, which records the index of the message being read, the byte offset where decoding stopped, and a path to the failing item inside the value, such as `.Orders[3].Customer.(main.Person).Name`. The path is collected as the recursive decoder unwinds, at constant cost per level, and rendered once. The cause sits in `Err` and is visible to `errors.Is`: a stream that ends partway through a message matches `io.ErrUnexpectedEOF`, so a truncated file is never mistaken for a clean end. Only a stream that ends exactly between messages finishes without an error.
 
-For streams that may contain occasional bad records, `WithSkipCorruptValues` tells the inspector to skip individual corrupt value messages and keep going, counting them in `Stream.SkipCount`. Framing errors and errors in type-definition messages remain fatal, including definitions an interface value pulls in from later messages: they would leave the decoder out of step with the message boundaries, or the type registry inconsistent.
+Errors are either fatal or confined to one value. Framing errors (a bad length prefix, a truncated stream, an I/O error, the read limit), an unreadable type ID, and errors in type-definition messages, including definitions an interface value pulls in from later messages, are fatal: they leave the decoder out of step with the message boundaries, or the type registry inconsistent. A fatal error is sticky: every later call on the `Stream` returns the same error rather than reading on from a position that can no longer be trusted. A value that fails to decode inside an intact message is not fatal; the stream stands at the next message.
+
+For streams that may contain occasional bad records, `WithSkipCorruptValues` tells the inspector to skip values that fail to decode and keep going, counting them in `Stream.SkipCount`. It never skips a fatal error.
 
 Hard limits are enforced per message: 64 MiB (1<<26) maximum message size, 65536 maximum struct fields, and 1<<30 maximum elements in slices, maps, and arrays. On top of those fixed guards, `WithReadLimit` caps the total bytes read from a stream — useful when the input's size is not known in advance:
 

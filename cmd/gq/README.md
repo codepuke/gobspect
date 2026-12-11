@@ -77,7 +77,7 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 | `-sort-desc` | `false` | Default direction for entries without an explicit suffix |
 | `-sort-fold` | `false` | Case-insensitive string comparison in sort |
 | `-sort-drop-missing` | `false` | Exclude rows missing all sort keys |
-| `-skip-errors` | `false` | Skip value messages that fail to decode and continue; type-def errors remain fatal |
+| `-skip-errors` | `false` | Skip values that fail to decode and continue; framing errors (truncation, bad lengths, `-read-limit`) and type-def errors remain fatal |
 | `-diff PATH` | `""` | Structural diff from the `PATH` file (before) to the input (after), aligned by index; exits 0 when identical, 1 when they differ, 2 on error |
 | `-count` | `false` | After filtering, print the number of matches and exit |
 | `-sum PATH` | `""` | Sum a numeric path over the matches and exit |
@@ -304,7 +304,7 @@ by type:
 Pair with `-format json` for machine-readable output suitable for aggregation:
 
 ```sh
-gq -stats -format json -f data.gob | jq '.ByType[0]'
+gq -stats -format json -f data.gob | jq '.byType[0]'
 ```
 
 ### Schema (`-schema`)
