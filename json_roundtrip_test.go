@@ -590,3 +590,53 @@ func TestToJSONTo(t *testing.T) {
 		assert.ErrorIs(t, gobspect.ToJSONTo(&w, v), errWriteLimit)
 	})
 }
+
+// maxWriter discards what it is given, recording the total and the largest
+// single write.
+type maxWriter struct{ total, max int }
+
+func (w *maxWriter) Write(p []byte) (int, error) {
+	w.total += len(p)
+	w.max = max(w.max, len(p))
+	return len(p), nil
+}
+
+// TestToJSONTo_DeepValuesStream checks that a deep value is written as it
+// is produced. ToJSONTo flushed only when a node closed, so it held the
+// whole opening text of a deep descent: a 9 KB stream nesting a slice type
+// 9000 deep took 2.78 GB under gq -format json.
+func TestToJSONTo_DeepValuesStream(t *testing.T) {
+	t.Parallel()
+	const flushSize = 32 << 10 // json.go's jsonFlushSize
+	nest := func(depth int) gobspect.Value {
+		var v gobspect.Value = gobspect.NilValue{}
+		for range depth {
+			v = gobspect.SliceValue{ElemType: "S", Elems: []gobspect.Value{v}}
+		}
+		return v
+	}
+	cases := []struct {
+		name  string
+		depth int
+		opts  []gobspect.JSONOption
+		// line is the longest line the output holds; a write may run a few
+		// lines past the flush size.
+		line int
+	}{
+		{"compact", 5000, nil, 0},
+		{"indented", 1000, []gobspect.JSONOption{gobspect.WithJSONIndent("", "  ")}, 2 * 2 * 1000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			v := nest(tc.depth)
+			var w maxWriter
+			require.NoError(t, gobspect.ToJSONTo(&w, v, tc.opts...))
+			whole, err := gobspect.ToJSON(v, tc.opts...)
+			require.NoError(t, err)
+			assert.Equal(t, len(whole), w.total)
+			assert.Greater(t, w.total, 8*flushSize, "the test value is too small to tell")
+			assert.LessOrEqual(t, w.max, flushSize+4*tc.line+256)
+		})
+	}
+}

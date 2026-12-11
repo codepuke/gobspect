@@ -73,8 +73,10 @@ func ToJSONIndent(v Value, prefix, indent string, opts ...JSONOption) ([]byte, e
 }
 
 // ToJSONTo writes the JSON form of v, as produced by [ToJSON], to w. It
-// writes in chunks as the document is produced rather than building it in
-// memory first, and returns the first write error.
+// writes in chunks of about 32 KiB as the document is produced rather than
+// building it in memory first, so it holds no more than a chunk and the
+// text of one member at a time, however large or deep v is. It returns the
+// first write error.
 func ToJSONTo(w io.Writer, v Value, opts ...JSONOption) error {
 	e := newJSONEncoder(w, opts)
 	e.value(v)
@@ -299,9 +301,6 @@ func (e *jsonEncoder) close(f jsonFrame) {
 	switch f.via {
 	case StepField, StepMapValue:
 		e.endObject() // the field or entry object
-	}
-	if len(e.buf) >= jsonFlushSize {
-		e.flush()
 	}
 }
 
@@ -580,11 +579,13 @@ func (e *jsonEncoder) end(bracket byte) {
 		e.newline()
 	}
 	e.buf = append(e.buf, bracket)
+	e.maybeFlush()
 }
 
 // element starts the next member of the innermost object or array: a comma
 // after an earlier member, then, when indenting, a new line.
 func (e *jsonEncoder) element() {
+	e.maybeFlush()
 	n := len(e.levels) - 1
 	if e.levels[n] {
 		e.buf = append(e.buf, ',')
@@ -622,6 +623,17 @@ func (e *jsonEncoder) newline() {
 		e.pad += e.pad
 	}
 	e.buf = append(e.buf, e.pad[:n]...)
+}
+
+// maybeFlush flushes the buffer once it holds jsonFlushSize bytes. Every
+// member and every closing bracket passes through it, so the buffer holds at
+// most jsonFlushSize bytes plus one member's text, however deep the value:
+// checking only when a node closes held the whole of a deep descent's
+// opening text in memory.
+func (e *jsonEncoder) maybeFlush() {
+	if e.w != nil && len(e.buf) >= jsonFlushSize {
+		e.flush()
+	}
 }
 
 // flush writes the buffered output to w, if the encoder has one, keeping

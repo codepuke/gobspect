@@ -344,7 +344,7 @@ func WithNonFiniteAsNull(b bool) JSONOption
 func WithLargeIntsAsStrings(b bool) JSONOption
 ```
 
-`ToJSONTo` writes the same document to an `io.Writer` in chunks as it is produced, instead of building it in memory first, and returns the first write error. `ToJSONIndent(v, prefix, indent)` is `ToJSON` with `WithJSONIndent(prefix, indent)`, which indents as `encoding/json.MarshalIndent` does. All three stream the output as they walk the tree, without recursion, so a value as deep as the decoder accepts serializes fine; `encoding/json`'s own 10000-level nesting limit does not apply, though a consumer may have one. Keys within each object are in sorted order, and strings are escaped as `encoding/json` escapes them, `<`, `>` and `&` included.
+`ToJSONTo` writes the same document to an `io.Writer` in chunks of about 32 KiB as it is produced, instead of building it in memory first, so it holds no more than a chunk and the text of one member at a time, however large or deep the value; it returns the first write error. `ToJSONIndent(v, prefix, indent)` is `ToJSON` with `WithJSONIndent(prefix, indent)`, which indents as `encoding/json.MarshalIndent` does. All three stream the output as they walk the tree, without recursion, so a value as deep as the decoder accepts serializes fine; `encoding/json`'s own 10000-level nesting limit does not apply, though a consumer may have one. Keys within each object are in sorted order, and strings are escaped as `encoding/json` escapes them, `<`, `>` and `&` included.
 
 :::examples to-json
 
