@@ -30,11 +30,40 @@ For small, isolated typos or minimal changes to documentation:
 
 ## Development Environment
 
+### Checks
+
+gobspect needs Go 1.26 or later. Before you open a pull request, make sure these all pass from the repository root:
+
+```
+gofmt -l .
+go vet ./...
+staticcheck ./...
+go test ./...
+go test -race ./...
+(cd testdata/gen && go vet ./... && go test ./...)
+```
+
+### Test fixtures
+
+The `.gob` fixtures in `testdata/` are written by `testdata/gen`, a nested module with its own `go.mod`. It imports the real types gobspect decodes (`github.com/google/uuid`, `github.com/shopspring/decimal`), which the main module must never depend on, and its tests check the built-in opaque decoders against them. Regenerate the fixtures with `go generate` from the repository root.
+
 ### Claude Code + gopls MCP
 
-The repo includes `.mcp.json`, which configures the [gopls MCP server](https://github.com/golang/tools/tree/master/gopls) for Claude Code. When you open the project in Claude Code it will prompt you to approve the server on first use. Once approved, Claude Code has live access to go-to-definition, type info, diagnostics, and other LSP features for this codebase.
+To give Claude Code live access to go-to-definition, type info, diagnostics, and other LSP features for this codebase, add a `.mcp.json` at the repository root that configures the [gopls MCP server](https://github.com/golang/tools/tree/master/gopls). The file is git-ignored, so it stays local:
 
-Requires `gopls` v0.17 or later (the first release with `-mcp` support):
+```json
+{
+  "mcpServers": {
+    "gopls": {
+      "command": "gopls",
+      "args": ["-mcp"],
+      "transport": "stdio"
+    }
+  }
+}
+```
+
+Claude Code prompts you to approve the server on first use. It requires `gopls` v0.17 or later (the first release with `-mcp` support):
 
 ```
 go install golang.org/x/tools/gopls@latest

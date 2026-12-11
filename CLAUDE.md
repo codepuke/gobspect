@@ -22,20 +22,32 @@ When asked to implement a PRD.md:
   - `decode.go`, `valuedecode.go`, and `wire.go` should remain free of inspected-type imports even from stdlib — those files decode the wire format itself, not opaque blobs, and have no reason to touch inspected types.
   - Presentation layers (`format.go`, `json.go`) and test code may import inspected types when needed.
 - **Two-layer output:** a structural `Value` AST that preserves all wire information, and a `Format()` function for human-readable rendering. Never discard wire information in the AST to make formatting easier.
-- **Extensible opaque decoding.** Users pass `DecoderFunc`s to `New` with the `WithDecoder` (by name) and `WithUnnamedDecoder` options; they run before the built-ins, which `WithoutBuiltins` disables. An `Inspector` is immutable once `New` returns: never add a method that changes one.
+- **Extensible opaque decoding.** Users pass `DecoderFunc`s to `New` with the `WithDecoder` (by name) and `WithUnnamedDecoder` options. A `DecoderFunc` gets an `OpaqueInfo` (wire name, enclosing interface name, type ID, encoding) and the raw bytes. Names are hints, not facts: every decoder validates the content and returns an error for bytes it does not recognize, so the blob falls through to the next candidate. The caller's decoders run before the built-ins, which are found by interface name, then wire name, then, for a blob no name identifies, by content alone; `WithoutBuiltins` disables them. An `Inspector` is immutable once `New` returns: never add a method that changes one.
 
 ## Architecture
 
 Read `docs/04-architecture.md` for the full design. In brief:
 
-- `doc.go` — package-level godoc comment
-- `decode.go` — stream reader, message framing, type/value dispatch
-- `valuedecode.go` — value decoding: primitives, structs, maps, slices, arrays, opaques, interfaces
-- `types.go` — Value AST node types (StructValue, MapValue, OpaqueValue, etc.)
-- `wire.go` — wire format primitives (varint, type ID, wireType struct decoding)
+- `doc.go` — package-level godoc comment, and the `go:generate` line that regenerates the fixtures
+- `decode.go` — `Inspector`, `New` and the decode options; the one message loop (`decoder.next`) behind every `Stream` accessor: framing, type-definition registration, value dispatch
+- `stream.go` — `Stream`: `Values`, `Messages`, `Collect`, `Schema`, `Types`, `TypeByID`, as projections of that loop; single use (`ErrStreamConsumed`) and sticky fatal errors
+- `valuedecode.go` — value decoding: primitives, structs, maps, slices, arrays, opaques, interfaces; the depth limit and pre-allocation budget
+- `wire.go` — the `[]byte` cursor and wire primitives (varint, type ID, wireType struct decoding)
+- `errors.go` — `DecodeError`, `ErrStreamConsumed`, and the value paths a `DecodeError` reports
+- `types.go` — Value AST node types (StructValue, MapValue, OpaqueValue, etc.), `Kind`, `TypeKind`, `OpaqueEncoding`, `TypeInfo`, `MessageInfo`, `Unwrap`, `ProjectionTypeName`
+- `walk.go` — the `Children` and `Walk` iterators, with `Step` and `Path`
 - `registry.go` — `DecoderFunc`, `OpaqueInfo`, the decoder options, and the opaque lookup order (caller's decoders, then built-ins by name, then by content)
 - `builtins.go` — the built-in opaque decoders: strict parsers, renderers within a time budget, `CompareOpaque`
-- `format.go` — human-readable rendering of Value trees
+- `format.go` — human-readable rendering of Value trees, `FormatScalar`, redaction and color
+- `schema.go` — `FormatSchema` and `Schema` rendering, Go-style and JSON
+- `json.go` — `ToJSON`, `ToJSONIndent`, `ToJSONTo`: a streaming encoder driven by `Walk`
+- `stats.go` — `Stream.Stats`
+- `compare.go` — `Comparer` (`Equal`, `Compare`, `Key`), the one structural total order; `Equal` and `CompareValues`
+- `canonical.go` — `CanonicalKey`, the injective structural key
+- `internal/escape` — the escaper for names and text from the stream, used by every renderer; `internal/jsoncheck` — a JSON validator without `encoding/json`'s depth limit, for tests; `internal/valuegen` — random `Value` trees for property and fuzz tests
+- Subpackages: `query/` (path navigation), `diff/` (structural diff), `sortval/` (sorting by query paths), `tabular/` (CSV/TSV), `decompress/` (magic-byte decompression), `gq/` (the gq engine as a library: pipeline, rendering, aggregation)
+- `cmd/gq` — the CLI: `config.go` holds the flags and the table-driven validation, `modes.go` one function per mode; `cmd/demo` — a sample-data generator
+- `testdata/gen` — a nested module that generates the fixtures and tests the built-in decoders against the real types (see Testing Conventions)
 
 ## Code Style
 
@@ -53,7 +65,8 @@ Read `docs/04-architecture.md` for the full design. In brief:
 - Separate success and failure test functions when it reduces complexity.
 - Gob test fixtures are written by `testdata/gen`, a nested module with its own `go.mod` (it requires `github.com/google/uuid` and `github.com/shopspring/decimal`, which the library must not). Regenerate with `go generate` in the repository root (or `go -C testdata/gen run .`); the output is deterministic, so regenerating changes no fixture unless the generator changed. Never edit a fixture by hand.
 - `go test ./...` in the root does not reach the nested module. Run its tests with `go -C testdata/gen test ./...` (also `vet` and `staticcheck`) whenever you touch opaque decoding or fixtures: they check every fixture is current and compare the built-in decoders with the real types in every shape gob can give them, each shape in a fresh process because gob caches type names process-wide.
-- Test files live alongside the code they test. Fixture `.gob` files live in `testdata/`.
+- Test files live alongside the code they test, named for what they test. Fixture `.gob` files live in `testdata/`.
+- Fuzz targets live beside the code they exercise, mostly in `*fuzz*_test.go` files (`FuzzDecode`, `FuzzDecodeDifferential`, `FuzzPresent`, and one per subpackage); inputs that once failed are kept under each package's `testdata/fuzz/`.
 - Golden file tests for formatter output: `testdata/*.golden` files compared with `testify` assertions.
 
 ## Wire Format
@@ -75,6 +88,7 @@ Read `docs/02-opaque-types.md`. Key points:
 - Built-in decoders: `time.Time`, `math/big.Int`, `math/big.Rat`, `math/big.Float`, `uuid.UUID` (google and gofrs), `shopspring/decimal.Decimal`, `net/netip.Addr`/`Prefix`/`AddrPort`. Each renders exactly what the real type's `String`/`Format`/`Text` does, within a rendering budget; past it, a bounded or exact-hex form.
 - Gob's names are hints, not facts: the wire name is the bare type name or empty (always empty for pointers, and for every value once the writing process has encoded the type through a top-level pointer), and any package's `Addr` arrives as `Addr`. Only an enclosing interface's `gob.Register` name is reliable. So every built-in must validate strictly, accepting only bytes the real encoder emits, and unnamed blobs are matched by content and marked `Guessed`.
 - `OpaqueValue.DecodedBy`/`Guessed`/`DecodeErr` record provenance. `Decoded` holds only strings, bools and predeclared numbers; `normalizeDecoded` enforces that for user decoders.
+- `CompareOpaque` orders two values decoded by the same built-in by the value they encode, working from `Raw`. Never put a structured value in `Decoded` to make it orderable.
 - Unknown opaque types: store raw bytes in `OpaqueValue`, format as hex with type name prefix.
 
 ## Common Tasks
@@ -89,18 +103,18 @@ Read `docs/02-opaque-types.md`. Key points:
 
 ### Implementing a new Value node type
 
-1. Add the struct to `types.go` with the `gobValue()` method.
-2. Handle it in `decode.go`'s value dispatch.
-3. Handle it in `format.go`'s rendering switch.
-4. Add tests for both decoding and formatting.
+1. Add the struct to `types.go` with the `gobValue()`, `Kind()` and `TypeID()` methods, and a `Kind` constant with its name in `valueKindNames`.
+2. Produce it in `valuedecode.go`'s value dispatch.
+3. Give it children in `walk.go` if it has any, and handle it in the switches over every kind: `format.go`, `json.go`, `canonical.go`, `compare.go`, and `internal/valuegen`.
+4. Add tests for decoding, formatting, JSON, comparison and traversal.
 
 ## Things to Watch Out For
 
 - The `debug.go` in the Go standard library's `encoding/gob` package is a useful reference implementation of a standalone gob reader. Study it but do not copy from it — write clean-room implementations.
-- Gob's varint encoding is NOT the same as `encoding/binary` varints. Gob uses its own scheme (see wire-format.md).
+- Gob's varint encoding is NOT the same as `encoding/binary` varints. Gob uses its own scheme (see `docs/03-wire-format.md`).
 - Struct field deltas are 1-based and represent the gap from the previous field index, not absolute positions.
 - `[]byte` is a special case: it's a builtin type (ID 5), NOT a slice of uint8 with a sliceType definition.
-- Interface values contain an embedded type sequence — the decoder must handle recursive type definitions mid-value.
+- Interface values contain an embedded type sequence — the decoder must handle recursive type definitions mid-value. At the top level a definition ends the message and the value continues in a later one; inside another interface's value, each definition is followed by a length prefix to skip. The interface value's length is advisory, so decode the value in place on the shared message cursor, as the stdlib does.
 - Go 1.26+ removed TextMarshaler support from gob. Streams from older Go versions may still use `TextMarshalerT`, but new streams encode those types as plain structs.
 - An opaque type's `CommonType.Name` is the bare type name for a value (`Time`, even in a plain struct field) and empty for a pointer (`*time.Time` field, top-level `Encode(&t)`). gob caches names process-wide: once a process first encodes a type through a top-level pointer or a pointer in an interface, it sends that type unnamed everywhere. Tests that assert wire names must encode in a fresh process (see `testdata/gen`); in the root package, gob-encoded stdlib values may arrive named or not depending on test order.
-- The per-message size limit is 64 MiB (1<<26). The struct field count limit is 65536. Slice/map/array element count limit is 1<<30.
+- The per-message size limit is 64 MiB (1<<26). The struct field count limit is 65536. Slice/map/array element count limit is 1<<30. Value nesting is limited to 10000 levels. None of these counts may drive an allocation on its own: a container pre-allocates at most 64 elements from a per-value budget of one element per message byte, field lists are capped at the bytes remaining, and message bodies over 1 MiB are read in chunks. `FuzzDecode` checks that a decoding pass allocates at most 256 × the input size plus 2 MiB.
