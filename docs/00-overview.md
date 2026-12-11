@@ -37,7 +37,8 @@ Create an `Inspector` with `New`, wrap any `io.Reader` with `Stream`, then range
 The core package also provides:
 
 - **Schema extraction** — `Stream.Schema` renders every type definition in a stream as Go-style type declarations, the fastest way to learn what an unknown file contains.
-- **JSON output** — `ToJSON` and `ToJSONIndent` serialize any decoded value, with a `"kind"` discriminator on every node.
+- **JSON output** — `ToJSON`, `ToJSONIndent` and `ToJSONTo` serialize any decoded value, with a `"kind"` discriminator on every node.
+- **Traversal** — `Value.Kind` reports a node's kind, and the `Children` and `Walk` iterators visit a tree without a type switch.
 - **Stream statistics** — `Stream.Stats` profiles a stream: per-type record counts, byte consumption, field presence rates, and opaque decoder coverage.
 - **Comparison** — `Equal`, `CompareValues`, and the configurable `Comparer` compare and order decoded values.
 - **Custom opaque decoders** — the `WithDecoder` and `WithUnnamedDecoder` options to `New` add a `DecoderFunc` to decode your own `GobEncoder` and `BinaryMarshaler` types.

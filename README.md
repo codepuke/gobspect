@@ -49,9 +49,11 @@ if err != nil {
 fmt.Println(schema)
 ```
 
-For a stream that encodes an `Order` struct referencing `LineItem` and opaque types, the output looks like:
+For a stream that encodes an `Order` struct holding a slice of `LineItem`s and two opaque types, the output looks like:
 
 ```
+type Decimal // GobEncoder
+
 type LineItem struct {
   Price     Decimal  // GobEncoder
   Quantity  int
@@ -61,34 +63,31 @@ type LineItem struct {
 type Order struct {
   Customer  string
   ID        uint
-  Items     LineItem
+  Items     []LineItem
   PlacedAt  Time  // GobEncoder
 }
+
+type Time // GobEncoder
 ```
 
-Opaque types — values that implement `GobEncoder` or `BinaryMarshaler` — appear as inline comments on fields that reference them, and as standalone declarations:
-
-```
-type Decimal // GobEncoder
-type Time    // GobEncoder
-```
-
-The gob wire format records only the short type name and raw encoded bytes for opaque types — no underlying structure and no import path — so no valid Go type declaration can be produced.
+Types are declared in the order the stream defines them. Opaque types — values that implement `GobEncoder` or `BinaryMarshaler` — appear as standalone declarations and as inline comments on the fields that reference them. The gob wire format records only the short type name and raw encoded bytes for opaque types — no underlying structure and no import path — so no valid Go type declaration can be produced.
 
 `Stream.Schema` drains the stream and returns a `*Schema`. Use `Stream.Types` to access the structured `[]TypeInfo` slice directly, or call `FormatSchema` to convert it:
 
 ```go
 ins := gobspect.New()
 stream := ins.Stream(r)
-values, err := stream.Collect()
-if err != nil {
-    log.Fatal(err)
+for v, err := range stream.Values() {
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(gobspect.Format(v))
 }
 schema := gobspect.FormatSchema(stream.Types())
 fmt.Println(schema)
 ```
 
-`Schema.Format` and `Schema.FormatTo` accept `FormatOption` values (e.g. `WithColor`, `WithIndent`) to control rendering.
+`Schema.Format` and `Schema.FormatTo` accept `SchemaFormatOption` values (`SchemaWithColor`, `SchemaWithIndent`) to control rendering, and `Schema.JSON` emits the declarations as a JSON array.
 
 ### Decode a stream and format the output
 
@@ -103,7 +102,7 @@ for _, v := range values {
 }
 ```
 
-`New` returns an `Inspector` with all built-in opaque decoders pre-registered. `Collect` returns one `Value` per top-level `Encode` call in the original stream. A stream may contain multiple values.
+`New` returns an `Inspector` with every built-in opaque decoder enabled (`WithoutBuiltins` turns them off). `Collect` returns one `Value` per top-level `Encode` call in the original stream. A stream may contain multiple values.
 
 ### Stream values one at a time with an iterator
 
@@ -179,7 +178,7 @@ defer r.Close() // releases decompressor state; does not close file
 vals, err := gobspect.New().Stream(r).Collect()
 ```
 
-Pair it with `gobspect.WithReadLimit` when the input is untrusted: the limit caps decompressed bytes, so a decompression bomb errors out instead of exhausting memory. For a format the package does not know, wrap the reader with your own decompressor first — `Inspector.Stream` accepts any `io.Reader`.
+Pair it with `gobspect.WithReadLimit` when the input is untrusted: the limit caps decompressed bytes, so a decompression bomb errors out instead of exhausting memory. A zip archive must hold exactly one file. It is read in place when the source is seekable, such as an `*os.File`; from a pipe it has to be buffered in memory, up to `decompress.DefaultMaxZipSize` (1 GiB), and a larger archive fails with an error matching `decompress.ErrZipTooLarge`. Pass `decompress.WithMaxZipSize(n)` to `Reader` to change the cap. For a format the package does not know, wrap the reader with your own decompressor first — `Inspector.Stream` accepts any `io.Reader`.
 
 ### Register a custom opaque decoder
 
@@ -369,7 +368,7 @@ ins := gobspect.New(gobspect.WithReadLimit(4 * 1024 * 1024)) // 4 MiB
 
 `WithReadLimit` caps the total bytes read across the entire stream. Zero means no limit.
 
-Hard limits are always enforced regardless of options: 64 MiB per message, 65536 struct fields, and 2^30 elements in slices, maps, and arrays.
+Hard limits are always enforced regardless of options: 64 MiB per message, 65536 struct fields, 2^30 elements in slices, maps, and arrays, and 10,000 levels of value nesting. Memory follows the bytes actually present rather than the counts a stream announces, so a short hostile stream cannot make the decoder allocate gigabytes.
 
 ## Error handling
 
@@ -433,7 +432,7 @@ The [`tabular`](tabular/README.md) subpackage (`github.com/codepuke/gobspect/tab
 ```go
 tp := tabular.NewPrinter(&buf,
     tabular.WithStream(stream),
-    tabular.WithDelimiter(','),
+    tabular.WithFormat(tabular.TSV), // the default is tabular.CSV
     tabular.WithHeterogeneousMode(tabular.HeterogeneousUnion),
 )
 
@@ -441,16 +440,18 @@ for v, err := range stream.Values() {
     if err != nil { ... }
     if err := tp.WriteValue(v); err != nil { ... }
 }
-tp.Flush()
+if err := tp.Flush(); err != nil { ... }
 ```
 
-The printer derives a header row from the first struct's field definitions, aligns sparse gob rows to the canonical column order, and supports four strategies for mixed-type streams: `FirstWins`, `Reject`, `Union`, and `Partition`.
+The printer derives a header row from the first struct's field definitions, aligns sparse gob rows to the canonical column order, and supports four strategies for mixed-type streams: `HeterogeneousFirstWins`, `HeterogeneousReject`, `HeterogeneousUnion`, and `HeterogeneousPartition`.
+
+`tabular.CSV` quotes cells as `encoding/csv` does; `WithDelimiter` swaps the comma for another separator. `tabular.TSV` never quotes: it escapes a tab, newline, CR or backslash inside a cell as `\t`, `\n`, `\r` or `\\`, and other control bytes as `\xNN`, the PostgreSQL text format, so every record is one line and `COPY` reads it back losslessly. Either way, cells come from an untrusted stream, so no terminal escape sequence reaches the output. `WithFormulaGuard(true)` prefixes a single quote to cells a spreadsheet would run as formulas (`=`, `+`, `-`, `@`), for output that may be opened in Excel or Sheets.
 
 See [tabular/README.md](tabular/README.md) for all options and heterogeneous-mode details.
 
 ## The gq engine
 
-The [`gq`](gq) subpackage (`github.com/codepuke/gobspect/gq`) is the query engine behind the `gq` command, exported so other frontends (MCP servers, custom tools) get identical behavior without reimplementing it. It composes the pieces above into the standard result flow — query → index → sort → offset → limit → output:
+The [`gq`](gq) subpackage (`github.com/codepuke/gobspect/gq`) is the query engine behind the `gq` command, exported so other frontends (MCP servers, custom tools) get identical behavior without reimplementing it. It composes the pieces above into the standard result flow — index → query → sort → offset → limit → output:
 
 ```go
 pipeline := gq.Pipeline{

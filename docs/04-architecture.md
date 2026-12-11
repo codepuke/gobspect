@@ -9,7 +9,7 @@ gobspect is a decode-only introspection library for Go's `encoding/gob` wire for
 - **Decode only.** Encoding is out of scope. If you control the types, use `encoding/gob` directly.
 - **No third-party imports of inspected types.** Decoders for types like `github.com/google/uuid` and `github.com/shopspring/decimal` are clean-room reimplementations of their wire formats, so `go.mod` stays minimal and gobspect keeps working even if an upstream type changes or disappears. The standard library is a different matter: it is always available to consumers, so gobspect uses it internally where that aids correctness — for example, `net/netip` decoding delegates to the stdlib's own `UnmarshalBinary` to track its behavior exactly. Either way, inspected types never leak into the output: an `OpaqueValue.Decoded` field holds formatted strings or primitive Go values, never a `time.Time` or `netip.Addr`.
 - **Two-layer output.** A structural AST preserves all wire information. Presentation layers render it for humans or machines. Consumers choose which layer they need.
-- **Extensible opaque decoding.** You can register your own decoders for application-specific `GobEncoder`/`BinaryMarshaler` types, and override any built-in.
+- **Extensible opaque decoding.** You can pass your own decoders for application-specific `GobEncoder`/`BinaryMarshaler` types to `New`, and override any built-in.
 
 ## Two-Layer Model
 
@@ -80,7 +80,7 @@ Gob streams are sequential and self-describing: type definitions arrive inline, 
 1. Read the message byte count, then the whole message body.
 2. If the type ID is negative, it is a type definition. Decode it and register it.
 3. If the type ID is positive, it is a value. Look up the type and decode the value into the AST. An interface field whose concrete type is new to the stream can continue into later messages, which carry the type definitions it needs and then the rest of the value; those are read as part of the same value.
-4. Repeat until EOF.
+4. Repeat until the stream ends cleanly between messages.
 
 Every accessor on a `Stream` runs this one loop and projects its results: `Values` keeps the decoded values, `Messages` reads only the frames, and `Stats` counts every message the loop reads, continuation messages included. Message bodies are fully buffered before decoding, so values are decoded straight from the byte slice; decoded strings, byte slices and opaque blobs are copies, so a retained value never keeps its message's buffer alive.
 
@@ -105,7 +105,7 @@ The module is organized as a small core plus focused subpackages, each importabl
 - **`github.com/codepuke/gobspect/query`** — path-based navigation of decoded `Value` trees (`"Orders.*.Customer.Name"`), including wildcards, filters, and recursive descent.
 - **`github.com/codepuke/gobspect/diff`** — structural diffing of two `Value` trees or two streams, producing a `Delta` AST that mirrors the input structure.
 - **`github.com/codepuke/gobspect/sortval`** — sorting sequences of `Value` nodes by keys that query paths select, ordered by a `Comparer`.
-- **`github.com/codepuke/gobspect/tabular`** — CSV/TSV rendering of `Value` nodes.
+- **`github.com/codepuke/gobspect/tabular`** — CSV and TSV rendering of `Value` nodes, with an opt-in guard against spreadsheet formula injection.
 - **`github.com/codepuke/gobspect/decompress`** — transparent decompression by magic-byte sniffing (gzip, zstd, xz, bzip2, zip); uncompressed input passes through unchanged.
 - **`github.com/codepuke/gobspect/gq`** — the gq query engine as a library: the result pipeline, output rendering, and aggregation behind the CLI.
 - **`gq` (command)** — a jq-inspired command-line tool for inspecting gob streams, installable with:
@@ -126,7 +126,7 @@ Errors are either fatal or confined to one value. Framing errors (a bad length p
 
 For streams that may contain occasional bad records, `WithSkipCorruptValues` tells the inspector to skip values that fail to decode and keep going, counting them in `Stream.SkipCount`. It never skips a fatal error.
 
-Hard limits are enforced per message: 64 MiB (1<<26) maximum message size, 65536 maximum struct fields, and 1<<30 maximum elements in slices, maps, and arrays. On top of those fixed guards, `WithReadLimit` caps the total bytes read from a stream — useful when the input's size is not known in advance:
+Hard limits are always enforced: 64 MiB (1<<26) maximum message size, 65536 maximum struct fields, 1<<30 maximum elements in slices, maps, and arrays, and 10,000 levels of value nesting. Allocation follows the bytes actually present, not the counts a stream announces: a container pre-allocates at most 64 elements and grows as elements arrive, and a message body over 1 MiB is read in chunks. On top of those fixed guards, `WithReadLimit` caps the total bytes read from a stream — useful when the input's size is not known in advance:
 
 ```go
 ins := gobspect.New(gobspect.WithReadLimit(10 << 20)) // 10 MiB

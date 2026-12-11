@@ -29,6 +29,8 @@ gq -schema -f data.gob
 ```
 
 ```
+type Decimal // GobEncoder
+
 type LineItem struct {
   Price     Decimal  // GobEncoder
   Quantity  int
@@ -41,9 +43,11 @@ type Order struct {
   Items     []LineItem
   PlacedAt  Time  // GobEncoder
 }
+
+type Time // GobEncoder
 ```
 
-Types whose values were encoded as opaque byte blobs are annotated with a comment (`// GobEncoder`, and similar annotations for the other marshaling interfaces) so you can see where custom binary encodings hide inside otherwise plain structs.
+Types are declared in the order the stream defines them. Types whose values were encoded as opaque byte blobs get a declaration of their own and a comment on every field that uses them (`// GobEncoder`, and similar annotations for the other marshaling interfaces), so you can see where custom binary encodings hide inside otherwise plain structs. gob records only an opaque type's bare name, so there is no structure to declare.
 
 Pass `-schema-format json` for a machine-readable rendering suitable for downstream tooling — code generators, documentation pipelines, compatibility checkers:
 
@@ -139,16 +143,16 @@ The aggregation flags reduce the match set to a single scalar and print it. `-co
 
 ```sh
 # How many orders are in the stream?
-gq -count -f orders.gob .Orders.*
+gq -count -f orders.gob '.Orders.*'
 
 # Total of all line-item prices
-gq -sum Price -f orders.gob .Items.*
+gq -sum Price -f orders.gob '.Items.*'
 
 # Average score of successful runs only
 gq -avg Score -f runs.gob '.Results.*[Status=ok]'
 
 # Largest order ID
-gq -max ID -f orders.gob .Orders.*
+gq -max ID -f orders.gob '.Orders.*'
 ```
 
 The query expression filters the match set first; the aggregation path then picks the numeric field out of each match. This composes naturally with everything on the Query Language page — filters, wildcards, recursive descent.

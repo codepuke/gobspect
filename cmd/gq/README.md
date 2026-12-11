@@ -121,13 +121,19 @@ Expressions are dot-separated path segments. The full syntax is defined by the [
 | `.*` | All elements of a slice, array, or map |
 | `..Field` | Recursive descent: find `Field` at any depth |
 | `[Field!]` | Filter: keep elements where `Field` exists (`[Field!!]`: where it is absent) |
-| `[Field=pattern]` | Filter: glob match (`*` and `?` wildcards); `[Field!=pattern]` negates |
+| `[Field=pattern]` | Filter: glob match (`*`, `?`, and `[a-z]` classes); `[Field!=pattern]` negates |
 | `[Field~pattern]` | Filter: `Field` is a slice/array/map containing a string matching the glob; `[Field!~pattern]` negates |
 | `[Field==3.14]` | Filter: numeric/bool comparison (`==`, `<`, `>`, `<=`, `>=`) |
 | `[F1=a]\|[F2=b]` | Filter: OR of multiple conditions |
 | `A,B,C` | Field projection: returns a struct subset with only the named fields |
 
 Filters and wildcards fan out: when a query matches multiple values, each is printed on its own line.
+
+A few rules worth knowing:
+
+- In a glob, `*` matches `/` too, so `[URL=https://*]` matches any `https://` URL. A pattern with a character class must be in double quotes (`[Ver="v[0-9]*"]`), and a malformed pattern is a usage error.
+- `|` binds tighter than writing filters back to back: `[a][b]|[c]` means *a AND (b OR c)*.
+- gob omits a struct field holding `false`, `0`, or `""`, so `[Enabled==false]` and `[Count==0]` never match a struct record; use `[Enabled!!]` and `[Count!!]` instead.
 
 ## Examples
 
@@ -148,7 +154,7 @@ gq -schema -f data.gob
 gq -format json -f data.gob
 
 # Export specific fields as CSV
-gq -format csv -f data.gob .Items.*.SKU,Price
+gq -format csv -f data.gob '.Items.*.SKU,Price'
 
 # Extract a string field without quotes
 gq -r -f session.gob .Username
@@ -166,7 +172,7 @@ gq -format json -compact -f data.gob
 gq -index 0 -f stream.gob
 
 # Export to TSV without headers
-gq -format tsv -no-headers -f records.gob .Orders.*.ID,Customer,Total > orders.tsv
+gq -format tsv -no-headers -f records.gob '.Orders.*.ID,Customer,Total' > orders.tsv
 
 # .gz files (and gzipped stdin) are decompressed automatically
 gq -schema -f data.gob.gz
@@ -200,13 +206,13 @@ Each value is a discriminated-union object with a `"kind"` field:
 
 ```json
 {
-  "kind": "struct",
-  "typeName": "Order",
-  "typeId": 64,
   "fields": [
     {"name": "Customer", "value": {"kind": "string", "v": "Alice"}},
     {"name": "ID",       "value": {"kind": "uint",   "v": 42}}
-  ]
+  ],
+  "kind": "struct",
+  "typeId": 64,
+  "typeName": "Order"
 }
 ```
 
@@ -217,7 +223,7 @@ Use `-compact` for single-line JSON.
 One compact JSON value per line; ideal for piping into downstream tools like `jq`:
 
 ```sh
-gq -format jsonl -f data.gob .Orders.* | jq 'select(.fields[].value.v == "Alice")'
+gq -format jsonl -f data.gob '.Orders.*' | jq 'select(.fields[].value.v == "Alice")'
 ```
 
 The structure of each line is identical to the `-format json` object above, but collapsed onto a single line — no wrapping array, no indentation.
@@ -280,8 +286,8 @@ Text output is colorized with ANSI escapes when stdout is a TTY — additions in
 Reduce the match set to a single scalar and print it. The aggregator takes a path expression relative to each match (for `-sum`/`-min`/`-max`/`-avg`); `-count` needs no path.
 
 ```sh
-gq -count -f orders.gob .Orders.*
-gq -sum Price -f orders.gob .Items.*
+gq -count -f orders.gob '.Orders.*'
+gq -sum Price -f orders.gob '.Items.*'
 gq -avg Score -f runs.gob '.Results.*[Status=ok]'
 ```
 
@@ -317,6 +323,8 @@ gq -stats -format json -f data.gob | jq '.byType[0]'
 Renders the Go-style type declarations embedded in the stream:
 
 ```
+type Decimal // GobEncoder
+
 type LineItem struct {
   Price     Decimal  // GobEncoder
   Quantity  int
@@ -329,6 +337,8 @@ type Order struct {
   Items     []LineItem
   PlacedAt  Time  // GobEncoder
 }
+
+type Time // GobEncoder
 ```
 
 Pass `-schema-format json` for a machine-readable rendering suitable for downstream tooling (code generators, documentation pipelines, compatibility checkers):
@@ -352,10 +362,10 @@ When `-sort` is set, `-offset` and `-limit` apply to the **sorted result set**, 
 
 ```sh
 # First 10 results
-gq -limit 10 -f data.gob .Orders.*
+gq -limit 10 -f data.gob '.Orders.*'
 
 # Results 21–30
-gq -offset 20 -limit 10 -f data.gob .Orders.*
+gq -offset 20 -limit 10 -f data.gob '.Orders.*'
 ```
 
 ## Sorting
@@ -388,7 +398,7 @@ Within the numeric group, values are compared by exact magnitude, with no `float
 When a query uses the `/`-depth projection syntax, the projected column name is the **last `/`-component**. For example, `.Items.*.SKU,Address/Zip` produces a column named `Zip`, so `-sort Zip` matches it:
 
 ```sh
-gq -sort Zip .Items.*.SKU,Price,Address/Zip
+gq -sort Zip '.Items.*.SKU,Price,Address/Zip'
 ```
 
 See the [Tabular](#tabular--format-csv-and--format-tsv) section for more on field projections.
@@ -398,7 +408,7 @@ See the [Tabular](#tabular--format-csv-and--format-tsv) section for more on fiel
 `-sort` **materializes all matches in memory** before emitting any output. For very large streams this may be infeasible. In that case, omit `-sort` and sort externally — for example, pipe CSV output through `sort(1)`:
 
 ```sh
-gq -format csv -f data.gob .Orders.* | sort -t, -k2
+gq -format csv -f data.gob '.Orders.*' | sort -t, -k2
 ```
 
 ### Interaction with pagination
@@ -407,7 +417,7 @@ gq -format csv -f data.gob .Orders.* | sort -t, -k2
 
 ```sh
 # Page 3 of results sorted by date (10 per page)
-gq -sort Date -offset 20 -limit 10 .Orders.*
+gq -sort Date -offset 20 -limit 10 '.Orders.*'
 ```
 
 ### Interaction with `-hetero`
@@ -419,22 +429,22 @@ gq -sort Date -offset 20 -limit 10 .Orders.*
 
 ```sh
 # Sort orders by customer name
-gq -sort Customer .Orders.*
+gq -sort Customer '.Orders.*'
 
 # Multi-key sort: status then date, descending
-gq -sort Status,Date -sort-desc .Orders.*
+gq -sort Status,Date -sort-desc '.Orders.*'
 
 # Mixed directions per-key: status ascending, date descending
-gq -sort Status,Date:desc .Orders.*
+gq -sort Status,Date:desc '.Orders.*'
 
 # Paginate sorted results
-gq -sort Date -offset 20 -limit 10 .Orders.*
+gq -sort Date -offset 20 -limit 10 '.Orders.*'
 
 # Sort projected columns (Address/Zip projects as column "Zip")
-gq -sort Zip .Items.*.SKU,Price,Address/Zip
+gq -sort Zip '.Items.*.SKU,Price,Address/Zip'
 
 # Case-insensitive, drop records missing the sort field
-gq -sort Name -sort-fold -sort-drop-missing .People.*
+gq -sort Name -sort-fold -sort-drop-missing '.People.*'
 ```
 
 ## Exit codes

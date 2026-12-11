@@ -40,6 +40,10 @@
 //   - [OpaqueValue] — raw bytes produced by GobEncoder, BinaryMarshaler, or TextMarshaler,
 //     with an optional best-effort decoded form in the Decoded field
 //
+// [Children] yields a node's direct children and [Walk] visits a whole tree,
+// each with the [Step] or [Path] that reaches every node, so code that only
+// needs to visit nodes does not repeat the per-type logic.
+//
 // # Type metadata
 //
 // [Stream.Types] returns [TypeInfo] for every type definition in the stream as
@@ -89,9 +93,31 @@
 //
 // [Format] renders any [Value] as a human-readable string. [FormatTo] writes
 // the same output to an [io.Writer] and propagates write errors. Structs are
-// always indented; maps, slices, and arrays are inlined when short (≤72 chars)
-// and indented otherwise. Map entries are sorted by key for deterministic output.
-// Use [WithIndent], [WithMaxBytes], and [WithRawOpaques] to adjust the output.
+// always indented; maps, slices, and arrays are inlined when their one-line
+// form fits in 72 runes ([WithInlineWidth]) and indented otherwise. Map
+// entries are sorted by key for deterministic output. Use [WithIndent],
+// [WithMaxBytes], and [WithRawOpaques] to adjust the output. Names and
+// strings from the stream are escaped as they are written, so a crafted
+// stream cannot put terminal escape sequences into the output.
+//
+// [ToJSON], [ToJSONIndent] and [ToJSONTo] render a [Value] as JSON instead,
+// and [Stream.Stats] profiles a whole stream.
+//
+// # Comparison
+//
+// [Comparer] compares and orders values structurally, under one total order;
+// [Equal] and [CompareValues] use the zero Comparer. [CanonicalKey] returns
+// an injective key for structural identity, for hashing and matching values.
+//
+// # Errors
+//
+// The decoder never panics on malformed input. Every error a [Stream]
+// returns is a [*DecodeError] carrying the message index, the byte offset
+// where decoding stopped and the path to the failing item; a stream cut off
+// partway through a message matches [io.ErrUnexpectedEOF]. Framing errors and
+// bad type definitions are fatal and sticky: every later call on the Stream
+// returns the same error. A Stream is single-use, and reading one again
+// returns [ErrStreamConsumed].
 //
 // # Decoding limits
 //

@@ -33,7 +33,7 @@ func WithoutBuiltins() Option                          // disable the built-in o
 ins := gobspect.New(gobspect.WithReadLimit(10 << 20)) // 10 MiB
 ```
 
-`WithSkipCorruptValues` makes the inspector continue past individual value messages that fail to decode — useful for archived logs with occasional bad records. Each skipped message is counted and available via `Stream.SkipCount`. Framing errors (a bad length prefix, a truncated stream) and errors in type-definition messages remain fatal, even when an interface value pulls the definition in from a later message, because they would leave the decoder out of step with the stream or the type registry inconsistent.
+`WithSkipCorruptValues` makes the inspector continue past individual value messages that fail to decode — useful for archived logs with occasional bad records. Each skipped value is counted once and available via `Stream.SkipCount`. Framing errors (a bad length prefix, a truncated stream) and errors in type-definition messages remain fatal, even when an interface value pulls the definition in from a later message, because they would leave the decoder out of step with the stream or the type registry inconsistent.
 
 ### Decoding opaque types
 
@@ -477,9 +477,9 @@ Six subpackages build on the core AST.
 
 **`github.com/codepuke/gobspect/sortval`** — sorting utilities for sequences of `Value` nodes. A `SortSpec` holds keys, each a `query.Path` resolved against every value (so nested fields, map keys and scalar values themselves can be keys) with its own direction, and the `gobspect.Comparer` that orders them. `ParseSortSpec` parses gq's `-sort` syntax with a `ParseOptions` struct, and `SortMatches` resolves each value's keys once before sorting.
 
-**`github.com/codepuke/gobspect/tabular`** — writes `Value` nodes as CSV or TSV rows, with column order derived from the stream's type definitions, configurable delimiters, and modes for heterogeneous row shapes.
+**`github.com/codepuke/gobspect/tabular`** — writes `Value` nodes as CSV or TSV rows, with column order derived from the stream's type definitions and modes for heterogeneous row shapes. `WithFormat(tabular.TSV)` writes real TSV, with no quoting and tab, newline, CR and backslash escaped as `\t`, `\n`, `\r` and `\\`; `WithFormulaGuard` neutralizes cells a spreadsheet would run as formulas.
 
-**`github.com/codepuke/gobspect/decompress`** — transparent decompression by sniffing leading magic bytes: gzip, zstd, xz, bzip2, and zip. Anything else passes through unchanged, so wrapping an uncompressed stream is harmless.
+**`github.com/codepuke/gobspect/decompress`** — transparent decompression by sniffing leading magic bytes: gzip, zstd, xz, bzip2, and zip. Anything else passes through unchanged, so wrapping an uncompressed stream is harmless. A zip archive that must be buffered in memory, because it arrives on a pipe rather than in a seekable file, is capped at `DefaultMaxZipSize` (1 GiB) unless `WithMaxZipSize` says otherwise.
 
 **`github.com/codepuke/gobspect/gq`** — the query-run engine behind the `gq` command as a library: pipeline (query matching, indexing, sorting, offset/limit), rendering (pretty, json, jsonl), and numeric aggregation (count, sum, min, max, avg). Built for embedding gq's exact semantics in other frontends.
 

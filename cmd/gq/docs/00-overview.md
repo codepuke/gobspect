@@ -53,6 +53,8 @@ gq -schema -f data.gob
 ```
 
 ```
+type Decimal // GobEncoder
+
 type LineItem struct {
   Price     Decimal  // GobEncoder
   Quantity  int
@@ -65,6 +67,8 @@ type Order struct {
   Items     []LineItem
   PlacedAt  Time  // GobEncoder
 }
+
+type Time // GobEncoder
 ```
 
 And `-stats` sizes the stream without printing individual values — message and byte counts, the dominant types, and how often each struct field is actually populated:

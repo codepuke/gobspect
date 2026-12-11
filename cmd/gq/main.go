@@ -21,7 +21,7 @@
 //	gq -f data.gob .Header.Timestamp
 //	gq -f data.gob.gz           # compressed input (gzip, zstd, xz, bzip2, zip) is
 //	                            # detected by content and decompressed automatically
-//	cat data.gob | gq .Items.*
+//	cat data.gob | gq '.Items.*'
 //	gq -schema -f data.gob
 //	gq -format json -f data.gob .Name
 package main

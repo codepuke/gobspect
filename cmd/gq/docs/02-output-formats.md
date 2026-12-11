@@ -19,11 +19,11 @@ The `-format` flag selects one of five output formats:
 ```sh
 gq -f data.gob                     # pretty, the default
 gq -format json -f data.gob
-gq -format jsonl -f data.gob .Orders.*
+gq -format jsonl -f data.gob '.Orders.*'
 gq -format csv -f data.gob '.Items.*'
 ```
 
-Some flags only make sense with a particular format, and gq rejects combinations where a flag would be silently ignored — you get a usage error (exit 2) instead of surprising output. For example, `-compact` outside `-format json` is an error (JSON Lines is always compact, so `-compact` with `jsonl` is rejected too), `-r` and `-color` require `pretty`, `-nonfinite` and `-large-ints` require `json` or `jsonl`, `-no-headers` and `-hetero` require `csv` or `tsv`, and `-bytes`/`-max-bytes` are rejected with `json` and `jsonl`, which always write byte slices as complete base64.
+Some flags only make sense with a particular format, and gq rejects combinations where a flag would be silently ignored — you get a usage error (exit 2) instead of surprising output. For example, `-compact` outside `-format json` is an error (JSON Lines is always compact, so `-compact` with `jsonl` is rejected too), `-r` and `-color` require `pretty`, `-nonfinite` and `-large-ints` require `json` or `jsonl`, `-no-headers`, `-hetero`, and `-csv-safe` require `csv` or `tsv`, and `-bytes`/`-max-bytes` are rejected with `json` and `jsonl`, which always write byte slices as complete base64.
 
 `-format` itself is restricted in the special modes:
 
@@ -79,15 +79,17 @@ gq -color -f data.gob | less -R   # force color through the pipe
 
 ```json
 {
-  "kind": "struct",
-  "typeName": "Order",
-  "typeId": 64,
   "fields": [
     {"name": "Customer", "value": {"kind": "string", "v": "Alice"}},
     {"name": "ID",       "value": {"kind": "uint",   "v": 42}}
-  ]
+  ],
+  "kind": "struct",
+  "typeId": 64,
+  "typeName": "Order"
 }
 ```
+
+Keys within each object are in sorted order. Every node kind and its keys are listed in the gobspect API Guide's JSON section.
 
 Pass `-compact` for single-line JSON with no indentation:
 
@@ -98,7 +100,7 @@ gq -format json -compact -f data.gob
 `-format jsonl` emits one compact JSON value per line — the same object structure as `json`, but collapsed onto a single line with no wrapping array. It is ideal for piping into `jq`:
 
 ```sh
-gq -format jsonl -f data.gob .Orders.* | jq 'select(.fields[].value.v == "Alice")'
+gq -format jsonl -f data.gob '.Orders.*' | jq 'select(.fields[].value.v == "Alice")'
 ```
 
 ### Non-finite floats
@@ -166,7 +168,7 @@ Each such cell, headers included, gets a leading single quote (`'=HYPERLINK(...)
 Suppress the header row with `-no-headers` — handy when appending to an existing file or feeding tools that expect data only:
 
 ```sh
-gq -format tsv -no-headers -f records.gob .Orders.*.ID,Customer,Total > orders.tsv
+gq -format tsv -no-headers -f records.gob '.Orders.*.ID,Customer,Total' > orders.tsv
 ```
 
 ## Heterogeneous types in tables
@@ -215,8 +217,8 @@ gq -bytes hex -max-bytes 0 -f message.gob .Payload
 `-time-format` sets the layout for decoded `time.Time` values, using Go's reference-time layout syntax where the layout is written as how the moment `Mon Jan 2 15:04:05 2006 MST` would appear. The default is RFC 3339 with nanoseconds (`2006-01-02T15:04:05.999999999Z07:00`).
 
 ```sh
-gq -time-format '2006-01-02 15:04' -f data.gob .Orders.*.PlacedAt
-gq -time-format 'Jan 2, 2006' -f data.gob .Orders.*.PlacedAt
+gq -time-format '2006-01-02 15:04' -f data.gob '.Orders.*.PlacedAt'
+gq -time-format 'Jan 2, 2006' -f data.gob '.Orders.*.PlacedAt'
 ```
 
 See the [Go time package documentation](https://pkg.go.dev/time#pkg-constants) for the full layout reference.

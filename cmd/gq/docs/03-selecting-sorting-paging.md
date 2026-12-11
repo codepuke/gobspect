@@ -29,17 +29,17 @@ Positions follow **wire order** — the order in which values were written to th
 
 ```sh
 # First 10 results
-gq -limit 10 -f data.gob .Orders.*
+gq -limit 10 -f data.gob '.Orders.*'
 
 # Results 21–30
-gq -offset 20 -limit 10 -f data.gob .Orders.*
+gq -offset 20 -limit 10 -f data.gob '.Orders.*'
 ```
 
 Without `-sort`, pagination follows wire order, with the same stability caveat as `-index`. With `-sort`, `-offset` and `-limit` apply to the **sorted** result set, so pages are stable across invocations as long as the sort keys are unique (or the input is otherwise stable):
 
 ```sh
 # Page 3 of results sorted by date (10 per page)
-gq -sort Date -offset 20 -limit 10 -f data.gob .Orders.*
+gq -sort Date -offset 20 -limit 10 -f data.gob '.Orders.*'
 ```
 
 As a bonus, `-limit` without `-sort` lets gq stop reading the stream early — useful for a quick peek at a huge file.
@@ -50,23 +50,23 @@ As a bonus, `-limit` without `-sort` lets gq stop reading the stream early — u
 
 ```sh
 # Sort orders by customer name
-gq -sort Customer -f data.gob .Orders.*
+gq -sort Customer -f data.gob '.Orders.*'
 
 # Multi-key sort: status then date, both descending
-gq -sort Status,Date -sort-desc -f data.gob .Orders.*
+gq -sort Status,Date -sort-desc -f data.gob '.Orders.*'
 
 # Mixed directions: status ascending, date descending
-gq -sort Status,Date:desc -f data.gob .Orders.*
+gq -sort Status,Date:desc -f data.gob '.Orders.*'
 ```
 
 Sorting works with every output format and on match sets produced by both direct struct queries (`.Orders.*`) and field projections (`.Items.*.SKU,Price`). Keys apply to the matches, after the query, so a query that yields scalars sorts with `.`:
 
 ```sh
 # Nested key: orders by the customer's zip code
-gq -sort Customer.Address.Zip -f data.gob .Orders.*
+gq -sort Customer.Address.Zip -f data.gob '.Orders.*'
 
 # Scalar matches: every price, cheapest first
-gq -sort . -f data.gob .Orders.*.Items.*.Price
+gq -sort . -f data.gob '.Orders.*.Items.*.Price'
 ```
 
 A key that matches several values in one match (`Items.*.Price`) sorts by the first of them. Commas and colons inside a filter, as in `Items[SKU=A,B].Qty` or `Log[At=12:30].Msg`, are part of the key, not separators.
@@ -78,7 +78,7 @@ Two more flags tune comparison behavior:
 
 ```sh
 # Case-insensitive, dropping records without a Name field
-gq -sort Name -sort-fold -sort-drop-missing -f people.gob .People.*
+gq -sort Name -sort-fold -sort-drop-missing -f people.gob '.People.*'
 ```
 
 Note that gob omits zero-valued fields on the wire, so a field that was encoded as `""` or `0` looks identical to one that was never set — both count as missing for `-sort-drop-missing`.
@@ -116,7 +116,7 @@ So the rule is: whatever name appears in the header row of csv/tsv output is the
 
 ```sh
 # Sort by the second column without holding the stream in memory
-gq -format csv -no-headers -f data.gob .Orders.* | sort -t, -k2
+gq -format csv -no-headers -f data.gob '.Orders.*' | sort -t, -k2
 ```
 
 `-offset`/`-limit` without `-sort` also stream, stopping early once the window is filled.
