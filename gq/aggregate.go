@@ -1,9 +1,13 @@
 package gq
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
+	"math/big"
+	"math/bits"
 	"strconv"
 
 	"github.com/codepuke/gobspect"
@@ -67,21 +71,37 @@ func ParseAggregateOp(s string) (AggregateOp, bool) {
 // distinguish this usage error from a stream decode error.
 var ErrNonNumeric = errors.New("non-numeric value for aggregation")
 
+// NumKind identifies which field of an [AggregateResult] holds the exact
+// result.
+type NumKind int
+
+const (
+	// NumFloat means the result is a float64, held in Float: a float input
+	// took part, or an integer result fits neither int64 nor uint64.
+	NumFloat NumKind = iota
+	// NumInt means Int holds the exact integer result.
+	NumInt
+	// NumUint means Uint holds the exact integer result, which is above
+	// math.MaxInt64 (results that fit int64 always use NumInt).
+	NumUint
+)
+
 // AggregateResult is the outcome of one [Aggregate] call.
 type AggregateResult struct {
 	Op    AggregateOp
-	Count int64 // matches seen; also the result value for OpCount
+	Count int64 // results seen; also the result value for OpCount
 
 	// Valid reports whether a numeric result exists. It is false for OpMin,
-	// OpMax, and OpAvg over zero matches, in which case String returns
-	// "null". OpCount and OpSum are always valid (an empty sum is 0).
+	// OpMax, and OpAvg over zero numeric values, in which case String
+	// returns "null". OpCount and OpSum are always valid (an empty sum is 0).
 	Valid bool
 
-	// IsInt reports that the result is integer-exact and held in Int. When
-	// false the result is in Float — either because a float value appeared,
-	// an integer didn't fit in int64, or the running sum overflowed.
-	IsInt bool
+	// Kind reports which of Int, Uint and Float holds the exact result.
+	// Float always holds the result as a float64, rounded when Kind is not
+	// NumFloat and the integer is beyond float64's 53-bit mantissa.
+	Kind  NumKind
 	Int   int64
+	Uint  uint64
 	Float float64
 }
 
@@ -92,163 +112,227 @@ func (r AggregateResult) String() string {
 	if !r.Valid {
 		return "null"
 	}
-	if r.IsInt {
+	switch r.Kind {
+	case NumInt:
 		return strconv.FormatInt(r.Int, 10)
+	case NumUint:
+		return strconv.FormatUint(r.Uint, 10)
+	default:
+		return formatFloat(r.Float)
 	}
-	return formatFloat(r.Float)
 }
 
-// Aggregate drains s, applies match to each top-level value, and reduces the
-// matches according to op.
+// Aggregate reduces results according to op. results is typically
+// [Pipeline.Results], so the pipeline's query, index, sort, offset and
+// limit all apply before the reduction.
 //
-// For numeric ops, value selects the number within each match: an empty
-// (zero) Path uses the match itself, and a non-empty Path takes the first
-// resolution only, so the arithmetic stays well-defined; matches where the
+// For numeric ops, value selects the number within each result: an empty
+// (zero) Path uses the result itself, and a non-empty Path takes the first
+// resolution only, so the arithmetic stays well-defined; results where the
 // path resolves to nothing are skipped. Interface wrappers around the target
 // are unwrapped through every nested layer.
 //
-// Stream decode errors are returned as-is. A non-numeric target returns an
-// error matching [ErrNonNumeric].
-func Aggregate(s *gobspect.Stream, match query.Path, op AggregateOp, value query.Path) (AggregateResult, error) {
+// Integers are reduced exactly across the whole int64 and uint64 range: a
+// sum, minimum or maximum that fits int64 or uint64 is reported exactly,
+// whatever the intermediate values were. Minimum and maximum stay exact even
+// when float values take part, as long as an integer wins. A sum or average
+// involving a float is computed in float64 from the exact integer subtotal.
+//
+// An error yielded by results is returned as-is. A non-numeric target
+// returns an error matching [ErrNonNumeric].
+func Aggregate(results iter.Seq2[gobspect.Value, error], op AggregateOp, value query.Path) (AggregateResult, error) {
 	var acc numAcc
-	var matchCount int64
+	var count int64
 
-	for v, err := range s.Values() {
+	for result, err := range results {
 		if err != nil {
 			return AggregateResult{}, err
 		}
-		for result := range query.AllPathSeq(v, match) {
-			matchCount++
-			if op == OpCount {
+		count++
+		if op == OpCount {
+			continue
+		}
+		target := result
+		if !value.IsEmpty() {
+			// Apply the numeric path to the result; take only the first
+			// resolution so arithmetic stays well-defined.
+			r, ok := query.GetPath(result, value)
+			if !ok {
 				continue
 			}
-			target := result
-			if !value.IsEmpty() {
-				// Apply the numeric path to the result; take only the first
-				// resolution so arithmetic stays well-defined.
-				r, ok := query.GetPath(result, value)
-				if !ok {
-					continue
-				}
-				target = r
-			}
-			i, f, isInt, ok := toNumeric(target)
-			if !ok {
-				return AggregateResult{}, fmt.Errorf("%w: %s", ErrNonNumeric, gobspect.ValueKind(target))
-			}
-			acc.push(i, f, isInt)
+			target = r
+		}
+		i, f, isInt, ok := toNumeric(target)
+		if !ok {
+			return AggregateResult{}, fmt.Errorf("%w: %s", ErrNonNumeric, gobspect.ValueKind(target))
+		}
+		if isInt {
+			acc.pushInt(i)
+		} else {
+			acc.pushFloat(f)
 		}
 	}
 
-	res := AggregateResult{Op: op, Count: matchCount}
+	res := AggregateResult{Op: op, Count: count}
 	switch op {
 	case OpCount:
 		res.Valid = true
-		res.IsInt = true
-		res.Int = matchCount
-		res.Float = float64(matchCount)
+		res.setInt(int128FromInt(count))
 	case OpSum:
-		// The empty sum is 0 (on the float path, matching the accumulator's
-		// zero state), never "null".
+		// The empty sum is 0, never "null".
 		res.Valid = true
-		res.IsInt = acc.intMode
-		res.Int = acc.sumInt
-		res.Float = acc.sumFloat
+		if acc.floats == 0 {
+			res.setInt(acc.sumInt)
+		} else {
+			res.Float = acc.total()
+		}
 	case OpMin:
-		res.Valid = acc.sawAny
-		res.IsInt = acc.intMode
-		res.Int = acc.minInt
-		res.Float = acc.minFloat
+		res.Valid = acc.n() > 0
+		res.setExtreme(acc.ints > 0, acc.minInt, acc.floats > 0, acc.minFloat, -1)
 	case OpMax:
-		res.Valid = acc.sawAny
-		res.IsInt = acc.intMode
-		res.Int = acc.maxInt
-		res.Float = acc.maxFloat
+		res.Valid = acc.n() > 0
+		res.setExtreme(acc.ints > 0, acc.maxInt, acc.floats > 0, acc.maxFloat, +1)
 	case OpAvg:
-		res.Valid = acc.count > 0
+		res.Valid = acc.n() > 0
 		if res.Valid {
-			res.Float = acc.sumFloat / float64(acc.count)
+			res.Float = acc.total() / float64(acc.n())
 		}
 	}
 	return res, nil
 }
 
+// setInt stores the exact integer v, in Int or Uint when it fits and as a
+// rounded Float otherwise.
+func (r *AggregateResult) setInt(v int128) {
+	r.Float = v.float()
+	switch {
+	case v.fitsInt64():
+		r.Kind, r.Int = NumInt, int64(v.lo)
+	case v.hi == 0:
+		r.Kind, r.Uint = NumUint, v.lo
+	default:
+		r.Kind = NumFloat
+	}
+}
+
+// setExtreme stores the minimum (dir -1) or maximum (dir +1) of an integer
+// candidate and a float candidate, comparing them exactly. A NaN float wins,
+// as with the min and max builtins; on a tie the exact integer is kept.
+func (r *AggregateResult) setExtreme(haveInt bool, i int128, haveFloat bool, f float64, dir int) {
+	switch {
+	case !haveInt && !haveFloat:
+	case !haveFloat:
+		r.setInt(i)
+	case !haveInt, math.IsNaN(f), i.cmpFloat(f) == -dir: // f is beyond i
+		r.Kind, r.Float = NumFloat, f
+	default:
+		r.setInt(i)
+	}
+}
+
 // numAcc accumulates numeric aggregation state. Integer inputs are tracked
-// exactly in int64 alongside the float64 mirror; sum and min/max degrade to
-// the float path only when a float value appears, an integer doesn't fit in
-// int64, or the running sum overflows — so e.g. summing IDs above 2^53 stays
-// exact instead of silently rounding.
+// exactly in 128 bits, separately from float inputs, so neither a large
+// uint64 nor an intermediate int64 overflow costs precision.
 type numAcc struct {
-	count  int64
-	sawAny bool
+	ints   int64 // integer inputs seen
+	floats int64 // float inputs seen
 
-	intMode bool // all values so far were int64-exact and sumInt hasn't overflowed
-	sumInt  int64
-	minInt  int64
-	maxInt  int64
+	sumInt, minInt, maxInt int128
 
-	sumFloat float64
-	minFloat float64
-	maxFloat float64
+	sumFloat, minFloat, maxFloat float64
 }
 
-// push records one value. For integer-exact inputs isInt is true and i holds
-// the value; f always holds the float64 mirror.
-func (a *numAcc) push(i int64, f float64, isInt bool) {
-	if !a.sawAny {
-		a.sawAny = true
-		a.intMode = isInt
-		a.sumInt, a.minInt, a.maxInt = i, i, i
-		a.sumFloat, a.minFloat, a.maxFloat = f, f, f
-		a.count = 1
-		return
+func (a *numAcc) n() int64 { return a.ints + a.floats }
+
+func (a *numAcc) pushInt(v int128) {
+	if a.ints == 0 || v.cmp(a.minInt) < 0 {
+		a.minInt = v
 	}
-	a.count++
+	if a.ints == 0 || v.cmp(a.maxInt) > 0 {
+		a.maxInt = v
+	}
+	a.sumInt = a.sumInt.add(v)
+	a.ints++
+}
+
+func (a *numAcc) pushFloat(f float64) {
+	if a.floats == 0 {
+		a.minFloat, a.maxFloat = f, f
+	} else {
+		a.minFloat = min(a.minFloat, f)
+		a.maxFloat = max(a.maxFloat, f)
+	}
 	a.sumFloat += f
-	a.minFloat = min(a.minFloat, f)
-	a.maxFloat = max(a.maxFloat, f)
-	if a.intMode {
-		if !isInt {
-			a.intMode = false
-			return
-		}
-		if s, ok := addInt64(a.sumInt, i); ok {
-			a.sumInt = s
-		} else {
-			a.intMode = false
-			return
-		}
-		a.minInt = min(a.minInt, i)
-		a.maxInt = max(a.maxInt, i)
-	}
+	a.floats++
 }
 
-// addInt64 adds two int64s, reporting false on overflow.
-func addInt64(a, b int64) (int64, bool) {
-	s := a + b
-	if (a > 0 && b > 0 && s < 0) || (a < 0 && b < 0 && s >= 0) {
-		return 0, false
+// total returns the float64 sum of every input: the exact integer subtotal,
+// rounded once, plus the float subtotal.
+func (a *numAcc) total() float64 {
+	if a.ints == 0 {
+		return a.sumFloat
 	}
-	return s, true
+	return a.sumInt.float() + a.sumFloat
+}
+
+// int128 is a two's-complement 128-bit integer. It holds any int64 or
+// uint64 exactly, and any sum of fewer than 2^63 of them, so the running
+// sum cannot overflow on its way to a result that fits 64 bits.
+type int128 struct {
+	hi int64
+	lo uint64
+}
+
+func int128FromInt(v int64) int128 { return int128{hi: v >> 63, lo: uint64(v)} }
+
+func int128FromUint(v uint64) int128 { return int128{lo: v} }
+
+func (a int128) add(b int128) int128 {
+	lo, carry := bits.Add64(a.lo, b.lo, 0)
+	return int128{hi: a.hi + b.hi + int64(carry), lo: lo}
+}
+
+func (a int128) cmp(b int128) int {
+	if c := cmp.Compare(a.hi, b.hi); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.lo, b.lo)
+}
+
+// fitsInt64 reports whether a is in the int64 range: the high word is just
+// the sign extension of the low word.
+func (a int128) fitsInt64() bool { return a.hi == int64(a.lo)>>63 }
+
+func (a int128) bigInt() *big.Int {
+	v := new(big.Int).Lsh(big.NewInt(a.hi), 64)
+	return v.Or(v, new(big.Int).SetUint64(a.lo))
+}
+
+// float returns a rounded to the nearest float64.
+func (a int128) float() float64 {
+	f, _ := new(big.Float).SetInt(a.bigInt()).Float64()
+	return f
+}
+
+// cmpFloat compares a with the non-NaN float f exactly.
+func (a int128) cmpFloat(f float64) int {
+	return new(big.Float).SetInt(a.bigInt()).Cmp(big.NewFloat(f))
 }
 
 // toNumeric extracts a numeric value from v, unwrapping any interface
-// layers. isInt reports that i holds the exact value; f always holds the
-// float64 form. Returns ok=false for non-numeric kinds (including strings
-// and opaques).
-func toNumeric(v gobspect.Value) (i int64, f float64, isInt, ok bool) {
+// layers. For integer kinds isInt is true and i holds the exact value; for
+// floats f holds it. Returns ok=false for non-numeric kinds (including
+// strings and opaques).
+func toNumeric(v gobspect.Value) (i int128, f float64, isInt, ok bool) {
 	switch n := gobspect.Unwrap(v).(type) {
 	case gobspect.IntValue:
-		return n.V, float64(n.V), true, true
+		return int128FromInt(n.V), 0, true, true
 	case gobspect.UintValue:
-		if n.V <= math.MaxInt64 {
-			return int64(n.V), float64(n.V), true, true
-		}
-		return 0, float64(n.V), false, true
+		return int128FromUint(n.V), 0, true, true
 	case gobspect.FloatValue:
-		return 0, n.V, false, true
+		return int128{}, n.V, false, true
 	}
-	return 0, 0, false, false
+	return int128{}, 0, false, false
 }
 
 // formatFloat renders a numeric accumulator compactly. Integer-valued floats

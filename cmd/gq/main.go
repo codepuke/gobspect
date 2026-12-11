@@ -538,7 +538,8 @@ func runAggregate(mode string, aggPath string, stream *gobspect.Stream, matchPat
 		}
 	}
 
-	res, err := gq.Aggregate(stream, matchPath, op, numericPath)
+	matches := gq.Pipeline{Path: matchPath, Index: gq.IndexAll}.Results(stream)
+	res, err := gq.Aggregate(matches, op, numericPath)
 	if err != nil {
 		if errors.Is(err, gq.ErrNonNumeric) {
 			fmt.Fprintf(stderr, "gq: -%s %q: %v\n", mode, aggPath, err)

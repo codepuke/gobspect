@@ -11,9 +11,10 @@
 //     drivers [Pipeline.RunRender] and [Pipeline.RunTabular] write them out.
 //   - [Render] writes a single [gobspect.Value] in one of the gq output
 //     formats (pretty, json, jsonl) with the raw, compact, and color switches.
-//   - [Aggregate] reduces query matches numerically (count, sum, min, max,
-//     avg) with exact int64 arithmetic that degrades to float64 only when
-//     necessary.
+//   - [Aggregate] reduces a result sequence, typically [Pipeline.Results],
+//     numerically (count, sum, min, max, avg), exactly across the whole
+//     int64 and uint64 range and in float64 only when a float takes part or
+//     a sum outgrows 64 bits.
 //
 // The semantics are the gq command's semantics: consult the gq README for the
 // meaning of index, offset, limit, sort specs, and the output formats. When a

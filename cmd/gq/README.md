@@ -89,9 +89,11 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 Color is enabled automatically when stdout is a terminal and disabled when piping or redirecting.
 
 `-count`/`-sum`/`-min`/`-max`/`-avg` are mutually exclusive and select an
-aggregation mode; `-sum`/`-min`/`-max` keep full `int64`/`uint64` precision,
-degrading to floating point only when a float value appears or an accumulator
-overflows. Flags that would be ignored by the selected mode — for example
+aggregation mode. Integers are exact across the whole `int64` and `uint64`
+range: an integer result that fits either type prints in full, whatever the
+intermediate sums were. A float value makes `-sum` and `-avg` floating point,
+while `-min`/`-max` stay exact when an integer wins; a sum that outgrows
+`uint64` also falls back to floating point. Flags that would be ignored by the selected mode — for example
 `-format csv` with `-stats`, or `-schema` combined with `-diff` — are rejected
 with a usage error (exit 2) rather than silently dropped. `-h`/`-help` prints
 usage to stdout and exits 0.

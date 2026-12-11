@@ -113,7 +113,7 @@ The query expression filters the match set first; the aggregation path then pick
 
 Aggregations are **single-pass and constant-memory**: they stream through the file without materializing the match set, so they are safe on files far larger than RAM.
 
-`-sum`, `-min`, and `-max` keep full `int64`/`uint64` precision, degrading to floating point only when a float value appears in the data or an integer accumulator overflows. Small integer sums stay exact.
+Integer arithmetic is exact across the whole `int64` and `uint64` range. A sum, minimum, or maximum that fits either type prints in full, even when the running sum passed the `int64` limit on the way, so `-max ID` over 64-bit IDs is always exact. When a float value appears in the data, `-sum` and `-avg` become floating point, computed from the exact integer subtotal; `-min` and `-max` still print an integer exactly when an integer wins. A sum too large even for `uint64` falls back to floating point.
 
 One caveat comes from the wire format itself: gob omits zero-valued fields, so a match whose aggregation path is absent (an encoded zero) is *skipped*, not counted as zero. `-avg` divides by the count of present values only, and `-min`/`-max` never see the omitted zeros. If your data legitimately contains zeros in the aggregated field, the true minimum may be lower and the true average may differ from what `gq` reports — cross-check with `-count` on a `[Field!]` existence filter if the distinction matters:
 

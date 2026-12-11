@@ -428,15 +428,22 @@ The [`gq`](gq) subpackage (`github.com/codepuke/gobspect/gq`) is the query engin
 
 ```go
 pipeline := gq.Pipeline{
-    Path:  path,        // query.Path; zero value matches everything
-    Index: gq.IndexAll, // or the Nth top-level value
+    Path:  path,        // query.Path; the zero Path is the identity
+    Index: gq.IndexAll, // or the Nth top-level value; the zero Index is the first value only
     Sort:  spec,        // sortval.SortSpec; zero value keeps stream order
     Offset: 10, Limit: 25,
 }
 matched, err := pipeline.RunRender(stream, os.Stdout, gq.RenderOptions{Format: gq.FormatJSONL})
 ```
 
-`Pipeline.Run` delivers results to any `Sink` func; `RunRender` writes them in gq's `pretty`/`json`/`jsonl` formats; `RunTabular` feeds a `tabular.Printer`, sorting per struct-type partition automatically when the printer is in partition mode. `gq.Aggregate` reduces matches numerically (`count`, `sum`, `min`, `max`, `avg`) with exact `int64` arithmetic that degrades to `float64` only when required.
+`Pipeline.Results` returns the results as an `iter.Seq2[gobspect.Value, error]`. `Run` delivers them to any `Sink` func, `RunRender` writes them in gq's `pretty`/`json`/`jsonl` formats, and `RunTabular` feeds a `tabular.Printer`, sorting per struct-type partition automatically when the printer is in partition mode. An `Index` past the end of the stream is an error matching `gq.ErrIndexOutOfRange`.
+
+`gq.Aggregate` reduces a result sequence numerically (`count`, `sum`, `min`, `max`, `avg`), so every pipeline stage applies first. Integers stay exact across the whole `int64` and `uint64` range; the result falls back to `float64` only when a float takes part or a sum outgrows 64 bits:
+
+```go
+res, err := gq.Aggregate(pipeline.Results(stream), gq.OpSum, pricePath)
+fmt.Println(res) // exact integer, or a compact float
+```
 
 ## Documentation
 

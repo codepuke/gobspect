@@ -562,3 +562,26 @@ func TestRun_IndexOutOfRange(t *testing.T) {
 		})
 	}
 }
+
+// TestRun_MinMaxSurviveSumOverflow is the sweep's repro: once the int64 sum
+// of these IDs overflowed, -min and -max both printed 1600000000000000000.
+func TestRun_MinMaxSurviveSumOverflow(t *testing.T) {
+	var ids []any
+	for i := range int64(6) {
+		ids = append(ids, testScore{ID: 1600000000000000001 + i})
+	}
+	raw := encodeStream(t, ids...).Bytes()
+
+	for flag, want := range map[string]string{
+		"-min": "1600000000000000001\n",
+		"-max": "1600000000000000006\n",
+		"-sum": "9600000000000000021\n",
+	} {
+		t.Run(flag, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			exitCode := run([]string{flag, "ID"}, bytes.NewReader(raw), &stdout, &stderr)
+			require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
+			assert.Equal(t, want, stdout.String())
+		})
+	}
+}
