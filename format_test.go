@@ -125,7 +125,9 @@ func TestFormat_Golden(t *testing.T) {
 			got: func() string {
 				return formatFirst(t, big.NewInt(123456789))
 			},
-			want: `123456789`,
+			// A top-level *big.Int arrives unnamed, so it is identified by
+			// content sniffing and marked as a guess.
+			want: `(math/big.Int?) 123456789`,
 		},
 		{
 			name: "unknown_opaque_hex",

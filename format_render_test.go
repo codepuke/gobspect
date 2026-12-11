@@ -458,3 +458,32 @@ func TestFormatTo_StreamsDeepNesting(t *testing.T) {
 	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(2<<20), "rendering allocates far less than its output")
 	require.NoError(t, gobspect.FormatTo(io.Discard, v))
 }
+
+// TestFormat_GuessedOpaqueMarker checks that a value decoded by content
+// sniffing is marked as a guess, while a name-matched value and a tabular
+// cell are not.
+func TestFormat_GuessedOpaqueMarker(t *testing.T) {
+	t.Parallel()
+	guessed := gobspect.OpaqueValue{Decoded: "2024-06-01T12:00:00Z", DecodedBy: "time.Time", Guessed: true}
+	named := guessed
+	named.Guessed = false
+
+	tests := []struct {
+		name string
+		v    gobspect.OpaqueValue
+		opts []gobspect.FormatOption
+		want string
+	}{
+		{"guessed", guessed, nil, "(time.Time?) 2024-06-01T12:00:00Z"},
+		{"named", named, nil, "2024-06-01T12:00:00Z"},
+		{"guessed unquoted cell", guessed, []gobspect.FormatOption{gobspect.WithUnquotedStrings(true)}, "2024-06-01T12:00:00Z"},
+		{"guessed raw", gobspect.OpaqueValue{Raw: []byte{1}, Decoded: "x", DecodedBy: "time.Time", Guessed: true}, []gobspect.FormatOption{gobspect.WithRawOpaques(true)}, "01"},
+		{"escaped decoder name", gobspect.OpaqueValue{Decoded: "1", DecodedBy: "a\x1bb", Guessed: true}, nil, `("a\x1bb"?) 1`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, gobspect.Format(tt.v, tt.opts...))
+		})
+	}
+}

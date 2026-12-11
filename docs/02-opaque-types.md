@@ -221,5 +221,6 @@ Several `Format` options affect opaque values:
 - `WithMaxBytes(n)` caps how many raw bytes are rendered before the `…` suffix. Default 64; zero means no limit.
 - `WithBytesFormat(f)` selects the raw-bytes rendering: `BytesHex` (lowercase hex, the default), `BytesBase64`, or `BytesLiteral`.
 - `WithRawOpaques(true)` renders the raw bytes even when `Decoded` is set.
+- A value decoded by content sniffing (`Guessed`) is prefixed with its decoder's name and a question mark, e.g. `(time.Time?) 2024-06-01T12:00:00Z` or `(math/big.Int?) 12345`, so a guess never reads as an identification. A value matched by name renders bare. `WithUnquotedStrings` (used for CSV/TSV cells) leaves the marker out.
 - `WithRedactTypes` matches against `OpaqueValue.TypeName`, like any other type name. A directly encoded opaque value often has an empty `TypeName` (see above); it is matched through the qualified name of the interface that holds it when there is one.
 - A decoded string is printed bare when printable and Go-quoted otherwise, like every other name from the stream, so a custom decoder cannot put terminal escape sequences into `Format` output.

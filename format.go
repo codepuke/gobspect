@@ -571,10 +571,17 @@ func formatComplex(re, im float64) string {
 
 // opaque renders an OpaqueValue: its decoded form when there is one and
 // WithRawOpaques is off, otherwise its raw bytes prefixed with
-// "(TypeName) ".
+// "(TypeName) ". A decoded form that came from content sniffing rather than
+// a name match ([OpaqueValue.Guessed]) is prefixed with "(DecodedBy?) " so a
+// reader can tell a guess from an identification; with WithUnquotedStrings
+// (tabular cells) the marker is left out.
 func (r *renderer) opaque(v OpaqueValue) {
 	c := &r.cfg.color
 	if v.Decoded != nil && !r.cfg.rawOpaques {
+		if v.Guessed && v.DecodedBy != "" && !r.cfg.unquotedStrings {
+			r.out.text(c.OpaquePrefix, "("+escape.Name(v.DecodedBy)+"?)")
+			r.out.text(Style{}, " ")
+		}
 		s, ok := v.Decoded.(string)
 		if !ok {
 			s = fmt.Sprint(v.Decoded)
