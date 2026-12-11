@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/big"
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,17 @@ const (
 
 var shapes = []string{valueField, pointerField, topLevelValue, topLevelPointer, interfaceValue, interfacePointer}
 
+// The shapes of a value inside a composite.
+const (
+	mapKey              = "map key"
+	mapValue            = "map value"
+	sliceElement        = "slice element"
+	pointerSliceElement = "pointer slice element"
+	arrayElement        = "array element"
+)
+
+var compositeShapes = []string{mapKey, mapValue, sliceElement, pointerSliceElement, arrayElement}
+
 // shapeOf returns v in the given shape, registering it with gob for the
 // interface shapes.
 func shapeOf[T any](v T, shape string) any {
@@ -51,6 +63,20 @@ func shapeOf[T any](v T, shape string) any {
 	case interfacePointer:
 		gob.Register(&v)
 		return &iface{&v}
+	case mapKey:
+		// T need not be comparable, so the map is built by reflection; the
+		// caller skips this shape for a type that cannot be a key.
+		m := reflect.MakeMap(reflect.MapOf(reflect.TypeFor[T](), reflect.TypeFor[bool]()))
+		m.SetMapIndex(reflect.ValueOf(v), reflect.ValueOf(true))
+		return m.Interface()
+	case mapValue:
+		return map[string]T{"k": v}
+	case sliceElement:
+		return []T{v}
+	case pointerSliceElement:
+		return []*T{&v}
+	case arrayElement:
+		return [1]T{v}
 	}
 	panic("unknown shape " + shape)
 }
@@ -127,7 +153,8 @@ func encodeShape(w io.Writer, spec string) error {
 //     when the value is not behind a pointer;
 //   - gob describes a type once per process, so if a process first encodes
 //     the type behind a top-level pointer or in an interface, it sends the
-//     type unnamed for the rest of its life; a pointer field does no harm;
+//     type unnamed for the rest of its life; a pointer field does no harm
+//     (TestCompositeShapes covers maps, slices and arrays);
 //   - an interface carries the gob.Register name, "*pkg.T" for a pointer;
 //   - an unnamed blob is identified by its content, as a guess, except for
 //     net/netip, whose blobs are too short to tell apart from other bytes.
@@ -175,6 +202,46 @@ func TestShapes(t *testing.T) {
 					assert.Equal(t, !named, ov.Guessed, "guessed")
 				})
 			}
+		}
+	}
+}
+
+// TestCompositeShapes checks what gob names a value inside a map, slice or
+// array, each in a fresh process. gob describes a map's key and value types,
+// an array's element type and the element type of a slice of pointers
+// without a name; only a slice of values passes its element type's name on.
+// And since gob describes a type once per process, the first of these
+// shapes a process encodes decides the name for the rest of its life, as a
+// top-level pointer does: a value field encoded afterwards is unnamed too.
+func TestCompositeShapes(t *testing.T) {
+	t.Parallel()
+	for name, s := range samples {
+		wantWire := map[string]string{} // spec to the wire name it arrives with
+		for _, shape := range compositeShapes {
+			wantWire[name+"|"+shape+"|"] = ""
+			wantWire[name+"|"+valueField+"|"+shape] = ""
+		}
+		wantWire[name+"|"+sliceElement+"|"] = s.wire
+		wantWire[name+"|"+valueField+"|"+sliceElement] = s.wire
+		for spec, wire := range wantWire {
+			t.Run(spec, func(t *testing.T) {
+				t.Parallel()
+				if s.ptrOnly && (strings.Contains(spec, mapKey) || strings.Contains(spec, mapValue) || strings.Contains(spec, arrayElement)) {
+					t.Skip("gob cannot encode this value in a map or an array: its GobEncode has a pointer receiver")
+				}
+				ov, iface, ok := findOpaque(decodeOne(t, inChild(t, shapeEnv+"="+spec)), "")
+				require.True(t, ok, "no opaque value")
+				assert.Equal(t, wire, ov.TypeName, "wire name")
+				assert.Empty(t, iface)
+				assert.Empty(t, ov.DecodeErr)
+				if wire == "" && !s.sniffed {
+					assert.Nil(t, ov.Decoded)
+					return
+				}
+				assert.Equal(t, s.want, ov.Decoded)
+				assert.Equal(t, s.builtin, ov.DecodedBy)
+				assert.Equal(t, wire == "", ov.Guessed, "guessed")
+			})
 		}
 	}
 }

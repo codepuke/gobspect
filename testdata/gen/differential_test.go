@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/big"
 	"math/rand/v2"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -246,39 +247,110 @@ func TestDifferential_UUID(t *testing.T) {
 	checkRendering(t, "github.com/google/uuid.UUID", values, ignoreRaw(uuid.UUID.String))
 }
 
+// decodePointerFields encodes each value in a pointer field, which gob
+// always leaves unnamed, and returns the opaque values gobspect decodes.
+func decodePointerFields[T any](t *testing.T, values []T) []gobspect.OpaqueValue {
+	t.Helper()
+	var buf bytes.Buffer
+	enc := gob.NewEncoder(&buf)
+	for i := range values {
+		require.NoError(t, enc.Encode(&field[*T]{&values[i]}))
+	}
+	vals, err := ins.Stream(&buf).Collect()
+	require.NoError(t, err)
+	require.Len(t, vals, len(values))
+	ovs := make([]gobspect.OpaqueValue, len(vals))
+	for i, v := range vals {
+		ov, _, ok := findOpaque(v, "")
+		require.True(t, ok)
+		require.Empty(t, ov.TypeName)
+		ovs[i] = ov
+	}
+	return ovs
+}
+
 // TestDifferential_UUIDGuesses decodes random UUIDs that gob leaves unnamed
-// (pointer fields): about 1 in 128 starts like a big.Int and is guessed to
-// be one, and every other one is guessed to be a UUID.
+// (pointer fields). A built-in is tried only for its own encoding, and the
+// UUID is the only BinaryMarshaler one that is sniffed, so every one is
+// guessed to be a UUID, never a number. The ambiguity runs the other way:
+// any 16-byte BinaryMarshaler blob, such as an IPv6 netip.Addr with no
+// zone, is guessed to be a UUID too.
 func TestDifferential_UUIDGuesses(t *testing.T) {
 	t.Parallel()
 	rng := newRand(t)
-	var buf bytes.Buffer
-	enc := gob.NewEncoder(&buf)
-	var values []uuid.UUID
+	values := []uuid.UUID{uuid.Nil, uuid.Max, uuid.MustParse("02000000-0000-4000-8000-00000000abcd")}
 	for range 4000 {
 		var u uuid.UUID
 		for i := range u {
 			u[i] = byte(rng.Uint32())
 		}
 		values = append(values, u)
-		require.NoError(t, enc.Encode(&field[*uuid.UUID]{&u}))
 	}
-	vals, err := ins.Stream(&buf).Collect()
-	require.NoError(t, err)
-	wrong := 0
-	for i, v := range vals {
-		ov, _, ok := findOpaque(v, "")
-		require.True(t, ok)
-		require.Empty(t, ov.TypeName)
+	for i, ov := range decodePointerFields(t, values) {
+		assert.Equal(t, "github.com/google/uuid.UUID", ov.DecodedBy, "%s", values[i])
+		assert.Equal(t, values[i].String(), ov.Decoded)
+		assert.True(t, ov.Guessed)
+	}
+
+	addrs := []netip.Addr{netip.MustParseAddr("fe80::1"), netip.MustParseAddr("1.2.3.4"), netip.MustParseAddr("fe80::1%eth0")}
+	ovs := decodePointerFields(t, addrs)
+	assert.Equal(t, "github.com/google/uuid.UUID", ovs[0].DecodedBy, "a zoneless IPv6 address is 16 bytes")
+	assert.Equal(t, "fe800000-0000-0000-0000-000000000001", ovs[0].Decoded)
+	assert.True(t, ovs[0].Guessed)
+	for _, ov := range ovs[1:] {
+		assert.Nil(t, ov.Decoded, "%x", ov.Raw)
+	}
+}
+
+// TestDifferential_RatGuesses decodes random rationals that gob leaves
+// unnamed. A positive big.Rat whose blob is exactly 16 bytes has the layout
+// of a version 2 time.Time, and about 1 in 360 also has a plausible date and
+// zone offset; time.Time is sniffed first, so those are guessed to be
+// times. No other rational can be: a negative one starts with 3, and a time
+// is 15 or 16 bytes starting with 1 or 2.
+func TestDifferential_RatGuesses(t *testing.T) {
+	t.Parallel()
+	rng := newRand(t)
+	var values []*big.Rat
+	for range 4000 {
+		num, den := randInt(rng, 11), randInt(rng, 11)
+		if rng.IntN(2) == 0 {
+			// Numerator and denominator of 11 bytes together: a 16-byte blob.
+			n := 1 + rng.IntN(10)
+			num, den = randBytesInt(rng, n), randBytesInt(rng, 11-n)
+		}
+		if den.Sign() == 0 {
+			den.SetInt64(1)
+		}
+		values = append(values, new(big.Rat).SetFrac(num, den))
+	}
+	sixteen, asTime := 0, 0
+	for i, ov := range decodePointerFields(t, values) {
 		require.True(t, ov.Guessed)
-		if ov.DecodedBy == "github.com/google/uuid.UUID" {
-			assert.Equal(t, values[i].String(), ov.Decoded)
+		r := values[i]
+		if len(ov.Raw) == 16 && r.Sign() > 0 {
+			sixteen++
+		}
+		if ov.DecodedBy == "time.Time" {
+			asTime++
+			assert.True(t, len(ov.Raw) == 16 && r.Sign() > 0, "%s guessed to be a time", r)
 			continue
 		}
-		wrong++
-		assert.Contains(t, []byte{0x00, 0x02, 0x03, 0xff}, values[i][0], "%s guessed as %s", values[i], ov.DecodedBy)
+		assert.Equal(t, "math/big.Rat", ov.DecodedBy, "%s", r)
+		assert.Equal(t, r.RatString(), ov.Decoded)
 	}
-	assert.Less(t, wrong, len(values)/50)
+	require.Greater(t, sixteen, 1000, "too few 16-byte rationals to tell")
+	assert.Less(t, asTime, sixteen/50, "%d of %d 16-byte rationals guessed to be times", asTime, sixteen)
+}
+
+// randBytesInt returns a random positive integer of exactly n bytes.
+func randBytesInt(rng *rand.Rand, n int) *big.Int {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(rng.Uint32())
+	}
+	b[0] |= 1
+	return new(big.Int).SetBytes(b)
 }
 
 func TestDifferential_Decimal(t *testing.T) {

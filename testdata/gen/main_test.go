@@ -71,6 +71,29 @@ func findOpaque(v gobspect.Value, iface string) (gobspect.OpaqueValue, string, b
 				return ov, name, true
 			}
 		}
+	case gobspect.MapValue:
+		for _, e := range v.Entries {
+			if ov, name, ok := findOpaque(e.Key, ""); ok {
+				return ov, name, true
+			}
+			if ov, name, ok := findOpaque(e.Value, ""); ok {
+				return ov, name, true
+			}
+		}
+	case gobspect.SliceValue:
+		return findOpaqueIn(v.Elems)
+	case gobspect.ArrayValue:
+		return findOpaqueIn(v.Elems)
+	}
+	return gobspect.OpaqueValue{}, "", false
+}
+
+// findOpaqueIn is findOpaque for the elements of a slice or array.
+func findOpaqueIn(elems []gobspect.Value) (gobspect.OpaqueValue, string, bool) {
+	for _, e := range elems {
+		if ov, name, ok := findOpaque(e, ""); ok {
+			return ov, name, true
+		}
 	}
 	return gobspect.OpaqueValue{}, "", false
 }

@@ -24,14 +24,18 @@ The name gob sends for an opaque type (`CommonType.Name`, kept in `OpaqueValue.T
 | Top-level pointer, `enc.Encode(&t)` | empty | (none) |
 | Value in an interface field, `struct{ X any }{t}` | `Time` | `time.Time` |
 | Pointer in an interface field, `struct{ X any }{&t}` | empty | `*time.Time` |
+| Slice element, `[]time.Time` | `Time` | (none) |
+| Map key or value, `map[time.Time]bool`, `map[string]time.Time` | empty | (none) |
+| Array element, `[3]time.Time` | empty | (none) |
+| Element of a slice of pointers, `[]*time.Time` | empty | (none) |
 
 So:
 
 - **The wire name is the bare type name, or nothing.** gob never sends a package path for an opaque type: `uuid.UUID` arrives as `UUID`, `shopspring/decimal.Decimal` as `Decimal`, `netip.Addr` as `Addr`. Any package's type named `Addr` arrives the same way.
-- **A pointer arrives unnamed.** Types whose `GobEncode` has a pointer receiver (`big.Int`, `big.Rat`, `big.Float`) can only be encoded through a pointer at the top level or in an interface, so those shapes are always unnamed for them. A struct field of the value type, such as `struct{ N big.Int }`, still arrives as `Int` when the struct is encoded through a pointer.
+- **A pointer arrives unnamed, and so does a map key or value or an array element.** gob describes those types without a name; only a struct field, a top-level value, an interface's value and a slice element pass the type's name on. Types whose `GobEncode` has a pointer receiver (`big.Int`, `big.Rat`, `big.Float`) can only be encoded through a pointer at the top level or in an interface, so those shapes are always unnamed for them, and gob cannot encode them as map values or array elements at all. A struct field of the value type, such as `struct{ N big.Int }`, still arrives as `Int` when the struct is encoded through a pointer, as does a slice element.
 - **Only an interface carries a reliable name.** An interface value carries the name its type was registered under with `gob.Register`: the package path and type name for a value (`time.Time`, `github.com/google/uuid.UUID`), and `*` plus the *short* package name for a pointer (`*big.Int`, `*uuid.UUID`, `*decimal.Decimal`).
 
-> **Caveat: gob's name cache is process-wide.** gob describes each type once per process and caches the description. If the first value of a type a process encodes is a top-level pointer (`enc.Encode(&t)`) or a pointer in an interface, the cached description has an empty name, and from then on every stream the process writes sends that type unnamed, even in value fields. A pointer *field* does not do this. Two programs encoding the same struct can therefore produce different streams, and a stream's names depend on what its writer happened to encode first. Interface names are not affected.
+> **Caveat: gob's name cache is process-wide.** gob describes each type once per process and caches the description. If the first value of a type a process encodes is a top-level pointer (`enc.Encode(&t)`), a pointer in an interface, a map key or value, an array element, or an element of a slice of pointers, the cached description has an empty name, and from then on every stream the process writes sends that type unnamed, even in value fields. A pointer *field* does not do this, nor does a slice of values. Two programs encoding the same struct can therefore produce different streams, and a stream's names depend on what its writer happened to encode first. Interface names are not affected.
 
 ## How gobspect Picks a Decoder
 
@@ -49,7 +53,7 @@ A built-in is only tried for the encoding its type uses: a UUID decoder never se
 
 ### What sniffing can and cannot tell apart
 
-Content sniffing exists because pointers, which are common, arrive unnamed. The formats are close to disjoint:
+Content sniffing exists because pointers, map entries and array elements, which are common, arrive unnamed. The formats are close to disjoint:
 
 - `time.Time`: exactly 15 bytes (version 1) or 16 (version 2), consistent zone fields, nanoseconds below 10⁹, and, for a guess, a year from 1 to 9999 and a zone offset under 24 hours.
 - `decimal.Decimal`: a 4-byte exponent and a canonical `big.Int`; for a guess, the exponent's first byte must be `0x00` or `0xFF`.
@@ -57,9 +61,15 @@ Content sniffing exists because pointers, which are common, arrive unnamed. The 
 - `big.Int` and `big.Rat`: canonical encodings only (no leading zero bytes, no negative zero, a `big.Rat` in lowest terms with a positive denominator).
 - UUID: any 16 bytes that none of the above accepted.
 
-The one real ambiguity is the UUID, which is just 16 arbitrary bytes. About 1 in 128 random UUIDs is also a canonical `big.Int` (it starts with `0x02` or `0x03` and has no leading zero byte), and an unnamed one is guessed to be a `big.Int`. Fewer than 1 in 10,000 are guessed to be decimals. That is why a guess is marked as one.
+A built-in is only tried for its type's encoding, so the UUID, a `BinaryMarshaler`, never competes with the numbers and times, which are `GobEncoder`s: an unnamed UUID is always recognized as a UUID. The ambiguities that remain, which `testdata/gen` measures with the real types:
 
-`net/netip` types are never sniffed: their blobs are 4 to 18 bytes with no structure to check, so a guess would be wrong more often than right. An unnamed `netip.Addr` stays hex. Pass it through an interface, or register an unnamed decoder that knows where your stream keeps addresses.
+- **Any 16-byte `BinaryMarshaler` blob is guessed to be a UUID,** since a UUID is any 16 bytes and no other `BinaryMarshaler` built-in is sniffed. An unnamed IPv6 `netip.Addr` without a zone, a ULID or a 16-byte hash shows as a guessed UUID.
+- **About 1 in 360 positive `big.Rat` values whose blob is exactly 16 bytes** (numerator and denominator 11 bytes together) also reads as a version 2 `time.Time` with a plausible date and offset, and since `time.Time` is tried first, is guessed to be a time. No other rational can be: a negative one starts with `0x03`, and a time is 15 or 16 bytes starting with `0x01` or `0x02`.
+- **A `time.Time` outside the years 1 to 9999** is not guessed to be a time, and if its zone offset has a seconds part, its blob is a canonical `big.Int`, which it is then guessed to be.
+
+That is why a guess is marked as one.
+
+`net/netip` types are never sniffed: their blobs are 4 to 18 bytes with no structure to check, so a guess would be wrong more often than right. An unnamed `netip.Addr` stays hex, unless it is an IPv6 address without a zone, which is guessed to be a UUID. Pass it through an interface, or register an unnamed decoder that knows where your stream keeps addresses.
 
 ## What gobspect Records
 

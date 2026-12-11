@@ -10,11 +10,12 @@ import (
 // OpaqueInfo describes the opaque blob a [DecoderFunc] is asked to decode.
 //
 // Gob names opaque types unreliably. A struct field of a value type such as
-// time.Time arrives with its bare type name ("Time"), but a pointer field
-// arrives with an empty name, and once a process has encoded a type through
-// a pointer at the top level, gob sends that type's name as empty for the
-// rest of the process's life. Only a value sent through an interface carries
-// a reliable name: the one it was registered under with gob.Register.
+// time.Time arrives with its bare type name ("Time"), but a pointer field, a
+// map key or value and an array element arrive with an empty name, and once
+// a process has encoded a type through a pointer at the top level, or in a
+// map or an array, gob sends that type's name as empty for the rest of the
+// process's life. Only a value sent through an interface carries a reliable
+// name: the one it was registered under with gob.Register.
 type OpaqueInfo struct {
 	// WireName is the type's CommonType.Name from the stream: the bare type
 	// name, such as "Time", or empty. It is also OpaqueValue.TypeName.
@@ -78,11 +79,11 @@ func WithDecoder(name string, fn DecoderFunc) Option {
 
 // WithUnnamedDecoder adds fn to the decoders tried, in the order given, for
 // opaque blobs whose wire type name is empty, before any built-in. Gob sends
-// an empty name for every pointer field and, once its name cache has been
-// cleared that way, for every later value of the type, so fn sees blobs of
-// many types: it must validate its input and return an error for blobs it
-// does not recognize. [OpaqueInfo.InterfaceName] may still name the type.
-// A nil fn is ignored.
+// an empty name for every pointer, map key and value and array element and,
+// once a process has first encoded a type in one of those shapes, for every
+// later value of the type, so fn sees blobs of many types: it must validate
+// its input and return an error for blobs it does not recognize.
+// [OpaqueInfo.InterfaceName] may still name the type. A nil fn is ignored.
 func WithUnnamedDecoder(fn DecoderFunc) Option {
 	return func(s *settings) {
 		if fn != nil {

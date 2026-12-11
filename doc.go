@@ -81,10 +81,11 @@
 //     github.com/satori/go.uuid
 //   - net/netip.Addr, Prefix and AddrPort
 //
-// Gob names opaque types unreliably, and never names a pointer, so a
-// built-in is found by the name of the interface the value arrived in, by
-// the bare type name on the wire, or, for an unnamed blob, by validating its
-// content, which [OpaqueValue.Guessed] reports. Pass [WithDecoder] and
+// Gob names opaque types unreliably, and never names a pointer, a map entry
+// or an array element, so a built-in is found by the name of the interface
+// the value arrived in, by the bare type name on the wire, or, for an
+// unnamed blob, by validating its content, which [OpaqueValue.Guessed]
+// reports. Pass [WithDecoder] and
 // [WithUnnamedDecoder] to [New] to decode your own types; they run before
 // the built-ins, which [WithoutBuiltins] disables. TextMarshaler blobs are
 // always decoded as UTF-8 strings. [CompareOpaque] orders decoded numbers
