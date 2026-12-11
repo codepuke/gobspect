@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/gob"
+	"io"
 	"strings"
 	"testing"
 
@@ -169,3 +170,32 @@ func TestRun_ZipTwoEntriesRejected(t *testing.T) {
 	assert.Equal(t, 1, exitCode)
 	assert.Contains(t, stderr.String(), "exactly one file, got 2")
 }
+
+// TestRun_ZipOnStdinBufferCap verifies a zip archive piped on stdin is
+// buffered only up to -read-limit plus the archive slack, instead of being
+// read into memory without bound.
+func TestRun_ZipOnStdinBufferCap(t *testing.T) {
+	// Incompressible content, stored, so the archive is as big as its entry.
+	data := make([]byte, 3*zipSlack)
+	for i := range data {
+		data[i] = byte(i*7919 + i>>8)
+	}
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	f, err := w.CreateHeader(&zip.FileHeader{Name: "big.gob", Method: zip.Store})
+	require.NoError(t, err)
+	_, err = f.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+
+	var stdout, stderr bytes.Buffer
+	exitCode := run([]string{"-read-limit", "1024"}, streamOnly{bytes.NewReader(buf.Bytes())}, &stdout, &stderr)
+
+	assert.Equal(t, 1, exitCode)
+	assert.Contains(t, stderr.String(), "zip archive exceeds the buffering limit")
+}
+
+// streamOnly hides every method but Read, the way a pipe on stdin looks.
+type streamOnly struct{ r io.Reader }
+
+func (s streamOnly) Read(p []byte) (int, error) { return s.r.Read(p) }

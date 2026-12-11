@@ -6,6 +6,8 @@ import (
 	"compress/gzip"
 	"encoding/gob"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
 	dsbzip2 "github.com/dsnet/compress/bzip2"
@@ -186,16 +188,33 @@ func TestReaderTruncated(t *testing.T) {
 }
 
 func TestReaderZipEntryRules(t *testing.T) {
+	// Both zip paths share the entry rules: in place (seekable source) and
+	// buffered (stream source).
+	sources := []struct {
+		name string
+		wrap func([]byte) io.Reader
+	}{
+		{name: "in place", wrap: func(b []byte) io.Reader { return bytes.NewReader(b) }},
+		{name: "buffered", wrap: func(b []byte) io.Reader { return streamOnly{bytes.NewReader(b)} }},
+	}
+	for _, src := range sources {
+		t.Run(src.name, func(t *testing.T) {
+			testZipEntryRules(t, src.wrap)
+		})
+	}
+}
+
+func testZipEntryRules(t *testing.T, wrap func([]byte) io.Reader) {
 	t.Run("two entries rejected", func(t *testing.T) {
 		archive := zipBytes(t, map[string][]byte{"a.gob": payload, "b.gob": payload})
-		_, err := decompress.Reader(bytes.NewReader(archive))
+		_, err := decompress.Reader(wrap(archive))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "exactly one file, got 2")
 	})
 
 	t.Run("empty archive rejected", func(t *testing.T) {
 		archive := zipBytes(t, nil)
-		_, err := decompress.Reader(bytes.NewReader(archive))
+		_, err := decompress.Reader(wrap(archive))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "got 0")
 	})
@@ -211,7 +230,7 @@ func TestReaderZipEntryRules(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, w.Close())
 
-		r, err := decompress.Reader(bytes.NewReader(buf.Bytes()))
+		r, err := decompress.Reader(wrap(buf.Bytes()))
 		require.NoError(t, err)
 		got, err := io.ReadAll(r)
 		require.NoError(t, err)
@@ -221,8 +240,108 @@ func TestReaderZipEntryRules(t *testing.T) {
 
 	t.Run("truncated archive rejected", func(t *testing.T) {
 		archive := zipBytes(t, map[string][]byte{"a.gob": payload})
-		_, err := decompress.Reader(bytes.NewReader(archive[:len(archive)/2]))
+		_, err := decompress.Reader(wrap(archive[:len(archive)/2]))
 		assert.Error(t, err)
+	})
+}
+
+// streamOnly hides every method but Read, so Reader must treat the source as
+// a pipe and buffer a zip archive.
+type streamOnly struct{ r io.Reader }
+
+func (s streamOnly) Read(p []byte) (int, error) { return s.r.Read(p) }
+
+// TestReaderZipBufferCap verifies a zip archive arriving on a non-seekable
+// stream is buffered only up to the WithMaxZipSize cap.
+func TestReaderZipBufferCap(t *testing.T) {
+	archive := zipBytes(t, map[string][]byte{"a.gob": payload})
+	size := int64(len(archive))
+
+	tests := []struct {
+		name    string
+		opts    []decompress.Option
+		wantErr bool
+	}{
+		{name: "default cap admits small archive"},
+		{name: "archive exactly at cap", opts: []decompress.Option{decompress.WithMaxZipSize(size)}},
+		{name: "archive one byte over cap", opts: []decompress.Option{decompress.WithMaxZipSize(size - 1)}, wantErr: true},
+		{name: "tiny cap", opts: []decompress.Option{decompress.WithMaxZipSize(16)}, wantErr: true},
+		{name: "zero removes the cap", opts: []decompress.Option{decompress.WithMaxZipSize(0)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, err := decompress.Reader(streamOnly{bytes.NewReader(archive)}, tt.opts...)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, decompress.ErrZipTooLarge)
+				return
+			}
+			require.NoError(t, err)
+			got, err := io.ReadAll(r)
+			require.NoError(t, err)
+			assert.Equal(t, payload, got)
+			assert.NoError(t, r.Close())
+		})
+	}
+}
+
+// TestReaderZipBufferCapStopsReading verifies the cap bounds what is read,
+// not just what is kept: a huge stream is abandoned just past the cap.
+func TestReaderZipBufferCapStopsReading(t *testing.T) {
+	src := &countingReader{r: io.MultiReader(bytes.NewReader([]byte("PK\x03\x04")), zeroReader{})}
+	_, err := decompress.Reader(streamOnly{src}, decompress.WithMaxZipSize(1<<20))
+	require.ErrorIs(t, err, decompress.ErrZipTooLarge)
+	assert.Less(t, src.n, int64(1<<20+64<<10), "must stop reading shortly after the cap")
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// zeroReader is an endless stream of zero bytes.
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// TestReaderZipInPlace verifies a seekable source is read in place: the cap
+// does not apply, and the archive is located from the reader's current
+// offset rather than from byte zero.
+func TestReaderZipInPlace(t *testing.T) {
+	archive := zipBytes(t, map[string][]byte{"a.gob": payload})
+
+	t.Run("bytes.Reader ignores the buffering cap", func(t *testing.T) {
+		r, err := decompress.Reader(bytes.NewReader(archive), decompress.WithMaxZipSize(16))
+		require.NoError(t, err)
+		got, err := io.ReadAll(r)
+		require.NoError(t, err)
+		assert.Equal(t, payload, got)
+	})
+
+	t.Run("file positioned past a prefix", func(t *testing.T) {
+		prefix := []byte("not part of the archive")
+		path := filepath.Join(t.TempDir(), "data.zip")
+		require.NoError(t, os.WriteFile(path, append(prefix, archive...), 0o600))
+		f, err := os.Open(path)
+		require.NoError(t, err)
+		t.Cleanup(func() { f.Close() })
+		_, err = f.Seek(int64(len(prefix)), io.SeekStart)
+		require.NoError(t, err)
+
+		r, err := decompress.Reader(f, decompress.WithMaxZipSize(16))
+		require.NoError(t, err)
+		got, err := io.ReadAll(r)
+		require.NoError(t, err)
+		assert.Equal(t, payload, got)
 	})
 }
 

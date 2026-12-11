@@ -100,6 +100,9 @@ Compressed input — gzip, zstd, xz, bzip2, or a single-file zip archive — is
 detected by content, not filename: a compressed file passed to `-f`/`-diff` is
 decompressed regardless of its extension, matching the stdin behavior. One
 compression layer is removed; `-read-limit` bounds the decompressed bytes read.
+A zip archive piped into stdin must be buffered in memory (its directory sits
+at the end); that buffer is capped at 1 GiB, or at `-read-limit` plus 1 MiB
+when `-read-limit` is set. A zip passed with `-f` is read in place.
 
 ## Query syntax
 

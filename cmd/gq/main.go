@@ -177,9 +177,10 @@ func run(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int
 		return 2
 	}
 
+	decompOpts := zipOptions(*readLimitFlag)
 	var r io.Reader
 	if inputPath == "" {
-		r, err = decompress.Reader(stdin)
+		r, err = decompress.Reader(stdin, decompOpts...)
 		if err != nil {
 			fmt.Fprintf(stderr, "gq: %v\n", err)
 			return 1
@@ -191,7 +192,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int
 			return 1
 		}
 		defer f.Close()
-		r, err = decompress.Reader(f)
+		r, err = decompress.Reader(f, decompOpts...)
 		if err != nil {
 			fmt.Fprintf(stderr, "gq: %v\n", err)
 			return 1
@@ -239,7 +240,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int
 			return 1
 		}
 		defer other.Close()
-		otherReader, err := decompress.Reader(other)
+		otherReader, err := decompress.Reader(other, decompOpts...)
 		if err != nil {
 			fmt.Fprintf(stderr, "gq: opening diff target: %v\n", err)
 			return 1
@@ -472,6 +473,21 @@ func run(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int
 	}
 
 	return exitCode
+}
+
+// zipSlack is the headroom -read-limit grants a buffered zip archive over
+// the decompressed byte budget, for the archive's own headers and directory.
+const zipSlack = 1 << 20
+
+// zipOptions returns the decompress options for a -read-limit value. A zip
+// archive that must be buffered (one arriving on a pipe) may not exceed the
+// read limit plus zipSlack; with no read limit, decompress's own default cap
+// applies.
+func zipOptions(readLimit int64) []decompress.Option {
+	if readLimit <= 0 {
+		return nil
+	}
+	return []decompress.Option{decompress.WithMaxZipSize(readLimit + zipSlack)}
 }
 
 // isTerminal reports whether f is connected to a terminal.

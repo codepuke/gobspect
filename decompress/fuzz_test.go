@@ -18,7 +18,8 @@ const fuzzReadCap = 1 << 20
 
 // FuzzReader feeds arbitrary bytes through the magic-byte sniffer and every
 // codec behind it. Properties: no panic anywhere; unrecognized input must
-// pass through byte-identical; and Close must be safe after both full and
+// pass through byte-identical; a zip archive must decode the same whether it
+// is read in place or buffered; and Close must be safe after both full and
 // partial reads.
 func FuzzReader(f *testing.F) {
 	seed := gobStream(f, struct {
@@ -67,6 +68,18 @@ func FuzzReader(f *testing.F) {
 			}
 			if !bytes.Equal(out, want) {
 				t.Fatalf("passthrough not byte-identical: in %d bytes, out %d bytes", len(data), len(out))
+			}
+		}
+
+		// The buffered zip path (stream source) must agree with the in-place
+		// path (seekable source) on every input.
+		if r3, err3 := decompress.Reader(streamOnly{bytes.NewReader(data)}); (err3 == nil) != (err == nil) {
+			t.Fatalf("buffered and in-place paths disagree: in-place err=%v, buffered err=%v", err, err3)
+		} else if err3 == nil {
+			out3, readErr3 := io.ReadAll(io.LimitReader(r3, fuzzReadCap))
+			r3.Close() //nolint:errcheck
+			if !bytes.Equal(out, out3) || (readErr == nil) != (readErr3 == nil) {
+				t.Fatalf("buffered and in-place paths read different content")
 			}
 		}
 

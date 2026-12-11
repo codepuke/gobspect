@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"compress/bzip2"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 
@@ -38,6 +39,31 @@ var (
 // maxMagicLen is the longest prefix any recognized format needs (xz, 6 bytes).
 const maxMagicLen = 6
 
+// DefaultMaxZipSize is the default cap on how many bytes of a zip archive
+// [Reader] buffers in memory: 1 GiB. See [WithMaxZipSize].
+const DefaultMaxZipSize int64 = 1 << 30
+
+// ErrZipTooLarge is wrapped into the error [Reader] returns when a zip
+// archive that must be buffered is larger than the [WithMaxZipSize] cap.
+var ErrZipTooLarge = errors.New("zip archive exceeds the buffering limit")
+
+// Option configures [Reader].
+type Option func(*config)
+
+type config struct {
+	maxZipSize int64
+}
+
+// WithMaxZipSize caps how many bytes of a zip archive Reader buffers in
+// memory; a larger archive fails with an error matching [ErrZipTooLarge]
+// instead of exhausting memory. The default is [DefaultMaxZipSize]; n <= 0
+// removes the cap. The cap only matters when the archive has to be buffered
+// (see [Reader]); it bounds the compressed archive, not the decompressed
+// stream, which gobspect.WithReadLimit bounds.
+func WithMaxZipSize(n int64) Option {
+	return func(c *config) { c.maxZipSize = n }
+}
+
 // Reader sniffs r's leading magic bytes and returns a reader over the
 // decompressed content. Unrecognized content — including input shorter than
 // the magics — passes through unchanged. Detection is content-based only: a
@@ -45,15 +71,31 @@ const maxMagicLen = 6
 // misleading extension cannot cause a wrong codec. A single compression layer
 // is removed; nested layers (a gzipped zip, say) are not recursed into.
 //
-// Zip input is buffered fully in memory, because the archive directory lives
-// at the end (archive/zip needs an io.ReaderAt). The archive must contain
-// exactly one file entry, which becomes the stream. Cap untrusted input
-// upstream — e.g. with an io.LimitReader — if unbounded buffering is a
-// concern; for the decompressed side, use gobspect.WithReadLimit.
+// A zip archive must contain exactly one file entry, which becomes the
+// stream. archive/zip needs random access, because the archive directory
+// lives at the end. When r is an [io.ReaderAt] and [io.Seeker] that can
+// report its position, such as a regular *os.File, the archive is read in
+// place from r's current offset to its end. Otherwise, as with a pipe on
+// stdin, the archive is buffered in memory, up to the [WithMaxZipSize] cap.
+// For the decompressed side, use gobspect.WithReadLimit.
 //
 // Close releases decompressor resources. It does not close r: the caller
 // owns the underlying reader's lifetime, consistent with Inspector.Stream.
-func Reader(r io.Reader) (io.ReadCloser, error) {
+func Reader(r io.Reader, opts ...Option) (io.ReadCloser, error) {
+	cfg := config{maxZipSize: DefaultMaxZipSize}
+	for _, o := range opts {
+		o(&cfg)
+	}
+
+	// Note where a seekable source starts before sniffing consumes it, so a
+	// zip archive can be read in place instead of buffered.
+	start := int64(-1)
+	if sk, ok := r.(io.Seeker); ok {
+		if pos, err := sk.Seek(0, io.SeekCurrent); err == nil {
+			start = pos
+		}
+	}
+
 	br := bufio.NewReader(r)
 	// A short peek is not an error: input smaller than the longest magic is
 	// by definition unrecognized and passes through. Read errors surface on
@@ -86,21 +128,38 @@ func Reader(r io.Reader) (io.ReadCloser, error) {
 		return io.NopCloser(bzip2.NewReader(br)), nil
 
 	case bytes.HasPrefix(head, magicZip), bytes.HasPrefix(head, magicZipEmpty):
-		return zipEntry(br)
+		if ra, ok := r.(io.ReaderAt); ok && start >= 0 {
+			if end, err := r.(io.Seeker).Seek(0, io.SeekEnd); err == nil {
+				return zipEntry(ra, start, end-start)
+			}
+		}
+		return bufferedZipEntry(br, cfg.maxZipSize)
 
 	default:
 		return io.NopCloser(br), nil
 	}
 }
 
-// zipEntry buffers the archive and returns a reader over its single file
-// entry.
-func zipEntry(br io.Reader) (io.ReadCloser, error) {
-	data, err := io.ReadAll(br)
+// bufferedZipEntry buffers at most maxSize bytes of the archive (no cap when
+// maxSize <= 0) and returns a reader over its single file entry.
+func bufferedZipEntry(r io.Reader, maxSize int64) (io.ReadCloser, error) {
+	if maxSize > 0 {
+		r = io.LimitReader(r, maxSize+1) // one extra byte detects overflow
+	}
+	data, err := io.ReadAll(r)
 	if err != nil {
 		return nil, fmt.Errorf("reading zip archive: %w", err)
 	}
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if maxSize > 0 && int64(len(data)) > maxSize {
+		return nil, fmt.Errorf("%w of %d bytes", ErrZipTooLarge, maxSize)
+	}
+	return zipEntry(bytes.NewReader(data), 0, int64(len(data)))
+}
+
+// zipEntry returns a reader over the single file entry of the size-byte
+// archive that starts at offset off in ra.
+func zipEntry(ra io.ReaderAt, off, size int64) (io.ReadCloser, error) {
+	zr, err := zip.NewReader(io.NewSectionReader(ra, off, size), size)
 	if err != nil {
 		return nil, fmt.Errorf("opening zip archive: %w", err)
 	}

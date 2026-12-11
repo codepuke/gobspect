@@ -118,6 +118,8 @@ cat data.gob.gz | gq -schema
 
 One compression layer is removed; a gzipped file inside a zip is not unwrapped twice.
 
+A zip archive keeps its directory at the end, so it needs random access. A file passed to `-f` (or redirected with `<`) is read in place. A zip piped into stdin has to be buffered in memory first; `gq` caps that buffer at 1 GiB, or at the `-read-limit` value plus 1 MiB of headroom for the archive's own metadata when `-read-limit` is set.
+
 When inspecting untrusted files, set `-read-limit N` to cap the number of decompressed bytes read — a small compressed input can expand enormously (a "zip bomb"). `gq` errors out instead of decoding past the cap; the default of 0 means no limit.
 
 ```sh

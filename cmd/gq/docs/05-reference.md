@@ -140,6 +140,8 @@ gq -skip-errors -f damaged.gob
 gq -read-limit 104857600 -f untrusted.gob.zst
 ```
 
+`-read-limit` also bounds the one input `gq` must hold in memory before decoding: a zip archive piped into stdin, which is buffered because its directory sits at the end. That buffer may grow to the read limit plus 1 MiB of headroom for archive metadata (1 GiB when no `-read-limit` is set). A zip passed with `-f` is read in place and never buffered.
+
 The gob decoder itself also enforces hard internal limits (64 MiB per message, bounded element counts) regardless of `-read-limit`, so malformed length fields cannot trigger runaway allocation.
 
 ## Exit codes
