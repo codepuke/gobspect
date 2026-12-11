@@ -1,7 +1,10 @@
 package gq
 
 import (
+	"errors"
+	"fmt"
 	"io"
+	"iter"
 
 	"github.com/codepuke/gobspect"
 	"github.com/codepuke/gobspect/query"
@@ -14,9 +17,13 @@ import (
 type Sink func(gobspect.Value) error
 
 // Pipeline drives a [gobspect.Stream] through the gq result-iteration steps:
-// query matching, top-level value indexing, sorting, offset, and limit, in
-// that order. The zero value matches every value in stream order with no
-// offset or limit.
+// top-level value indexing, query matching, sorting, offset, and limit, in
+// that order.
+//
+// The zero value applies the identity query to the first top-level value
+// only, because an Index of 0 selects that value; set Index to [IndexAll] to
+// process every value. Otherwise the zero value keeps stream order and
+// applies no offset or limit.
 //
 // A Pipeline consumes its Stream via [gobspect.Stream.Values]; like the
 // stream itself it is single-use per stream.
@@ -28,7 +35,8 @@ type Pipeline struct {
 	// Index restricts matching to the Nth top-level value (0-based).
 	// Negative means all values. Note that the zero value of this field
 	// selects only the first top-level value; use -1 (or [IndexAll]) for the
-	// common match-everything case.
+	// common match-everything case. An Index past the end of the stream is
+	// an error matching [ErrIndexOutOfRange].
 	Index int
 
 	// Offset skips the first N results after sorting.
@@ -39,13 +47,21 @@ type Pipeline struct {
 	Limit int
 
 	// Sort orders results before offset and limit apply. The zero SortSpec
-	// keeps stream order and lets results stream to the sink incrementally;
-	// a non-empty spec buffers all results before delivery.
+	// keeps stream order and lets results stream incrementally; a non-empty
+	// spec buffers all results before the first is delivered.
 	Sort sortval.SortSpec
+
+	// partitionSort sorts within each struct-type partition instead of
+	// globally; RunTabular sets it for tabular.HeterogeneousPartition.
+	partitionSort bool
 }
 
 // IndexAll is the [Pipeline.Index] value that matches every top-level value.
 const IndexAll = -1
+
+// ErrIndexOutOfRange is wrapped into the error a [Pipeline] reports when its
+// Index names a top-level value past the end of the stream.
+var ErrIndexOutOfRange = errors.New("index out of range")
 
 // SinkError wraps an error returned by a [Sink], distinguishing output
 // failures from stream decode failures. Error reports the underlying error's
@@ -58,21 +74,134 @@ func (e *SinkError) Error() string { return e.Err.Error() }
 // Unwrap returns the sink's error.
 func (e *SinkError) Unwrap() error { return e.Err }
 
+// Results returns an iterator over the pipeline's results: the query matches
+// of the selected top-level values, sorted, then windowed by offset and
+// limit. A stream decode error, or an Index past the end of the stream
+// ([ErrIndexOutOfRange]), is yielded as the final element with a nil Value.
+//
+// Without a sort, results are yielded as they decode, and stopping the
+// iteration early stops reading the stream. With a sort, every match is
+// buffered before the first result is yielded.
+//
+// Results suits consumers that need neither a sink nor the matched flag of
+// [Pipeline.Run], such as [Aggregate].
+func (p Pipeline) Results(s *gobspect.Stream) iter.Seq2[gobspect.Value, error] {
+	return p.results(s, new(bool))
+}
+
+// results chains the pipeline stages. *matched is set once the query has
+// matched at least once, before offset and limit apply.
+func (p Pipeline) results(s *gobspect.Stream, matched *bool) iter.Seq2[gobspect.Value, error] {
+	return p.window(p.sorted(p.matches(s, matched)))
+}
+
+// matches is the index and query stage: it yields every query match inside
+// the selected top-level values, in stream order.
+func (p Pipeline) matches(s *gobspect.Stream, matched *bool) iter.Seq2[gobspect.Value, error] {
+	return func(yield func(gobspect.Value, error) bool) {
+		n := 0 // top-level values seen
+		for v, err := range s.Values() {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			n++
+			if p.Index >= 0 && n-1 != p.Index {
+				continue
+			}
+			for result := range query.AllPathSeq(v, p.Path) {
+				*matched = true
+				if !yield(result, nil) {
+					return
+				}
+			}
+			if p.Index >= 0 {
+				return // the selected value is done; leave the rest unread
+			}
+		}
+		if p.Index >= 0 {
+			yield(nil, fmt.Errorf("%w: index %d, stream has %d values", ErrIndexOutOfRange, p.Index, n))
+		}
+	}
+}
+
+// sorted is the sort stage. Without sort keys it passes seq through;
+// otherwise it buffers every result, sorts, and yields the sorted slice.
+func (p Pipeline) sorted(seq iter.Seq2[gobspect.Value, error]) iter.Seq2[gobspect.Value, error] {
+	if len(p.Sort.Keys) == 0 {
+		return seq
+	}
+	return func(yield func(gobspect.Value, error) bool) {
+		var all []gobspect.Value
+		for v, err := range seq {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			all = append(all, v)
+		}
+		var sorted []gobspect.Value
+		if p.partitionSort {
+			sorted = sortPerPartition(all, p.Sort)
+		} else {
+			sorted = sortval.SortMatches(sortval.SeqOf(all), p.Sort)
+		}
+		for _, v := range sorted {
+			if !yield(v, nil) {
+				return
+			}
+		}
+	}
+}
+
+// window is the offset and limit stage. It stops pulling from seq as soon
+// as the limit is reached.
+func (p Pipeline) window(seq iter.Seq2[gobspect.Value, error]) iter.Seq2[gobspect.Value, error] {
+	return func(yield func(gobspect.Value, error) bool) {
+		skipped, delivered := 0, 0
+		for v, err := range seq {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if skipped < p.Offset {
+				skipped++
+				continue
+			}
+			if !yield(v, nil) {
+				return
+			}
+			delivered++
+			if p.Limit > 0 && delivered >= p.Limit {
+				return
+			}
+		}
+	}
+}
+
 // Run drives s through the pipeline, delivering each result to sink.
 //
 // matched reports whether the query matched at least once, regardless of
 // offset and limit; frontends use it to distinguish "no results" from "path
-// not found". Decode errors from the stream are returned as-is; sink errors
-// are returned wrapped in [SinkError]. Results already delivered before an
-// error stand.
+// not found". Decode errors from the stream, and [ErrIndexOutOfRange], are
+// returned as-is; sink errors are returned wrapped in [SinkError]. Results
+// already delivered before an error stand.
 func (p Pipeline) Run(s *gobspect.Stream, sink Sink) (matched bool, err error) {
-	return p.run(s, sink, false)
+	for v, err := range p.results(s, &matched) {
+		if err != nil {
+			return matched, err
+		}
+		if err := sink(v); err != nil {
+			return matched, &SinkError{Err: err}
+		}
+	}
+	return matched, nil
 }
 
 // RunRender is [Pipeline.Run] with a sink that renders each result to w
 // using [Render] with the given options.
 func (p Pipeline) RunRender(s *gobspect.Stream, w io.Writer, o RenderOptions) (matched bool, err error) {
-	return p.run(s, func(v gobspect.Value) error { return Render(w, v, o) }, false)
+	return p.Run(s, func(v gobspect.Value) error { return Render(w, v, o) })
 }
 
 // RunTabular is [Pipeline.Run] with tp.WriteValue as the sink. When tp is in
@@ -82,86 +211,8 @@ func (p Pipeline) RunRender(s *gobspect.Stream, w io.Writer, o RenderOptions) (m
 // that remains the caller's responsibility (some heterogeneous modes buffer
 // rows until Flush).
 func (p Pipeline) RunTabular(s *gobspect.Stream, tp *tabular.Printer) (matched bool, err error) {
-	partition := tp.HeterogeneousMode() == tabular.HeterogeneousPartition
-	return p.run(s, tp.WriteValue, partition)
-}
-
-func (p Pipeline) run(s *gobspect.Stream, sink Sink, partitionSort bool) (matched bool, err error) {
-	idx := 0     // current top-level value index
-	resultN := 0 // results counted toward offset/limit
-
-	if len(p.Sort.Keys) > 0 {
-		// Sorting requires the full result set: buffer, sort, then deliver.
-		var allResults []gobspect.Value
-		for v, err := range s.Values() {
-			if err != nil {
-				return matched, err
-			}
-			if p.Index >= 0 && idx != p.Index {
-				idx++
-				continue
-			}
-			for result := range query.AllPathSeq(v, p.Path) {
-				matched = true
-				allResults = append(allResults, result)
-			}
-			idx++
-			if p.Index >= 0 && idx > p.Index {
-				break
-			}
-		}
-
-		var sorted []gobspect.Value
-		if partitionSort {
-			sorted = sortPerPartition(allResults, p.Sort)
-		} else {
-			sorted = sortval.SortMatches(sortval.SeqOf(allResults), p.Sort)
-		}
-
-		for pos, result := range sorted {
-			if pos < p.Offset {
-				continue
-			}
-			if err := sink(result); err != nil {
-				return matched, &SinkError{Err: err}
-			}
-			resultN++
-			if p.Limit > 0 && resultN >= p.Limit {
-				break
-			}
-		}
-		return matched, nil
-	}
-
-	// No sort: stream results to the sink as they decode.
-	for v, err := range s.Values() {
-		if err != nil {
-			return matched, err
-		}
-		if p.Index >= 0 && idx != p.Index {
-			idx++
-			continue
-		}
-		for result := range query.AllPathSeq(v, p.Path) {
-			matched = true
-			pos := resultN
-			resultN++
-			if pos < p.Offset {
-				continue
-			}
-			if err := sink(result); err != nil {
-				return matched, &SinkError{Err: err}
-			}
-			if p.Limit > 0 && resultN-p.Offset >= p.Limit {
-				return matched, nil
-			}
-		}
-		idx++
-		if p.Index >= 0 && idx > p.Index {
-			break
-		}
-	}
-	return matched, nil
+	p.partitionSort = tp.HeterogeneousMode() == tabular.HeterogeneousPartition
+	return p.Run(s, tp.WriteValue)
 }
 
 // sortPerPartition buckets results by struct type (GobTypeID) in their first-

@@ -5,9 +5,10 @@
 // The package provides three pieces:
 //
 //   - [Pipeline] drives a decoded [gobspect.Stream] through the standard
-//     result-iteration steps — query matching, top-level value indexing,
-//     sorting, offset, and limit — delivering each result to a [Sink] or to
-//     one of the turnkey drivers [Pipeline.RunRender] and [Pipeline.RunTabular].
+//     result-iteration steps — top-level value indexing, query matching,
+//     sorting, offset, and limit. [Pipeline.Results] yields the results as an
+//     iterator; [Pipeline.Run] delivers them to a [Sink]; and the turnkey
+//     drivers [Pipeline.RunRender] and [Pipeline.RunTabular] write them out.
 //   - [Render] writes a single [gobspect.Value] in one of the gq output
 //     formats (pretty, json, jsonl) with the raw, compact, and color switches.
 //   - [Aggregate] reduces query matches numerically (count, sum, min, max,

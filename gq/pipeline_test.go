@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"encoding/gob"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -135,12 +136,6 @@ func TestPipelineRun(t *testing.T) {
 			wantMatched: true,
 		},
 		{
-			name:        "index past the end matches nothing",
-			pipeline:    gq.Pipeline{Index: 99},
-			wantNames:   nil,
-			wantMatched: false,
-		},
-		{
 			name: "sort orders before offset and limit",
 			pipeline: gq.Pipeline{
 				Index:  gq.IndexAll,
@@ -198,6 +193,96 @@ func TestPipelineRun(t *testing.T) {
 			assert.Equal(t, tt.wantNames, got)
 		})
 	}
+}
+
+// TestPipelineIndexOutOfRange verifies an Index past the end of the stream
+// is reported as ErrIndexOutOfRange rather than an indistinguishable "no
+// match", whether or not a sort is set.
+func TestPipelineIndexOutOfRange(t *testing.T) {
+	tests := []struct {
+		name     string
+		pipeline gq.Pipeline
+		vals     []any
+	}{
+		{name: "past the end", pipeline: gq.Pipeline{Index: 3}, vals: []any{person{Name: "A"}, person{Name: "B"}}},
+		{name: "first value of an empty stream", pipeline: gq.Pipeline{Index: 0}},
+		{name: "sorted", pipeline: gq.Pipeline{Index: 5, Sort: sortSpec(t, "Name", false)}, vals: []any{person{Name: "A"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			matched, err := tt.pipeline.Run(streamOf(t, tt.vals...), func(gobspect.Value) error {
+				t.Fatal("sink must not be called")
+				return nil
+			})
+			require.ErrorIs(t, err, gq.ErrIndexOutOfRange)
+			assert.Contains(t, err.Error(), fmt.Sprintf("stream has %d values", len(tt.vals)))
+			assert.False(t, matched)
+			var sinkErr *gq.SinkError
+			assert.False(t, errors.As(err, &sinkErr), "an index error is not a sink error")
+		})
+	}
+
+	// The last valid index is in range, even when the query misses there.
+	matched, err := gq.Pipeline{Index: 1, Path: mustPath(t, ".Nope")}.Run(
+		streamOf(t, person{Name: "A"}, person{Name: "B"}), func(gobspect.Value) error { return nil })
+	require.NoError(t, err)
+	assert.False(t, matched)
+}
+
+// TestPipelineResults verifies Results yields exactly what Run delivers, and
+// that breaking out of it early stops reading the stream.
+func TestPipelineResults(t *testing.T) {
+	people := []any{
+		person{Name: "Eve", Score: 5},
+		person{Name: "Bob", Score: 2},
+		person{Name: "Dave", Score: 4},
+	}
+	pipelines := []gq.Pipeline{
+		{Index: gq.IndexAll},
+		{Index: gq.IndexAll, Offset: 1, Limit: 1},
+		{Index: gq.IndexAll, Sort: sortSpec(t, "Name", false), Limit: 2},
+		{Index: 2},
+	}
+	for i, p := range pipelines {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			var viaRun []string
+			_, err := p.Run(streamOf(t, people...), namesSink(t, &viaRun))
+			require.NoError(t, err)
+
+			var viaResults []string
+			sink := namesSink(t, &viaResults)
+			for v, err := range p.Results(streamOf(t, people...)) {
+				require.NoError(t, err)
+				require.NoError(t, sink(v))
+			}
+			assert.Equal(t, viaRun, viaResults)
+		})
+	}
+
+	t.Run("early break stops decoding", func(t *testing.T) {
+		buf := encodeValues(t, person{Name: "A"}, person{Name: "B"})
+		raw := buf.Bytes()
+		// Corrupt the tail: a full read would hit a decode error.
+		stream := gobspect.New().Stream(bytes.NewReader(raw[:len(raw)-3]))
+		all := gq.Pipeline{Index: gq.IndexAll}
+		for v, err := range all.Results(stream) {
+			require.NoError(t, err)
+			require.NotNil(t, v)
+			break
+		}
+	})
+
+	t.Run("decode error is the final element", func(t *testing.T) {
+		stream := gobspect.New().Stream(strings.NewReader("\x07this is not gob"))
+		all := gq.Pipeline{Index: gq.IndexAll}
+		var errs int
+		for v, err := range all.Results(stream) {
+			require.Error(t, err)
+			assert.Nil(t, v)
+			errs++
+		}
+		assert.Equal(t, 1, errs)
+	})
 }
 
 func sortSpec(t *testing.T, keys string, desc bool) sortval.SortSpec {

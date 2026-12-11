@@ -541,3 +541,24 @@ func TestRun_TSVIsNotQuotedCSV(t *testing.T) {
 	require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
 	assert.Equal(t, "Name\tNote\nsay \"hi\"\ta\\tb\\nc\\\\d\n", stdout.String())
 }
+
+// TestRun_IndexOutOfRange verifies an -index past the end of the stream is
+// an error, not a silent exit 0 with no output.
+func TestRun_IndexOutOfRange(t *testing.T) {
+	for _, args := range [][]string{
+		{"-index", "5"},
+		{"-index", "5", "-format", "csv"},
+		{"-index", "5", "-sort", "Name"},
+		{"-index", "5", ".Name"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			r := gobEncodeValues(t, testPerson{Name: "Alice"}, testPerson{Name: "Bob"})
+			var stdout, stderr bytes.Buffer
+			exitCode := run(args, r, &stdout, &stderr)
+
+			assert.Equal(t, 1, exitCode)
+			assert.Equal(t, "gq: index out of range: index 5, stream has 2 values\n", stderr.String())
+			assert.NotContains(t, stdout.String(), "Alice")
+		})
+	}
+}

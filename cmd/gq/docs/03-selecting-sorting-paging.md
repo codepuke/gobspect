@@ -16,6 +16,8 @@ gq -index 0 -f stream.gob
 gq -index 2 -format json -f stream.gob
 ```
 
+An index past the end of the stream is an error (exit 1), reported with the number of values the stream actually holds, so a typo never passes for an empty result.
+
 Positions follow **wire order** — the order in which values were written to the stream. That order is not guaranteed to be stable across re-encodings: if the producing program encodes from a Go map or another unordered source, the same data can arrive in a different order next time. Treat `-index` as a way to poke at a specific file, not as a durable identifier for a record.
 
 ## Pagination
