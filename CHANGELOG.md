@@ -70,6 +70,16 @@ no deprecated aliases.
   `New(WithReadLimit(n))` are unaffected; only code that wrote its own
   `Option` breaks, and no option can change an `Inspector` after `New`
   returns.
+- **A message for an undefined type is fatal, in skip mode too.** Old: with
+  `WithSkipCorruptValues`, a message whose type ID the stream never defined
+  was skipped and counted. New: it ends the stream with a fatal error, as does
+  a bad type definition spliced into a value's own message. The encoder
+  defines every type before the first message that uses it, so such a message
+  is either corrupt or the middle of a value whose start failed to decode,
+  and skipping it read the rest of that value as records (an intact later
+  value could be dropped with a nil error). Type IDs outside gob's int32 range
+  are rejected as corrupt. *Migration:* none for streams the encoder wrote;
+  a damaged archive now stops at the damage instead of skipping past it.
 
 #### Value AST and type metadata
 
@@ -204,6 +214,18 @@ no deprecated aliases.
   *Migration:* `sortval.ParseSortSpec("Name", false, true, false)` →
   `sortval.ParseSortSpec("Name", sortval.ParseOptions{Comparer:
   gobspect.Comparer{Fold: true}})`; build a `SortKey` with `query.Parse`.
+- **`diff.Diff` treats a Go nil `Value` as `NilValue`.** Old: `Diff(nil,
+  NilValue{})` returned an Added delta although `Equal` reported the two
+  equal. New: a nil argument is `NilValue`, as in `Unwrap` and the
+  comparer, so `Diff(nil, v)` is a Changed delta from `NilValue{}`.
+  *Migration:* expect Changed, not Added, when one side is nil.
+- **Sort keys may contain colons.** Old: `ParseSortSpec` took anything after
+  a key's last colon as a direction and rejected `M.a:b`. New: only `:asc`
+  and `:desc` (any case) are directions; any other colon is part of the path,
+  so `Labels.app:tier` sorts by the map key `app:tier`. A key whose last name
+  ends in `:desc` needs an explicit direction after it (`Labels.x:desc:asc`).
+  *Migration:* none unless a key relied on an unknown direction being an
+  error.
 
 #### Query
 
@@ -236,6 +258,12 @@ no deprecated aliases.
   field yields `"interface{}"` instead of an error, an index on a map with
   non-string keys is an error, matching the runtime, and filter results follow
   the new filter semantics. *Migration:* expect declared names in results.
+- **`SchemaAt` describes a projection as an anonymous struct.** Old: the bare
+  word `"struct"`, after which every further segment failed. New: `"struct {
+  SKU string; Zip string }"`, which later segments, filters and descents
+  navigate like a declared struct; a column whose path cannot resolve has type
+  `"nil"`. *Migration:* match the new form if you compared against
+  `"struct"`.
 
 #### gq engine and CLI
 
@@ -266,6 +294,10 @@ no deprecated aliases.
   the flags that had no effect.
 - **`gq -r` and `gq.RenderOptions.Raw` escape control characters** other than
   tab, newline and CR, as Go escapes such as `\x1b`.
+- **`-time-format` is rejected with `-count`, `-sum`, `-min`, `-max` and
+  `-avg`.** Nothing in aggregation reads the rendered time text, so the flag
+  was silently ignored there, against gq's rule that it never ignores a flag.
+  *Migration:* drop the flag from aggregation runs.
 
 #### Tabular output
 
@@ -313,6 +345,9 @@ no deprecated aliases.
   predefines, which `Stats` reports for top-level scalars.
 - **`gobspect.ProjectionTypeName`**, the `TypeName` of a query projection's
   synthetic struct.
+- **`WithMaxDepth(n)`** raises or lowers the 10,000-level nesting limit for
+  data that legitimately nests deeper, such as a long linked list. Its doc
+  spells out the goroutine-stack cost the limit guards against.
 
 #### Opaque types
 
@@ -376,6 +411,13 @@ no deprecated aliases.
   which write its deltas as they arrive, byte-identical to `FormatStream` and
   `StreamToJSON`/`StreamToJSONIndent`.
 - **`sortval.ParseOptions`** (`Desc`, `Comparer`, `DropMissing`).
+- **`diff.Format` notes what differs when a change's two lines read the
+  same.** Differences are found by value, so the `-` and `+` lines could print
+  alike (decimals `1.5` and `1.50`, an int and a uint 5, long strings that
+  differ past the cut). Each such line now ends in a `//` note naming the
+  first thing that tells the sides apart.
+- **`query.SplitPaths`** splits a comma-separated list of paths at the commas
+  outside filters, with the parser's own filter grammar; `sortval` uses it.
 
 #### gq engine and CLI
 
@@ -595,6 +637,10 @@ no deprecated aliases.
   scalar into one `type0 (struct)` entry, ignored the fields of structs inside
   top-level interfaces, and ordered `ByType` nondeterministically for types
   with equal counts and names.
+- **A bad type definition spliced into a value's message was not fatal.** In
+  strict mode the error was not sticky, so a second `Collect` decoded the
+  continuation as a value; in skip mode the intact values after it were
+  dropped one by one with a nil error.
 
 #### Opaque types
 
@@ -670,6 +716,12 @@ no deprecated aliases.
   NaN keys could be dropped.
 - **`diff.ToJSON` and `StreamToJSON` rounded integers past 2^53** through
   `float64`; numbers are now exact (`18446744073709551615`).
+- **`diff` JSON wrote invalid-UTF-8 names through `json.Marshal`**, which
+  replaces each bad byte with U+FFFD, so two different names could come out
+  alike. Such a name is now written as base64 with a `typeNameEncoding` or
+  `nameEncoding` marker, the convention of the root `ToJSON`.
+- **`ParseSortSpec` failed on `[A=x"y],B`**: its scanner toggled quoting at
+  every `"`, even inside an unquoted pattern.
 
 #### Query
 
@@ -691,6 +743,16 @@ no deprecated aliases.
   `Orders[Status=?*].Customer` returned nothing, and the README claimed `Get`
   returns the shallowest match (it returns the first in pre-order). Every
   README example is now covered by a test.
+- **Globs matched invalid UTF-8 inexactly.** `[F=\*\xff]` matched
+  `"*�"` and not `"*\xff"`, while `[F=*\xff]` matched `"a\xff"`, and an
+  invalid byte in a pattern also matched a real U+FFFD. A character is now a
+  valid rune or a single invalid byte that equals only itself, and a property
+  test checks the literal fast path against the general matcher.
+- **Integer literals beyond 64 bits were rounded against floats**, so a float
+  of exactly 2^64 passed `[F==18446744073709551617]`. They now compare
+  exactly.
+- **A filter after a descent yielded some nodes twice**: in `..B[B!!]`, a map
+  found as `B` and its own entry keyed `B` both passed that entry on.
 
 #### gq CLI and engine
 
@@ -732,6 +794,10 @@ no deprecated aliases.
 - **The docs claimed `Values` never reads past an early `break`.** Decoding
   stops at once, but a reader that is not an `io.ByteReader` is wrapped in a
   `bufio.Reader`, which reads ahead; the docs now say so, and how to avoid it.
+- **A one-column CSV lost every row whose cell was empty.** `encoding/csv`
+  writes a record of one empty field as an empty line, which CSV readers
+  skip; such a record is now written as `""`. TSV is unchanged and
+  documented: an empty line is how PostgreSQL writes that row too.
 
 ### Removed
 
