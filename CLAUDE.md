@@ -22,7 +22,7 @@ When asked to implement a PRD.md:
   - `decode.go`, `valuedecode.go`, and `wire.go` should remain free of inspected-type imports even from stdlib — those files decode the wire format itself, not opaque blobs, and have no reason to touch inspected types.
   - Presentation layers (`format.go`, `json.go`) and test code may import inspected types when needed.
 - **Two-layer output:** a structural `Value` AST that preserves all wire information, and a `Format()` function for human-readable rendering. Never discard wire information in the AST to make formatting easier.
-- **Extensible opaque decoding.** Users register `DecoderFunc` functions keyed by type name. Built-in decoders are pre-registered and can be overridden.
+- **Extensible opaque decoding.** Users pass `DecoderFunc`s to `New` with the `WithDecoder` (by name) and `WithUnnamedDecoder` options; they run before the built-ins, which `WithoutBuiltins` disables. An `Inspector` is immutable once `New` returns: never add a method that changes one.
 
 ## Architecture
 
@@ -33,8 +33,8 @@ Read `docs/04-architecture.md` for the full design. In brief:
 - `valuedecode.go` — value decoding: primitives, structs, maps, slices, arrays, opaques, interfaces
 - `types.go` — Value AST node types (StructValue, MapValue, OpaqueValue, etc.)
 - `wire.go` — wire format primitives (varint, type ID, wireType struct decoding)
-- `registry.go` — DecoderFunc registry, RegisterDecoder, built-in registration
-- `builtins.go` — decoders for std lib and common third-party opaque types
+- `registry.go` — `DecoderFunc`, `OpaqueInfo`, the decoder options, and the opaque lookup order (caller's decoders, then built-ins by name, then by content)
+- `builtins.go` — the built-in opaque decoders: strict parsers, renderers within a time budget, `CompareOpaque`
 - `format.go` — human-readable rendering of Value trees
 
 ## Code Style
@@ -70,9 +70,11 @@ Read `docs/03-wire-format.md` for the full reference. Key points:
 
 Read `docs/02-opaque-types.md`. Key points:
 
-- `TextMarshalerT` blobs are always UTF-8 strings. One universal handler, no registry lookup.
+- `TextMarshalerT` blobs are always UTF-8 strings. One universal handler, no decoder lookup.
 - `GobEncoderT` and `BinaryMarshalerT` require per-type decoders.
-- Built-in decoders: `time.Time`, `math/big.Int`, `math/big.Float`, `math/big.Rat`, `uuid.UUID`, `shopspring/decimal.Decimal`.
+- Built-in decoders: `time.Time`, `math/big.Int`, `math/big.Rat`, `math/big.Float`, `uuid.UUID` (google and gofrs), `shopspring/decimal.Decimal`, `net/netip.Addr`/`Prefix`/`AddrPort`. Each renders exactly what the real type's `String`/`Format`/`Text` does, within a rendering budget; past it, a bounded or exact-hex form.
+- Gob's names are hints, not facts: the wire name is the bare type name or empty (always empty for pointers, and for every value once the writing process has encoded the type through a top-level pointer), and any package's `Addr` arrives as `Addr`. Only an enclosing interface's `gob.Register` name is reliable. So every built-in must validate strictly, accepting only bytes the real encoder emits, and unnamed blobs are matched by content and marked `Guessed`.
+- `OpaqueValue.DecodedBy`/`Guessed`/`DecodeErr` record provenance. `Decoded` holds only strings, bools and predeclared numbers; `normalizeDecoded` enforces that for user decoders.
 - Unknown opaque types: store raw bytes in `OpaqueValue`, format as hex with type name prefix.
 
 ## Common Tasks
@@ -80,10 +82,10 @@ Read `docs/02-opaque-types.md`. Key points:
 ### Adding a new built-in opaque decoder
 
 1. Document the binary format in `docs/02-opaque-types.md`.
-2. Implement the decoder function in `builtins.go`.
-3. Register it in the `init()` or `newDefaultRegistry()` function in `registry.go`.
-4. Add the type to the samples in `testdata/gen/shapes_test.go` and a random differential test in `testdata/gen/differential_test.go`, and a fixture to `testdata/gen/main.go` if a test needs one.
-5. Add a decode test and a formatter golden test.
+2. Add an entry to the `builtins` table in `builtins.go`: its `DecodedBy` name (the `gob.Register` name of the value type), encoding, bare wire name, the `*pkg.T` pointer name, a strict parser that rejects anything the real encoder cannot produce, a renderer that stays within the rendering budget, and, if the type has an order, a compare function. Set `sniff` only if the format is distinctive enough to guess from content; its position in the table is its sniffing order.
+3. Add parse, render, rejection and budget tests in `builtins_test.go`, and lookup cases in `registry_test.go`.
+4. Add the type to the samples in `testdata/gen/shapes_test.go` and a random differential test in `testdata/gen/differential_test.go`, and a fixture to `testdata/gen/main.go` if a test needs one. Run `go -C testdata/gen test ./...`.
+5. Add a formatter golden test if the rendering is new.
 
 ### Implementing a new Value node type
 
@@ -100,5 +102,5 @@ Read `docs/02-opaque-types.md`. Key points:
 - `[]byte` is a special case: it's a builtin type (ID 5), NOT a slice of uint8 with a sliceType definition.
 - Interface values contain an embedded type sequence — the decoder must handle recursive type definitions mid-value.
 - Go 1.26+ removed TextMarshaler support from gob. Streams from older Go versions may still use `TextMarshalerT`, but new streams encode those types as plain structs.
-- When a `GobEncoder` type is encoded directly (not through an interface), `CommonType.Name` is empty. Opaque decoder registry lookups by name only match interface-wrapped values.
+- An opaque type's `CommonType.Name` is the bare type name for a value (`Time`, even in a plain struct field) and empty for a pointer (`*time.Time` field, top-level `Encode(&t)`). gob caches names process-wide: once a process first encodes a type through a top-level pointer or a pointer in an interface, it sends that type unnamed everywhere. Tests that assert wire names must encode in a fresh process (see `testdata/gen`); in the root package, gob-encoded stdlib values may arrive named or not depending on test order.
 - The per-message size limit is 64 MiB (1<<26). The struct field count limit is 65536. Slice/map/array element count limit is 1<<30.

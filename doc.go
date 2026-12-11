@@ -66,16 +66,23 @@
 // # Opaque types
 //
 // Types that implement GobEncoder, BinaryMarshaler, or TextMarshaler are
-// represented as [OpaqueValue]. [New] pre-registers decoders for common types:
+// represented as [OpaqueValue]. Built-in decoders render common types
+// exactly as the types themselves do:
 //
-//   - time.Time (encoded as RFC 3339 with nanosecond precision)
-//   - math/big.Int and math/big.Rat (auto-detected by wire format)
-//   - math/big.Float (registered under "math/big.Float")
-//   - UUID types from github.com/google/uuid and github.com/gofrs/uuid
+//   - time.Time
+//   - math/big.Int, math/big.Rat and math/big.Float
 //   - github.com/shopspring/decimal.Decimal
+//   - UUID types from github.com/google/uuid and github.com/gofrs/uuid
+//   - net/netip.Addr, Prefix and AddrPort
 //
-// Additional decoders can be registered with [Inspector.RegisterDecoder].
-// TextMarshaler blobs are always decoded as UTF-8 strings automatically.
+// Gob names opaque types unreliably, and never names a pointer, so a
+// built-in is found by the name of the interface the value arrived in, by
+// the bare type name on the wire, or, for an unnamed blob, by validating its
+// content, which [OpaqueValue.Guessed] reports. Pass [WithDecoder] and
+// [WithUnnamedDecoder] to [New] to decode your own types; they run before
+// the built-ins, which [WithoutBuiltins] disables. TextMarshaler blobs are
+// always decoded as UTF-8 strings. [CompareOpaque] orders decoded numbers
+// and times by value.
 //
 // # Formatting
 //

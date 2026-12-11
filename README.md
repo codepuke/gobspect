@@ -183,26 +183,22 @@ Pair it with `gobspect.WithReadLimit` when the input is untrusted: the limit cap
 
 ### Register a custom opaque decoder
 
-Types that implement `GobEncoder` or `BinaryMarshaler` are serialized as opaque byte blobs. `gobspect` ships decoders for common standard library and third-party types (see [Built-in opaque decoders](#built-in-opaque-decoders)). For application-specific types, register a decoder by the type's `CommonType.Name` as it appears in the gob wire format (the short type name, not the full import path):
+Types that implement `GobEncoder` or `BinaryMarshaler` are serialized as opaque byte blobs. `gobspect` ships decoders for common standard library and third-party types (see [Built-in opaque decoders](#built-in-opaque-decoders)). For your own types, pass a decoder to `New`:
 
 ```go
-ins := gobspect.New()
-ins.RegisterDecoder("SessionToken", func(data []byte) (any, error) {
-    if len(data) < 8 {
-        return nil, errors.New("session token too short")
-    }
-    created := binary.BigEndian.Uint64(data[:8])
-    payload := data[8:]
-    return map[string]any{
-        "created": time.Unix(int64(created), 0).Format(time.RFC3339),
-        "payload": hex.EncodeToString(payload),
-    }, nil
-})
+ins := gobspect.New(gobspect.WithDecoder("myapp/auth.SessionToken",
+    func(info gobspect.OpaqueInfo, raw []byte) (any, error) {
+        if len(raw) < 8 {
+            return nil, errors.New("session token too short")
+        }
+        created := time.Unix(int64(binary.BigEndian.Uint64(raw[:8])), 0).UTC()
+        return fmt.Sprintf("token %x created %s", raw[8:], created.Format(time.RFC3339)), nil
+    }))
 ```
 
-The returned value is stored in `OpaqueValue.Decoded` and used by `Format`. Registered decoders override built-in decoders for the same type name.
+The name is the one the type was registered under with `gob.Register` when the value travels in an interface (the most reliable name), or the bare type name gob puts on the wire (`SessionToken`). Gob sends no name at all for a pointer, so `WithUnnamedDecoder` adds decoders tried on unnamed blobs; such a decoder must reject bytes it does not recognize. Your decoders run before the built-ins. The result is stored in `OpaqueValue.Decoded` as a string, bool or number, and `OpaqueValue.DecodedBy` records which decoder produced it.
 
-> **Note:** `CommonType.Name` is only populated in the wire format when a `GobEncoder` type is transmitted through an interface field. When such a type is encoded directly (not via an interface), gob sends an empty name and registry lookup by name cannot match. See [docs/02-opaque-types.md](docs/02-opaque-types.md) for details.
+> **Note:** gob names opaque types unreliably: the name depends on whether the value was held through a pointer, an interface, or neither, and on what the writing process encoded first. [docs/02-opaque-types.md](docs/02-opaque-types.md) has the full table, the lookup order, and how gobspect recognizes unnamed built-in types by their content.
 
 ### JSON output
 
@@ -263,7 +259,7 @@ Names from the stream (type, field and type-label names) and decoded opaque stri
 
 `FormatScalar(v, opts...)` renders one scalar (bool, number, string, bytes, nil, opaque, or an interface holding one) exactly as `Format` would, and reports `false` for composites. The `tabular`, `diff` and `gq` packages use it, so a value reads the same everywhere.
 
-`WithTimeFormat(layout)` is an **`Inspector`-level option** passed to `New()`, not to `Format()`. It re-registers the `time.Time` decoder with a custom Go time layout. Default: `time.RFC3339Nano`.
+`WithTimeFormat(layout)` is an **`Inspector`-level option** passed to `New()`, not to `Format()`. It sets the Go time layout the built-in `time.Time` decoder renders with. Default: `time.RFC3339Nano`.
 
 ```go
 ins := gobspect.New(gobspect.WithTimeFormat("2006-01-02"))
@@ -314,18 +310,20 @@ With `TextLength: 0`, a single-line value becomes as many fill characters as its
 
 ## Built-in opaque decoders
 
-The following types are decoded automatically when encountered in a stream:
+The following types are decoded automatically when encountered in a stream, each rendered exactly as the type's own `String` (or `Format`, or `Text`) method renders it:
 
 | Type | Encoding | Formatted as |
 |---|---|---|
-| `time.Time` | `BinaryMarshaler` | RFC 3339 with nanosecond precision |
+| `time.Time` | `GobEncoder` | `Format(time.RFC3339Nano)`, or the layout given to `WithTimeFormat` |
 | `math/big.Int` | `GobEncoder` | Decimal string |
-| `math/big.Float` | `GobEncoder` | Decimal string |
-| `math/big.Rat` | `GobEncoder` | `numerator/denominator` or decimal |
-| `github.com/google/uuid.UUID` | `BinaryMarshaler` | Standard UUID string |
-| `github.com/gofrs/uuid.UUID` | `BinaryMarshaler` | Standard UUID string |
-| `github.com/shopspring/decimal.Decimal` | `GobEncoder` | Reconstructed decimal string |
+| `math/big.Rat` | `GobEncoder` | `numerator/denominator`, or an integer |
+| `math/big.Float` | `GobEncoder` | `Text('f', -1)` |
+| `github.com/shopspring/decimal.Decimal` | `GobEncoder` | `String()`, e.g. `123.45` |
+| `github.com/google/uuid.UUID`, `github.com/gofrs/uuid.UUID` | `BinaryMarshaler` | Standard UUID string |
+| `net/netip.Addr`, `Prefix`, `AddrPort` | `BinaryMarshaler` | `String()` |
 | Any `TextMarshaler` (pre-Go 1.26 streams) | `TextMarshaler` | UTF-8 string as-is |
+
+Gob often sends these types without a name (always for pointers), so gobspect also recognizes all but the `netip` types by validating their content; such a decode sets `OpaqueValue.Guessed`. Numbers too large to render cheaply (beyond about 9,860 digits, or a `big.Float` of extreme precision or exponent) render in a bounded form instead, so a hostile stream cannot stall decoding. `gobspect.CompareOpaque` orders two decoded numbers or times by value. `WithoutBuiltins()` turns all of this off.
 
 Unknown `GobEncoder` and `BinaryMarshaler` types are stored as `OpaqueValue` with `Decoded = nil` and rendered as `(TypeName) <hex>`.
 

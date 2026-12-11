@@ -201,8 +201,8 @@ When a wireType has `GobEncoderT`, `BinaryMarshalerT`, or `TextMarshalerT` set, 
 How gobspect interprets the blob depends on the variant:
 
 - **`TextMarshalerT`** blobs are UTF-8 text by contract. gobspect always decodes them as strings, with no registry lookup. Note that Go 1.26 removed `TextMarshaler` support from gob — streams written by older Go versions still contain `TextMarshalerT` types, but newer encoders write those types as plain structs.
-- **`GobEncoderT` and `BinaryMarshalerT`** blobs are handed to the opaque decoder registered for the type name, if any (built-ins cover `time.Time`, `big.Int`, and more — see the Opaque Types page). Undecoded blobs keep their raw bytes.
-- **Blobs with an empty type name** — which occur when a `GobEncoder` type is encoded directly rather than through an interface, since `CommonType.Name` is empty in that case — are tried against decoders registered with `RegisterUnnamedDecoder`, in registration order.
+- **`GobEncoderT` and `BinaryMarshalerT`** blobs are handed to the decoder for the type's name: the `gob.Register` name of the interface value the blob arrived in, if any, then the bare name in `CommonType.Name` (built-ins cover `time.Time`, `big.Int`, and more — see the Opaque Types page). Undecoded blobs keep their raw bytes.
+- **Blobs with an empty type name** are common: gob leaves `CommonType.Name` empty for a value encoded through a pointer, and, once a process has encoded a type through a top-level pointer, for every later value of it. They are tried against the decoders given with `WithUnnamedDecoder`, in order, and then against the built-in formats, which gobspect recognizes by validating the content.
 
 The opaque type you will meet most often is `time.Time`, which implements `GobEncoder` and travels as an opaque blob while round-tripping like any other value:
 

@@ -10,18 +10,21 @@ import "github.com/codepuke/gobspect"
 
 ## Inspector and options
 
-`Inspector` is the entry point. Create one with `New`, which pre-registers built-in decoders for common opaque types (`time.Time`, `math/big.Int`, `math/big.Float`, `math/big.Rat`, UUIDs, `shopspring/decimal.Decimal`):
+`Inspector` is the entry point. Create one with `New`. Built-in decoders for common opaque types (`time.Time`, `math/big.Int`, `math/big.Rat`, `math/big.Float`, UUIDs, `shopspring/decimal.Decimal`, `net/netip` types) are enabled unless you pass `WithoutBuiltins`. An `Inspector` never changes after `New` returns, so it is safe to share between goroutines decoding different streams.
 
 ```go
 func New(opts ...Option) *Inspector
 ```
 
-Options configure decoding behavior:
+Options configure decoding behavior. Their order does not matter, except that a later `WithDecoder` for a name replaces an earlier one and unnamed decoders are tried in the order given:
 
 ```go
-func WithReadLimit(n int64) Option        // cap total bytes read; 0 = no limit
-func WithTimeFormat(layout string) Option // layout for time.Time values; default time.RFC3339Nano
-func WithSkipCorruptValues(b bool) Option // skip corrupt value messages instead of aborting
+func WithReadLimit(n int64) Option                     // cap total bytes read; 0 = no limit
+func WithSkipCorruptValues(b bool) Option              // skip corrupt value messages instead of aborting
+func WithTimeFormat(layout string) Option              // layout for time.Time values; default time.RFC3339Nano
+func WithDecoder(name string, fn DecoderFunc) Option   // decode opaque blobs of the type named name
+func WithUnnamedDecoder(fn DecoderFunc) Option         // decode opaque blobs gob sent without a name
+func WithoutBuiltins() Option                          // disable the built-in opaque decoders
 ```
 
 `WithReadLimit` is the primary safety knob when inspecting untrusted input:
@@ -32,22 +35,24 @@ ins := gobspect.New(gobspect.WithReadLimit(10 << 20)) // 10 MiB
 
 `WithSkipCorruptValues` makes the inspector continue past individual value messages that fail to decode — useful for archived logs with occasional bad records. Each skipped message is counted and available via `Stream.SkipCount`. Framing errors (a bad length prefix, a truncated stream) and errors in type-definition messages remain fatal, even when an interface value pulls the definition in from a later message, because they would leave the decoder out of step with the stream or the type registry inconsistent.
 
-### Registering opaque decoders
+### Decoding opaque types
 
 Types that implement `GobEncoder`, `BinaryMarshaler`, or `TextMarshaler` appear in the output as opaque byte blobs. A `DecoderFunc` turns those bytes into something readable:
 
 ```go
-type DecoderFunc func([]byte) (any, error)
+type DecoderFunc func(info OpaqueInfo, raw []byte) (any, error)
 
-func (ins *Inspector) RegisterDecoder(typeName string, dec DecoderFunc)
-func (ins *Inspector) RegisterUnnamedDecoder(dec DecoderFunc)
+type OpaqueInfo struct {
+    WireName      string // the bare type name on the wire ("Time"), often empty
+    InterfaceName string // the gob.Register name of the enclosing interface value, if any
+    TypeID        int
+    Encoding      string // "gob" or "binary"
+}
 ```
 
-`RegisterDecoder` adds or overrides the decoder for a type name (the same key can override a built-in). The returned value should be a simple Go type — string, int, float, map — suitable for display; it does not need to reconstruct the original Go type.
+`WithDecoder(name, fn)` matches `name` against the interface name first, then the wire name. Gob sends no name for a pointer, nor, once a process has encoded a type through a top-level pointer, for any later value of that type; `WithUnnamedDecoder(fn)` decoders are tried on those unnamed blobs. Your decoders run before the built-ins, and each should return an error for bytes it does not recognize, so the next decoder gets its turn. A decoder's result is stored in `OpaqueValue.Decoded` as a string, bool or number: a value of any other type is stored as its `fmt.Sprint` text.
 
-One caveat: when a `GobEncoder` type is encoded directly rather than through an interface, the gob wire format records an empty type name, so name-keyed decoders never match it. `RegisterUnnamedDecoder` handles this case: decoders registered with it are tried in registration order against every unnamed opaque value, and the first one that returns without error wins.
-
-`TextMarshaler` blobs are always UTF-8 strings, so they are decoded automatically with no registration needed.
+`TextMarshaler` blobs are always UTF-8 strings, so they are decoded automatically with no registration needed. [Opaque Type Decoding](02-opaque-types.md) explains how gob names opaque types, the full lookup order, and each built-in format.
 
 ## Streaming and iteration
 
@@ -195,11 +200,11 @@ The node types:
 | `BytesValue` | `[]byte` | `V []byte` |
 | `NilValue` | nil pointer or nil interface | — |
 | `InterfaceValue` | interface value | `TypeName` (concrete type name), `Value` (inner value, or `NilValue`) |
-| `OpaqueValue` | GobEncoder / BinaryMarshaler / TextMarshaler blob | `TypeName`, `GobTypeID`, `Encoding` (`"gob"`, `"binary"`, or `"text"`), `Raw []byte`, `Decoded any` |
+| `OpaqueValue` | GobEncoder / BinaryMarshaler / TextMarshaler blob | `TypeName`, `GobTypeID`, `Encoding` (`"gob"`, `"binary"`, or `"text"`), `Raw []byte`, `Decoded any`, `DecodedBy`, `Guessed`, `DecodeErr` |
 
 Composite nodes and `OpaqueValue` carry a `GobTypeID` field — the stream-scoped type ID, also returned by their `TypeID()` method — which you can pass to `Stream.TypeByID`. Scalar nodes return 0 from `TypeID()`.
 
-`OpaqueValue.Decoded` holds the best-effort decoded form produced by a registered decoder (a formatted string or primitive Go value), or `nil` if no decoder matched. The raw bytes are always preserved in `Raw`.
+`OpaqueValue.Decoded` holds the decoded form (a string, bool or number), or `nil` if no decoder succeeded. `DecodedBy` names the decoder that produced it, `Guessed` reports that a built-in was chosen by the blob's content because gob sent no name, and `DecodeErr` holds the error of a decoder that a name selected, or that you registered, when none succeeded. The raw bytes are always preserved in `Raw`. `CompareOpaque(a, b)` orders two values decoded by the same built-in numeric or time decoder by the values they encode, and reports `ok == false` otherwise.
 
 Two helpers work on any `Value`:
 
@@ -319,7 +324,7 @@ Field mapping per kind:
 | `bytes` | `v` (base64 string), `encoding: "base64"` |
 | `nil` | _(no extra fields)_ |
 | `interface` | `typeName`, `value` |
-| `opaque` | `typeName`, `typeId`, `encoding`, `raw` (base64), `decoded` |
+| `opaque` | `typeName`, `typeId`, `encoding`, `raw` (base64), `decoded`; `decodedBy`, `guessed` and `decodeErr` only when set |
 
 Two edge cases keep the output lossless and valid:
 

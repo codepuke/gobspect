@@ -40,7 +40,7 @@ The core package also provides:
 - **JSON output** — `ToJSON` and `ToJSONIndent` serialize any decoded value, with a `"kind"` discriminator on every node.
 - **Stream statistics** — `Stream.Stats` profiles a stream: per-type record counts, byte consumption, field presence rates, and opaque decoder coverage.
 - **Comparison** — `Equal`, `CompareValues`, and the configurable `Comparer` compare and order decoded values.
-- **Custom opaque decoders** — `Inspector.RegisterDecoder` adds a `DecoderFunc` by type name to decode your own `GobEncoder` and `BinaryMarshaler` types.
+- **Custom opaque decoders** — the `WithDecoder` and `WithUnnamedDecoder` options to `New` add a `DecoderFunc` to decode your own `GobEncoder` and `BinaryMarshaler` types.
 
 Companion subpackages build on the core:
 

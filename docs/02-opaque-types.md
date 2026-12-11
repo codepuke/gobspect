@@ -2,244 +2,224 @@
 title: Opaque Type Decoding
 ---
 
-When a Go type implements `GobEncoder`, `BinaryMarshaler`, or `TextMarshaler`, gob serializes it as an opaque byte blob accompanied only by a type name. The wire format carries no schema for the blob's internal structure, so gobspect decodes these blobs with out-of-band knowledge where it has it — and shows you the raw bytes where it doesn't. This page explains which types decode automatically, how decoders are matched to wire type names, and how to register your own.
+When a Go type implements `GobEncoder`, `BinaryMarshaler`, or `TextMarshaler`, gob serializes it as an opaque byte blob, sometimes with a type name and sometimes without one. The wire format carries no schema for the blob's contents, so gobspect decodes these blobs with knowledge of the formats it ships with or that you give it, and shows you the raw bytes when it has none. This page explains how gob names these types, how gobspect picks a decoder, what each built-in decoder produces, and how to add your own.
 
 ## Why Some Values Arrive as Byte Blobs
 
-Gob normally self-describes: struct, slice, and map types are transmitted as wire type definitions, and any reader can walk the values. A type with a custom marshaler opts out of that. The encoder calls the type's `GobEncode`, `MarshalBinary`, or `MarshalText` method and writes whatever bytes come back. Only the type knows what those bytes mean.
+Gob normally describes its own data: struct, slice, and map types are sent as wire type definitions, and any reader can walk the values. A type with a custom marshaler opts out of that. The encoder calls the type's `GobEncode`, `MarshalBinary`, or `MarshalText` method and writes whatever bytes come back. Only the type knows what those bytes mean.
 
 :::examples gobencoder-type
 
-An introspection tool reading such a stream sees three things: a wire kind (`GobEncoderT`, `BinaryMarshalerT`, or `TextMarshalerT`), a type name (possibly empty — see below), and the blob. gobspect preserves all three in an `OpaqueValue` node and additionally attempts a best-effort decode.
+A reader of such a stream sees three things: a wire kind (`GobEncoderT`, `BinaryMarshalerT`, or `TextMarshalerT`), a type name that is often empty, and the blob. gobspect keeps all three in an `OpaqueValue` node and tries to decode the blob.
 
-## Decoding Strategy by Wire Kind
+## How Gob Names Opaque Types
 
-### TextMarshalerT — universal, no registry needed
+The name gob sends for an opaque type (`CommonType.Name`, kept in `OpaqueValue.TypeName`) depends on how the program held the value when it encoded it. The table shows what a `time.Time` arrives as. The test suite in `testdata/gen` checks every row for every built-in type, using the real types.
 
-> **Note:** Go 1.26 and later no longer use `TextMarshaler` encoding in gob — such types are encoded as plain structs. The `TextMarshalerT` path still works for streams produced by Go 1.25 and earlier.
+| How the value was encoded | `OpaqueValue.TypeName` | Name of the enclosing `InterfaceValue` |
+|---|---|---|
+| Struct field of the value type, `struct{ T time.Time }` | `Time` | (none) |
+| Top-level value, `enc.Encode(t)` | `Time` | (none) |
+| Struct field of pointer type, `struct{ T *time.Time }` | empty | (none) |
+| Top-level pointer, `enc.Encode(&t)` | empty | (none) |
+| Value in an interface field, `struct{ X any }{t}` | `Time` | `time.Time` |
+| Pointer in an interface field, `struct{ X any }{&t}` | empty | `*time.Time` |
 
-By contract, `TextMarshaler.MarshalText()` returns valid UTF-8. The blob is always a human-readable string, so no per-type decoder is ever needed: every `TextMarshalerT` blob is decoded as `string(data)`, with no registry lookup.
+So:
 
-Of the familiar stdlib candidates, only `regexp.Regexp` actually takes this path. `net/url.URL` and the `net/netip` types also implement `BinaryMarshaler`, which gob prefers, so they arrive as `BinaryMarshalerT`. `encoding/json.Number` implements no marshaler interface at all and encodes as a plain string.
+- **The wire name is the bare type name, or nothing.** gob never sends a package path for an opaque type: `uuid.UUID` arrives as `UUID`, `shopspring/decimal.Decimal` as `Decimal`, `netip.Addr` as `Addr`. Any package's type named `Addr` arrives the same way.
+- **A pointer arrives unnamed.** Types whose `GobEncode` has a pointer receiver (`big.Int`, `big.Rat`, `big.Float`) can only be encoded through a pointer at the top level or in an interface, so those shapes are always unnamed for them. A struct field of the value type, such as `struct{ N big.Int }`, still arrives as `Int` when the struct is encoded through a pointer.
+- **Only an interface carries a reliable name.** An interface value carries the name its type was registered under with `gob.Register`: the package path and type name for a value (`time.Time`, `github.com/google/uuid.UUID`), and `*` plus the *short* package name for a pointer (`*big.Int`, `*uuid.UUID`, `*decimal.Decimal`).
 
-### GobEncoderT and BinaryMarshalerT — per-type decoders
+> **Caveat: gob's name cache is process-wide.** gob describes each type once per process and caches the description. If the first value of a type a process encodes is a top-level pointer (`enc.Encode(&t)`) or a pointer in an interface, the cached description has an empty name, and from then on every stream the process writes sends that type unnamed, even in value fields. A pointer *field* does not do this. Two programs encoding the same struct can therefore produce different streams, and a stream's names depend on what its writer happened to encode first. Interface names are not affected.
 
-These blobs are arbitrary binary and require explicit knowledge of each type's format. gobspect ships decoders for common types and exposes a registry for your own. The `OpaqueValue.Encoding` field records which kind arrived: `"gob"`, `"binary"`, or `"text"`.
+## How gobspect Picks a Decoder
 
-## How Decoders Match Type Names
+`TextMarshalerT` blobs need no decoder: `MarshalText` returns UTF-8 text by contract, so every such blob is decoded as `string(raw)`. (Go 1.26 and later no longer use `TextMarshaler` encoding in gob, and encode such types as plain structs instead. Older streams still contain them. Of the familiar stdlib types only `regexp.Regexp` took this path; `net/url.URL` and the `net/netip` types also implement `BinaryMarshaler`, which gob prefers.)
 
-The wire type name (`OpaqueValue.TypeName`) is what gob puts in `CommonType.Name`, and the rules are worth knowing before you register anything:
+`GobEncoderT` and `BinaryMarshalerT` blobs are arbitrary bytes. For these, gobspect tries decoders in this order, and the first to succeed wins:
 
-- **Value-receiver marshaler, encoded directly:** the name is `reflect.Type.Name()` — the bare, unqualified type name. `time.Time` arrives as `"Time"`, `shopspring/decimal.Decimal` as `"Decimal"`, `uuid.UUID` as `"UUID"`.
-- **Pointer-receiver marshaler, encoded directly:** the name is empty. `reflect.Type.Name()` on a pointer type is `""`, so `*big.Int`, `*big.Rat`, and `*big.Float` all arrive with `TypeName == ""`.
-- **Transmitted through an interface field:** the name is whatever was passed to `gob.Register`, which defaults to the path-qualified name (e.g. `"myapp/internal.SessionToken"`).
+1. **Your decoders, by name:** the one registered with `WithDecoder` for the enclosing interface's name, then the one for the wire name.
+2. **Your unnamed decoders,** in the order you gave them, when the wire name is empty.
+3. **The built-in decoder for the interface name,** such as `time.Time` or `*big.Int`.
+4. **The built-in decoder for the wire name,** such as `Time` or `Decimal`. This step is skipped when the interface name is a qualified name for some other type that happens to share the bare name: a value registered as `myapp.Addr` arrives with the wire name `Addr`, but it is not a `netip.Addr`.
+5. **Content sniffing,** only when the wire name is empty and no interface name identifies a type that is not a built-in: each built-in whose format can be recognized tries the blob, in this order: `time.Time`, `decimal.Decimal`, `big.Float`, `big.Int`, `big.Rat`, UUID. A decoder found this way is a guess, and is marked as one (`Guessed`).
 
-Two registration mechanisms cover these cases:
+A built-in is only tried for the encoding its type uses: a UUID decoder never sees a `GobEncoder` blob, and a `time.Time` decoder never sees a `BinaryMarshaler` blob. Every built-in validates strictly, accepting only bytes the real type's encoder can produce, so a blob it does not recognize falls through to the next candidate. A blob nothing recognizes keeps `Decoded == nil` and is shown as hex.
 
-- `RegisterDecoder(typeName, fn)` keys a decoder by exact type name. It only fires when the wire name matches the key exactly, and it overrides any built-in registered under the same name.
-- `RegisterUnnamedDecoder(fn)` appends a decoder to the list tried for opaque values whose wire type name is empty. Decoders run in registration order, and the first one to return a non-error, non-nil result wins. The built-in `big.Int`/`big.Rat` auto-detector is registered during `New()`, so it is always first in this list; it rejects blobs that don't match those two formats, letting your decoders handle everything else.
+### What sniffing can and cannot tell apart
 
-Named and unnamed lookups never mix: a blob with a non-empty type name is only offered to the decoder registered under that exact name, and a blob with an empty name is only offered to the unnamed list.
+Content sniffing exists because pointers, which are common, arrive unnamed. The formats are close to disjoint:
+
+- `time.Time`: exactly 15 bytes (version 1) or 16 (version 2), consistent zone fields, nanoseconds below 10⁹, and, for a guess, a year from 1 to 9999.
+- `decimal.Decimal`: a 4-byte exponent and a canonical `big.Int`; for a guess, the exponent's first byte must be `0x00` or `0xFF`.
+- `big.Float`: version byte `1`, valid flags, and a normalized mantissa of whole 64-bit words no longer than the precision needs.
+- `big.Int` and `big.Rat`: canonical encodings only (no leading zero bytes, no negative zero, a `big.Rat` in lowest terms with a positive denominator).
+- UUID: any 16 bytes that none of the above accepted.
+
+The one real ambiguity is the UUID, which is just 16 arbitrary bytes. About 1 in 128 random UUIDs is also a canonical `big.Int` (it starts with `0x02` or `0x03` and has no leading zero byte), and an unnamed one is guessed to be a `big.Int`. Fewer than 1 in 10,000 are guessed to be decimals. That is why a guess is marked as one.
+
+`net/netip` types are never sniffed: their blobs are 4 to 18 bytes with no structure to check, so a guess would be wrong more often than right. An unnamed `netip.Addr` stays hex. Pass it through an interface, or register an unnamed decoder that knows where your stream keeps addresses.
+
+## What gobspect Records
+
+Each `OpaqueValue` records how it was decoded:
+
+| Field | Type | Content |
+|---|---|---|
+| `TypeName` | `string` | The wire name (`CommonType.Name`). Often empty: see the table above. |
+| `GobTypeID` | `int` | The stream-scoped type ID; resolve it with `Stream.TypeByID`. |
+| `Encoding` | `string` | `"gob"`, `"binary"`, or `"text"`, for `GobEncoderT`, `BinaryMarshalerT`, and `TextMarshalerT`. |
+| `Raw` | `[]byte` | The complete blob, always kept. |
+| `Decoded` | `any` | The decoded form, or `nil` when no decoder succeeded. |
+| `DecodedBy` | `string` | Which decoder produced `Decoded`: a built-in's name (`time.Time`, `math/big.Int`, `math/big.Rat`, `math/big.Float`, `github.com/google/uuid.UUID`, `github.com/shopspring/decimal.Decimal`, `net/netip.Addr`, `net/netip.Prefix`, `net/netip.AddrPort`), the name you passed to `WithDecoder`, `unnamed[i]` for the i-th (from 0) `WithUnnamedDecoder`, or `encoding.TextMarshaler`. Empty when `Decoded` is nil. |
+| `Guessed` | `bool` | The decoder was chosen by content alone, not by a name. |
+| `DecodeErr` | `string` | When no decoder succeeded, the error from the last decoder that a name selected or that you registered, prefixed with its `DecodedBy` name. Sniffing failures are not reported: a blob of a type nothing knows fails every sniffer. |
+
+`ToJSON` adds `decodedBy`, `guessed`, and `decodeErr` keys to an opaque node only when they are set.
+
+`Decoded` only ever holds a string, a bool, or a value of a predeclared integer or float type. It never holds a `time.Time`, `big.Int`, `uuid.UUID`, or other wrapper type, so reading the AST never requires importing the original types. Every built-in produces a string.
+
+The enclosing interface name is not a field of `OpaqueValue`: it is the `TypeName` of the `InterfaceValue` that holds the opaque value.
 
 ## Built-in Decoders
 
+Each built-in renders exactly what the real type's own `String` (or `Format`, or `Text`) method renders, within a rendering budget that keeps hostile input cheap. Beyond the budget, a value renders in an exact or clearly marked bounded form whose cost is linear in the blob's size.
+
+| Type | Wire name | Encoding | Rendered as | Sniffed |
+|---|---|---|---|---|
+| `time.Time` | `Time` | gob | `t.Format(time.RFC3339Nano)`, e.g. `2024-01-15T09:30:00.123456789-06:00` | yes |
+| `math/big.Int` | `Int` | gob | `n.String()`, e.g. `-12345678901234567890` | yes |
+| `math/big.Rat` | `Rat` | gob | `r.RatString()`, e.g. `355/113` or `7` | yes |
+| `math/big.Float` | `Float` | gob | `f.Text('f', -1)`, e.g. `3.141592653589793` | yes |
+| `github.com/shopspring/decimal.Decimal` | `Decimal` | gob | `d.String()`, e.g. `123.45` | yes |
+| `github.com/google/uuid.UUID`, `github.com/gofrs/uuid.UUID` | `UUID` | binary | `550e8400-e29b-41d4-a716-446655440000` | yes |
+| `net/netip.Addr` | `Addr` | binary | `a.String()`, e.g. `fe80::1%eth0` | no |
+| `net/netip.Prefix` | `Prefix` | binary | `p.String()`, e.g. `10.0.0.0/24` | no |
+| `net/netip.AddrPort` | `AddrPort` | binary | `ap.String()`, e.g. `[::1]:80` | no |
+
+Pass `WithoutBuiltins()` to `New` to turn all of them off.
+
 ### time.Time
 
-`time.Time` implements `GobEncoder` with a value receiver (its `GobEncode` delegates to `MarshalBinary`), so it arrives as `GobEncoderT` with `Encoding: "gob"` and `TypeName: "Time"`. Two blob versions are supported.
-
-**Version 1** — 15 bytes total:
+`time.Time` implements `GobEncoder` with a value receiver (its `GobEncode` calls `MarshalBinary`). Two versions exist:
 
 | Offset | Size | Content |
 |---|---|---|
-| 0 | 1 | Version byte (`1`) |
-| 1 | 8 | Seconds since Go's internal epoch — January 1, year 1, 00:00:00 UTC (not the Unix epoch) — big-endian int64 |
-| 9 | 4 | Nanoseconds, big-endian int32 |
-| 13 | 2 | Timezone offset in minutes east of UTC, big-endian int16. The value `-1` is a sentinel meaning UTC, not a −1-minute offset. |
+| 0 | 1 | Version: `1`, or `2` when the zone offset has a seconds part |
+| 1 | 8 | Seconds since January 1, year 1, 00:00:00 UTC (not the Unix epoch), big-endian int64 |
+| 9 | 4 | Nanoseconds, big-endian int32, 0 to 999,999,999 |
+| 13 | 2 | Zone offset in minutes east of UTC, big-endian int16. `-1` means UTC, not a −1-minute offset. |
+| 15 | 1 | Version 2 only: the seconds part of the offset, signed, with the same sign as the minutes |
 
-**Version 2** — 16 bytes total (adds sub-minute timezone precision):
+The blob carries the offset but not the zone's name, so the decoder renders the instant in an unnamed fixed zone with that offset (or UTC), never in the machine's local zone. It does this through `time.Unix(...).In(zone).Format(layout)`, so the output matches what `Format` gives for the original value, including negative years, offsets with a seconds part (such as Local Mean Time, `-04:56:02`), and instants near the int64 limits. Layouts that print a zone abbreviation (`MST`) print the offset instead.
 
-| Offset | Size | Content |
-|---|---|---|
-| 0–14 | 15 | Same as version 1 |
-| 15 | 1 | Sub-minute timezone offset in seconds, signed int8 |
-
-Rendered as RFC 3339. The fractional-second part trims trailing zeros and is omitted entirely when the nanosecond field is zero; a UTC offset renders as `Z`. Examples: `2024-01-15T09:30:00.123456789-06:00`, `2024-01-15T15:30:00Z`.
-
-To render times with a different layout, pass the `WithTimeFormat` option to `New`:
+To render times with another layout, pass `WithTimeFormat` to `New`. It affects only the built-in decoder.
 
 ```go
-ins := gobspect.New(gobspect.WithTimeFormat(time.RFC1123))
+ins := gobspect.New(gobspect.WithTimeFormat(time.RFC1123Z))
 ```
 
-The layout is a standard Go time format string; an empty layout means `time.RFC3339Nano`.
+### math/big.Int and math/big.Rat
 
-### math/big.Int and math/big.Rat (auto-detected)
+Both start with a byte holding `version << 1 | negative`, where the version is always 1: `0x02` for zero or positive, `0x03` for negative.
 
-Both types use pointer-receiver `GobEncode`, so their wire type name is empty and name-based lookup can never fire. Instead, a built-in unnamed decoder distinguishes them by format: both begin with a `(version << 1) | negBit` byte where the version is always `1`, so the first byte must be `0x02` or `0x03` — anything else is rejected as not-a-big-number. If bytes 1–4 read as a plausible big-endian numerator length, the blob is decoded as `big.Rat`; otherwise as `big.Int`.
+| Type | Layout |
+|---|---|
+| `big.Int` | The sign byte, then the absolute value in big-endian bytes (none for zero). |
+| `big.Rat` | The sign byte (the sign of the numerator), a 4-byte big-endian numerator length, the numerator's absolute value, then the denominator's absolute value. A `big.Rat` whose denominator was never set encodes no denominator bytes, meaning 1. |
 
-**big.Int** — variable length:
+Only canonical encodings are accepted: no leading zero bytes, no negative zero, no zero denominator, and a `big.Rat` in lowest terms. The real types never produce anything else; the old decoder rendered such bytes as `-0` or `5/0`.
 
-| Offset | Size | Content |
-|---|---|---|
-| 0 | 1 | `(version << 1) \| negBit`: `0x02` (positive or zero) or `0x03` (negative). Zero is indicated by the absence of absolute-value bytes, not a distinct sign value. |
-| 1 | remaining | Absolute value, big-endian unsigned bytes (absent when the value is zero) |
+Within the budget (each magnitude up to 2¹⁵ bits, 4 KiB or about 9,860 digits) the value renders in decimal. Beyond it, the value renders as its first eight bytes in hex and its approximate digit count, such as `0x9f3a5c0d4e2b1a08…(~9866 digits)`, instead of spending seconds on a 16 MiB number. A big.Int of 16 MiB or more whose bytes also happen to parse as a canonical big.Rat is still decoded as a big.Int, because big.Int is tried first.
 
-Rendered as a decimal string, e.g. `-12345678901234567890`.
-
-**big.Rat** — variable length:
+### math/big.Float
 
 | Offset | Size | Content |
 |---|---|---|
-| 0 | 1 | Sign/version byte, same encoding as `big.Int` (sign applies to the numerator) |
-| 1 | 4 | Numerator absolute-value length, big-endian uint32 |
-| 5 | n | Numerator absolute-value bytes |
-| 5+n | remaining | Denominator absolute-value bytes (always positive, no sign byte) |
-
-Rendered as `numerator/denominator`, or as a plain integer when the denominator is 1. Example: `355/113`.
-
-### math/big.Float (not automatic)
-
-The `big.Float` blob format, for reference:
-
-| Offset | Size | Content |
-|---|---|---|
-| 0 | 1 | Version byte (`1`) |
-| 1 | 1 | Packed flags: mode (3 bits), accuracy (2 bits), form (2 bits), negative flag (1 bit) |
+| 0 | 1 | Version (`1`) |
+| 1 | 1 | Rounding mode (3 bits), accuracy (2 bits), form (2 bits: zero, finite, infinite), negative (1 bit) |
 | 2 | 4 | Precision in bits, big-endian uint32 |
-| 6 | 4 | Exponent, big-endian int32 (present only when the form is finite) |
-| 10 | remaining | Mantissa bytes |
+| 6 | 4 | Finite form only: binary exponent, big-endian int32 |
+| 10 | rest | Finite form only: the mantissa, as whole 64-bit words, most significant first, normalized |
 
-**gobspect ships a `big.Float` decoder, but it never fires automatically.** Like `big.Int`, `*big.Float` uses a pointer receiver, so its wire type name is empty — and the built-in auto-detector deliberately rejects `big.Float` blobs (their version byte `0x01` is neither `0x02` nor `0x03`), because guessing between formats on empty-named blobs must stay conservative. The built-in decoder is registered under the key `"math/big.Float"`, which is useful for explicit lookups but never appears as a wire name.
+The decoder validates every field the real type's `GobDecode` leaves unchecked: a rounding mode of 7 makes `GobDecode` itself panic later. The mantissa may not have more words than the precision needs.
 
-If your streams contain `big.Float` values, register an unnamed decoder yourself:
-
-```go
-ins := gobspect.New()
-ins.RegisterUnnamedDecoder(func(data []byte) (any, error) {
-    var f big.Float
-    if err := f.GobDecode(data); err != nil {
-        return nil, err
-    }
-    return f.Text('g', -1), nil
-})
-```
-
-Your decoder runs after the built-in big-number auto-detector, which passes on anything that isn't `big.Int`- or `big.Rat`-shaped.
-
-When it does run (explicitly or via a registration like the above), the built-in decoder renders a fixed-point decimal string, falling back to scientific notation when the exponent's magnitude exceeds 2¹⁶ — a hostile blob could otherwise demand a multi-hundred-megabyte string.
-
-### UUID
-
-Applies to both `github.com/google/uuid` and `github.com/gofrs/uuid`. Arrives as `BinaryMarshalerT`: exactly 16 raw bytes in RFC 4122 layout.
-
-Rendered as the standard UUID string, e.g. `550e8400-e29b-41d4-a716-446655440000`.
-
-The wire name is the bare `UUID` for both libraries. The decoder is registered under `UUID`, with `uuid.UUID` kept as an alias for explicit lookups.
+`Text('f', -1)` takes time that grows with the precision and the exponent, both of which come off the wire: a 49-byte stream took more than 8 seconds, and some blobs ran for minutes. The decoder renders `Text('f', -1)` when the binary exponent is within ±1100 (every float64 qualifies) and the precision is at most 1024 bits, or up to 4096 bits when the blob carries that many mantissa bits. Beyond that it renders the exact hexadecimal form `Text('x', -1)`, such as `0x1.8p+2000`, and beyond the 2¹⁵-bit mantissa budget a bounded hex form prefixed with `~`.
 
 ### shopspring/decimal.Decimal
 
-`GobEncode` delegates to `MarshalBinary`, so both share one layout — a fixed-size exponent followed by a `big.Int` coefficient:
+`GobEncode` calls `MarshalBinary`: a 4-byte big-endian int32 exponent, then the coefficient encoded as a `big.Int`. The value is coefficient × 10^exponent. The zero `Decimal{}` encodes as four zero bytes with no coefficient.
 
-| Offset | Size | Content |
-|---|---|---|
-| 0 | 4 | Exponent, big-endian int32 |
-| 4 | remaining | Coefficient, encoded exactly like a `big.Int` blob (sign/version byte + big-endian absolute value) |
+The rendering matches `Decimal.String`: plain notation, with trailing zeros after the decimal point removed (`-123.4500` renders as `-123.45`). An exponent outside ±1024, which `String` would expand to a thousand or more digits, renders as coefficient `e` exponent instead, such as `1e10001`. A coefficient beyond the 2¹⁵-bit budget renders bounded, as for `big.Int`.
 
-The decimal value is `coefficient × 10^exponent`. Exponents outside ±10000 are rejected: they cannot come from the real library, and an unchecked value could demand a gigabyte-scale rendered string.
+### UUID
 
-Rendered as the reconstructed decimal string, e.g. `123.45` (coefficient 12345, exponent −2). Registered under the bare wire name `Decimal`, with `decimal.Decimal` and `shopspring/decimal.Decimal` as aliases.
+`github.com/google/uuid.UUID` and `github.com/gofrs/uuid.UUID` both implement `BinaryMarshaler` with exactly 16 bytes in RFC 4122 order, and both arrive with the wire name `UUID`. Rendered in the standard 8-4-4-4-12 form.
 
-### net/netip.Addr, netip.Prefix, netip.AddrPort
+### net/netip.Addr, Prefix, AddrPort
 
-These arrive as `BinaryMarshalerT`. Decoding delegates to the stdlib's own `UnmarshalBinary` on a zero-valued receiver, and only the canonical `String()` result is stored — no `netip.*` type ever enters the AST.
+These arrive as `BinaryMarshalerT` and are decoded by the standard library's own `UnmarshalBinary`, keeping only the `String()` form. An `Addr` is 4 bytes (IPv4) or 16 bytes plus an optional zone; a `Prefix` adds a 1-byte prefix length; an `AddrPort` adds a 2-byte little-endian port. Invalid values, such as the zero values, are not decoded. Since these types are never sniffed, they are decoded only by name.
 
-| Type | Wire shape |
-|---|---|
-| `netip.Addr` | 4 bytes (IPv4), 16 bytes (IPv6), or 16 bytes + zone identifier |
-| `netip.Prefix` | `Addr` bytes followed by a 1-byte prefix length |
-| `netip.AddrPort` | `Addr` bytes followed by a 2-byte little-endian port |
+## Comparing Opaque Values
 
-Rendered in canonical textual form: `1.2.3.4`, `::1`, `10.0.0.0/24`, `1.2.3.4:80`, `[fe80::1]:8080`. Registered under the bare keys `Addr`, `Prefix`, and `AddrPort`, with the qualified `netip.*` keys as aliases.
+`CompareOpaque(a, b OpaqueValue) (cmp int, ok bool)` orders two values decoded by the same built-in, by the values they encode rather than by their text: `big.Int`, `big.Rat`, `big.Float`, and `decimal.Decimal` numerically (so `9` sorts before `10` and `-2` before `-1`), and `time.Time` by instant, then by zone offset, with UTC before an offset of zero. It reports `ok == false` for values decoded by different decoders, by a decoder with no order (UUID, netip, your own), or not decoded at all. Values that are equal but encoded differently, such as the decimals `1.5` and `1.50`, are ordered by their raw bytes, so `cmp` is 0 only for identical blobs.
 
-## Fallback for Unknown Types
+## Adding Your Own Decoders
 
-Unknown `GobEncoderT` and `BinaryMarshalerT` blobs are preserved as `OpaqueValue` nodes with `Decoded = nil`. The formatter renders them as the type name in parentheses followed by the raw bytes:
+Decoders are options to `New`. An `Inspector` never changes after `New` returns, so one can decode many streams at once.
+
+:::examples register-decoder
+
+```go
+ins := gobspect.New(
+    // By name: the gob.Register name of an interface value, or a bare wire name.
+    gobspect.WithDecoder("myapp/auth.SessionToken", decodeSessionToken),
+    // For blobs gob sends unnamed.
+    gobspect.WithUnnamedDecoder(decodeSessionToken),
+)
+
+func decodeSessionToken(info gobspect.OpaqueInfo, raw []byte) (any, error) {
+    if len(raw) != 24 || !bytes.HasPrefix(raw, []byte("sess")) {
+        return nil, fmt.Errorf("not a session token: %d bytes", len(raw))
+    }
+    created := time.Unix(int64(binary.BigEndian.Uint64(raw[4:12])), 0).UTC()
+    return fmt.Sprintf("session %x created %s", raw[12:], created.Format(time.RFC3339)), nil
+}
+```
+
+A decoder receives an `OpaqueInfo` with the blob's wire name, the name of the interface it arrived in (if it is that interface's value), its type ID, and its encoding, then the raw bytes. Choose names using the table at the top of this page: values sent through an interface are best matched by their `gob.Register` name, which is unambiguous; bare wire names are shared by every type of that name, and are empty for pointers.
+
+The rules a `DecoderFunc` must follow:
+
+- **Validate, and return an error for bytes you do not recognize.** Unnamed decoders see blobs of every unnamed type in the stream, and name-matched ones see whatever a stream claims is that type. An error, or a `(nil, nil)` result, passes the blob on to the next decoder, and finally to the built-ins.
+- **Return a simple value.** `Decoded` holds a string, a bool, or a predeclared integer or float. A value of a defined type with one of those underlying types (a `type Level int`) is converted to it, and anything else (a map, a struct, a `time.Time`) is stored as its `fmt.Sprint` text.
+- **Do not retain `raw`,** do not panic, and be safe for concurrent use. A panic is recovered and treated as an error, so a hostile stream cannot crash the program through your decoder.
+
+Your decoders run before the built-ins, so a `WithDecoder` under a built-in's name (`time.Time`, `Time`) replaces it for that name, and if your decoder fails, the built-in still gets its turn. A later `WithDecoder` for the same name replaces an earlier one. The order of options does not matter otherwise.
+
+## When Decoding Fails
+
+Decoding an opaque blob never fails the stream. When no decoder succeeds, `Decoded` stays `nil`, the formatter shows the raw bytes, and `DecodeErr` says why, if a decoder chosen by name, or one you registered, tried and failed:
+
+```
+time.Time: inconsistent zone offset 60 min 0 s
+```
+
+If your decoder seems to do nothing, check `DecodeErr` on the values it should have decoded.
+
+## Formatting Opaque Values
+
+The formatter renders `Decoded` when it is set (strings as they are, anything else through `fmt.Sprint`), and otherwise the raw bytes, prefixed with the wire name in parentheses when there is one:
 
 ```
 (some/pkg.CustomType) 0a1b2c3d4e5f…
 ```
 
-The parenthesized prefix appears only when the type name is non-empty; the bytes render as lowercase hex by default, truncated with a `…` suffix (see the formatting section below). Nothing is ever discarded: the full blob stays in `OpaqueValue.Raw`.
-
-> **Caveat:** a `GobEncoder` type with a *pointer-receiver* marshaler, encoded directly rather than through an interface field, has an empty wire type name — `OpaqueValue.TypeName` will be `""` and name-keyed decoders cannot match it. Use `RegisterUnnamedDecoder` for such types. Value-receiver types keep their bare name (`Time`, `Decimal`, …) even when encoded directly.
-
-## Registering Your Own Decoders
-
-:::examples register-decoder
-
-`RegisterDecoder` adds or overrides the decoder for a wire type name:
-
-```go
-ins := gobspect.New()
-ins.RegisterDecoder("SessionToken", func(data []byte) (any, error) {
-    if len(data) < 8 {
-        return nil, errors.New("session token too short")
-    }
-    created := binary.BigEndian.Uint64(data[:8])
-    return map[string]any{
-        "created": time.Unix(int64(created), 0).Format(time.RFC3339),
-        "payload": hex.EncodeToString(data[8:]),
-    }, nil
-})
-```
-
-Pick the key using the name-matching rules above: the bare type name for value-receiver types encoded directly, or the `gob.Register` name (usually path-qualified, e.g. `"myapp/internal.SessionToken"`) for values sent through interface fields. Built-ins are registered inside `New()` before your calls run, so registering under a built-in's name replaces it.
-
-For types whose wire name is empty (pointer-receiver marshalers), use `RegisterUnnamedDecoder`. Unnamed decoders are tried in registration order against every empty-named blob, and the first to return a non-error, non-nil result wins — so each decoder should validate the format and return an error for blobs it doesn't recognize, leaving them for the next in line.
-
-The returned `any` is stored in `OpaqueValue.Decoded` and used by the formatter. Return simple values — strings, numbers, maps and slices of simple values. The formatter renders decoded strings as-is and everything else via `fmt.Sprint`.
-
-## When a Decoder Fails
-
-Decoder failures are contained, never fatal:
-
-- If a decoder returns an error, the value still decodes — `OpaqueValue.Decoded` simply stays `nil`, and the formatter falls back to the raw-bytes display.
-- Panics inside a decoder are recovered and treated as errors. The type name that routes a blob to a decoder comes from the wire, so a hostile stream can feed any registered decoder arbitrary bytes; a decoder tripping over such input degrades to raw-bytes display rather than crashing the process.
-- In the unnamed-decoder list, an error or `nil` result just moves on to the next decoder.
-
-If your registered decoder appears to "do nothing", this is usually why: it returned an error (or panicked) on real input, and the formatter silently showed hex instead. Test the decoder directly against `OpaqueValue.Raw` to see the error.
-
-## The OpaqueValue Node
-
-Programmatic consumers of the AST see opaque blobs as `OpaqueValue`:
-
-| Field | Type | Content |
-|---|---|---|
-| `TypeName` | `string` | The wire type name (`CommonType.Name`); may be empty for pointer-receiver types encoded directly |
-| `GobTypeID` | `int` | The stream-scoped type ID; resolve with `Stream.TypeByID` |
-| `Encoding` | `string` | `"gob"`, `"binary"`, or `"text"` for `GobEncoderT`, `BinaryMarshalerT`, and `TextMarshalerT` respectively |
-| `Raw` | `[]byte` | The complete undecoded blob, always preserved |
-| `Decoded` | `any` | The best-effort decoded form; `nil` when no decoder matched or the decoder failed |
-
-`Decoded` only ever holds plain Go values — formatted strings, numbers, maps — never `time.Time`, `big.Int`, `uuid.UUID`, or other wrapper types, so reading the AST never requires importing the original types.
-
-## Formatting Opaque Values
-
-Several `Format` options interact with opaque values:
+Several `Format` options affect opaque values:
 
 - `WithMaxBytes(n)` caps how many raw bytes are rendered before the `…` suffix. Default 64; zero means no limit.
-- `WithBytesFormat(f)` selects the raw-bytes rendering: `BytesHex` (lowercase hex, the default), `BytesBase64`, or `BytesLiteral` (a Go `[]byte{0x0a, …}` literal).
-- `WithRawOpaques(true)` renders the raw bytes instead of the decoded form even when `Decoded` is set — useful for inspecting the wire bytes a decoder consumed. The decoded form remains available in `OpaqueValue.Decoded`.
-- `WithRedactTypes` matches against `OpaqueValue.TypeName`, so opaque values can be redacted by type name like any other value. A directly encoded opaque value often has an empty `TypeName` (see above); it is matched through the qualified name of the interface that holds it when there is one.
+- `WithBytesFormat(f)` selects the raw-bytes rendering: `BytesHex` (lowercase hex, the default), `BytesBase64`, or `BytesLiteral`.
+- `WithRawOpaques(true)` renders the raw bytes even when `Decoded` is set.
+- `WithRedactTypes` matches against `OpaqueValue.TypeName`, like any other type name. A directly encoded opaque value often has an empty `TypeName` (see above); it is matched through the qualified name of the interface that holds it when there is one.
 - A decoded string is printed bare when printable and Go-quoted otherwise, like every other name from the stream, so a custom decoder cannot put terminal escape sequences into `Format` output.
-
-And on the decoding side, `WithTimeFormat(layout)` (an option to `New`, not `Format`) controls the layout of decoded `time.Time` values.
-
-## Decoder Contract
-
-A `DecoderFunc` has the signature `func([]byte) (any, error)` and should:
-
-- Return errors for malformed input rather than panicking. (The library contains panics defensively, but an error is cheaper and carries context.)
-- Not retain references to the input slice; copy if needed.
-- Return a value suitable for `fmt.Sprint` display.
-- Be safe for concurrent use — no shared mutable state.

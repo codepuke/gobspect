@@ -46,15 +46,15 @@ Because every one of these reads from the same lossless AST, they always agree w
 
 ## Built-in Opaque Decoders
 
-Types that implement `GobEncoder`, `BinaryMarshaler`, or `TextMarshaler` appear on the wire as opaque byte blobs. gobspect represents them as `OpaqueValue` nodes carrying the raw bytes, and pre-registers decoders for common types so they render meaningfully:
+Types that implement `GobEncoder`, `BinaryMarshaler`, or `TextMarshaler` appear on the wire as opaque byte blobs. gobspect represents them as `OpaqueValue` nodes carrying the raw bytes, and ships decoders for common types that render them exactly as the types' own `String` methods do:
 
 | Type | Rendered as |
 |---|---|
-| `time.Time` | RFC 3339 with nanoseconds (customizable via `WithTimeFormat`) |
+| `time.Time` | `Format(time.RFC3339Nano)` (customizable via `WithTimeFormat`) |
 | UUID (`google/uuid`, `gofrs/uuid`) | `8-4-4-4-12` hex |
-| `big.Int` / `big.Rat` | Decimal string, auto-detected by wire format |
-| `big.Float` | Decimal string, registered under `"math/big.Float"` |
-| `shopspring/decimal.Decimal` | Reconstructed decimal string |
+| `big.Int` / `big.Rat` | Decimal string; `big.Rat` as `num/den` or an integer |
+| `big.Float` | `Text('f', -1)`, or exact hex past the rendering budget |
+| `shopspring/decimal.Decimal` | `String()`, e.g. `123.45` |
 | `netip.Addr` | Canonical address string, e.g. `192.0.2.1`, `fe80::1%eth0` |
 | `netip.Prefix` | CIDR string, e.g. `10.0.0.0/24` |
 | `netip.AddrPort` | `192.0.2.1:80`, `[fe80::1]:8080` |
@@ -65,9 +65,9 @@ Types that implement `GobEncoder`, `BinaryMarshaler`, or `TextMarshaler` appear 
 Two caveats worth knowing:
 
 - **Go 1.26 removed `TextMarshaler` support from gob.** Streams written by older Go versions may still contain `TextMarshalerT` blobs — gobspect decodes them as UTF-8 strings automatically — but streams from Go 1.26+ encode those types as plain structs instead.
-- **Decoder lookups key on the type's bare name** as recorded in the stream (`"Time"`, `"UUID"`, `"Decimal"`). When a `GobEncoder` type is encoded directly rather than through an interface, gob records an empty name, so named lookups cannot match; the `(TypeName)` prefix in formatted output is likewise omitted when the name is empty.
+- **Gob names opaque types unreliably.** The wire name is the bare type name (`"Time"`, `"UUID"`, `"Decimal"`) or nothing: gob sends no name for a pointer, nor, once a process has encoded a type through a top-level pointer, for any later value of it. Only an interface carries a dependable name, the `gob.Register` one. gobspect looks a decoder up by the interface name, then the wire name, and recognizes an unnamed built-in type by validating its content, which it records in `OpaqueValue.Guessed`. Every built-in rejects bytes the real type could not have produced, and renders within a budget, so a hostile blob decodes in milliseconds.
 
-Register your own decoder with `Inspector.RegisterDecoder`, keyed by type name. Registrations override built-ins for the same name:
+Pass your own decoders to `New` with `WithDecoder`, keyed by name, or `WithUnnamedDecoder`. They run before the built-ins, which `WithoutBuiltins` turns off. An `Inspector` is immutable once built, so it can decode many streams concurrently:
 
 :::examples register-decoder
 
