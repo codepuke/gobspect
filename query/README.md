@@ -443,6 +443,7 @@ The result follows the runtime:
 - A field step on a map needs string (or interface) keys, and so does an index, since an index on a map looks up a string key. `map[int]T` is not navigable by path, and `SchemaAt` reports an error for it.
 - A step into an `interface{}` value yields `"interface{}"`: the concrete type is known only per value.
 - A filter right after `*` or `..` keeps the type of the nodes it tests; a filter elsewhere yields the element type of a collection, or keeps the type of any other node. Either way `SchemaAt` reports an error when no value of the type could pass the filter (the type lacks the field).
+- A projection yields a synthetic struct type, written as a Go anonymous struct: `Items.*.SKU,Address/Zip` gives `"struct { SKU string; Zip string }"`, and later segments navigate it like any struct (`Items.*.SKU,Price.Price` is `"float"`). A column whose path cannot resolve on the type is filled with `NilValue` at runtime, so its type is `"nil"`.
 
 When a path contains a recursive-descent segment (`..`), `SchemaAt` widens its search to every type reachable from the current candidates and reports the **union** of distinct result types as a pipe-joined string (`"int|string"`) in sorted order. For `map[string]T` fields, the value type `T` is also a candidate because any runtime string key could match the descent name, and an `interface{}` could hold anything:
 

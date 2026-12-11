@@ -24,6 +24,12 @@ import (
 // "interface{}", since the concrete type is known only per value. When more
 // than one type is possible — typically after a recursive descent ("..") —
 // SchemaAt returns a pipe-joined union (e.g. "int|string") in sorted order.
+//
+// A projection yields a synthetic struct type, written as a Go anonymous
+// struct: "SKU,Address/Zip" on an Order gives "struct { SKU string; Zip
+// string }". Later segments navigate it like any struct. A column whose
+// path cannot resolve on the type is always nil at runtime, so its type is
+// "nil".
 func SchemaAt(schema *gobspect.Schema, rootTypeExpr string, p Path) (string, error) {
 	r := newResolver(schema)
 	cands := []string{r.canonical(rootTypeExpr)}
@@ -37,16 +43,26 @@ func SchemaAt(schema *gobspect.Schema, rootTypeExpr string, p Path) (string, err
 	return strings.Join(cands, "|"), nil
 }
 
-const ifaceType = "interface{}"
+const (
+	ifaceType = "interface{}"
+	nilType   = "nil" // a projection column that never resolves
+)
 
 // resolver answers structural questions about the type expressions in one
 // schema.
 type resolver struct {
 	byName map[string]*gobspect.TypeDecl
+
+	// projections holds the fields of the synthetic struct types that
+	// projections produce, keyed by their type expressions.
+	projections map[string][]gobspect.FieldDecl
 }
 
 func newResolver(schema *gobspect.Schema) *resolver {
-	r := &resolver{byName: make(map[string]*gobspect.TypeDecl)}
+	r := &resolver{
+		byName:      make(map[string]*gobspect.TypeDecl),
+		projections: make(map[string][]gobspect.FieldDecl),
+	}
 	if schema != nil {
 		for i := range schema.Types {
 			d := &schema.Types[i]
@@ -92,6 +108,9 @@ var basicNames = map[string]string{
 // replaced by the name it is declared under. Composite expressions are
 // otherwise kept as written, matching the schema's own rendering.
 func (r *resolver) canonical(expr string) string {
+	if _, ok := r.projections[expr]; ok {
+		return expr
+	}
 	expr = strings.TrimLeft(expr, "*")
 	if b, ok := basicNames[expr]; ok {
 		return b
@@ -131,6 +150,10 @@ func (s shape) stringKeys() bool { return s.key == "string" || s.key == ifaceTyp
 func (r *resolver) shapeOf(expr string) shape {
 	var s shape
 	target := expr
+	if fields, ok := r.projections[expr]; ok {
+		s.kind, s.fields = shapeStruct, fields
+		return s
+	}
 	if expr == ifaceType {
 		s.kind = shapeIface
 		return s
@@ -282,11 +305,42 @@ func (r *resolver) step(t string, seg segment) (string, error) {
 	case projectSeg:
 		switch s.kind {
 		case shapeStruct, shapeMap, shapeIface:
-			return "struct", nil
+			return r.projection(t, seg.cols), nil
 		}
 		return "", fmt.Errorf("schema lookup: projection needs a struct or map; %q is not one", t)
 	}
 	return "", fmt.Errorf("schema lookup: unsupported segment %q", segmentString(seg))
+}
+
+// projection returns the type expression of the struct that projecting a
+// value of type t onto cols produces, as in "struct { SKU string; Zip
+// string }", and records its fields so that later segments can navigate
+// it. Each column follows its path from t with field steps; a column whose
+// path cannot resolve is always nil at runtime, so its type is nilType.
+func (r *resolver) projection(t string, cols []projCol) string {
+	fields := make([]gobspect.FieldDecl, len(cols))
+	var b strings.Builder
+	b.WriteString("struct {")
+	for i, c := range cols {
+		typ := t
+		for _, name := range c.path {
+			next, err := r.step(typ, fieldSeg{name: name})
+			if err != nil {
+				typ = nilType
+				break
+			}
+			typ = next
+		}
+		fields[i] = gobspect.FieldDecl{Name: c.name(), Type: typ}
+		if i > 0 {
+			b.WriteByte(';')
+		}
+		fmt.Fprintf(&b, " %s %s", c.name(), typ)
+	}
+	b.WriteString(" }")
+	expr := b.String()
+	r.projections[expr] = fields
+	return expr
 }
 
 // keepIfMatch returns t if a value of type t could satisfy pred (always, for

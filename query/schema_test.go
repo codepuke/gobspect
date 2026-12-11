@@ -50,8 +50,17 @@ func TestSchemaAt(t *testing.T) {
 		// map[string]string, so its value type "string" also enters the union
 		// because any string key could in principle be "Items" at runtime.
 		{"..Items", "[]LineItem|string", false},
-		{"SKU,Price", "struct", false}, // projection returns anonymous struct
-		{"Items.Price", "", true},      // cannot navigate field on slice
+		// A projection yields a synthetic struct, navigable like any other;
+		// a column that cannot resolve is always nil at runtime.
+		{"SKU,Price", "struct { SKU nil; Price nil }", false},
+		{"Items.*.SKU,Price", "struct { SKU string; Price float }", false},
+		{"Items.0.Price,SKU.SKU", "string", false},
+		{"Items.*.SKU,Price[Price>3].Price", "float", false},
+		{"Items.*.SKU,Price.Missing", "", true},
+		{"Items.*.SKU,Price.*", "", true}, // not a collection
+		{"ID,Tags/promo", "struct { ID int; promo string }", false},
+		{"ID,Tags/promo.promo", "string", false},
+		{"Items.Price", "", true}, // cannot navigate field on slice
 	}
 
 	for _, tt := range tests {
@@ -392,7 +401,7 @@ func TestSchemaAt_MapProjection(t *testing.T) {
 		require.NoError(t, err)
 		got, err := query.SchemaAt(schema, "ArrayKeyMap", p)
 		require.NoError(t, err)
-		assert.Equal(t, "struct", got)
+		assert.Equal(t, "struct { Name string; Qty int }", got)
 	})
 
 	t.Run("wildcard_then_project_nested_key_map", func(t *testing.T) {
@@ -400,7 +409,7 @@ func TestSchemaAt_MapProjection(t *testing.T) {
 		require.NoError(t, err)
 		got, err := query.SchemaAt(schema, "NestedKeyMap", p)
 		require.NoError(t, err)
-		assert.Equal(t, "struct", got)
+		assert.Equal(t, "struct { Name string; Price float }", got)
 	})
 
 	t.Run("wildcard_then_field_array_key_map", func(t *testing.T) {
@@ -416,7 +425,7 @@ func TestSchemaAt_MapProjection(t *testing.T) {
 		require.NoError(t, err)
 		got, err := query.SchemaAt(schema, "StringKeyMap", p)
 		require.NoError(t, err)
-		assert.Equal(t, "struct", got)
+		assert.Equal(t, "struct { Name string; Qty int }", got)
 	})
 
 	t.Run("field_then_project_int_key_map_rejected", func(t *testing.T) {

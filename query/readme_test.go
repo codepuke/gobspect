@@ -554,7 +554,9 @@ func TestReadmeSchemaAt(t *testing.T) {
 		"ByKey.k":                         "LineItem",
 		"Items":                           "[]LineItem",
 		"..[SKU!]":                        "LineItem|map[string]LineItem",
-		"Items.*.SKU,Price":               "struct",
+		"Items.*.SKU,Price":               "struct { SKU string; Price float }",
+		"Items.*.SKU,Price.Price":         "float",
+		"ByKey.*.Price,Nope":              "struct { Price float; Nope nil }",
 		"Items[Price>1]":                  "LineItem",
 		"Items[SKU!!]":                    "LineItem",
 		"..[Nope!!]":                      "LineItem|Order|[]LineItem|float|map[string]LineItem|string",
@@ -565,7 +567,7 @@ func TestReadmeSchemaAt(t *testing.T) {
 		require.NoError(t, err, expr)
 		assert.Equal(t, want, got, expr)
 	}
-	for _, expr := range []string{"Items.Price", "Items[Nope!]", "Items.0.SKU.X"} {
+	for _, expr := range []string{"Items.Price", "Items[Nope!]", "Items.0.SKU.X", "Items.0.SKU,Price.Nope"} {
 		_, err := at(expr)
 		assert.Error(t, err, expr)
 	}
