@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"slices"
 
@@ -250,6 +251,10 @@ func runStats(c *config, stream *gobspect.Stream, out *bufio.Writer) error {
 // "after" side) and prints the delta. Like diff(1), it exits 0 when the
 // streams are identical, 1 when they differ, and 2 on any error (see
 // config.failCode).
+//
+// Both streams are decoded in step, one value of each at a time, and each
+// differing position is written as soon as it is found, so neither stream
+// is held in memory. A decode error therefore ends the output partway.
 func runDiff(c *config, ins *gobspect.Inspector, in io.Reader, out *bufio.Writer, color bool) error {
 	before, closeBefore, err := c.open(c.diffPath, nil)
 	if err != nil {
@@ -257,48 +262,82 @@ func runDiff(c *config, ins *gobspect.Inspector, in io.Reader, out *bufio.Writer
 	}
 	defer closeBefore()
 
-	beforeVals, err := ins.Stream(before).Collect()
-	if err != nil {
-		return fmt.Errorf("decoding diff target: %w", err)
+	differs := false
+	deltas := func(yield func(diff.ElemDelta, error) bool) {
+		for d, err := range diff.DiffSeq(
+			decodeErrors(ins.Stream(before).Values(), "decoding diff target"),
+			decodeErrors(ins.Stream(in).Values(), "decoding input"),
+		) {
+			differs = differs || err == nil
+			if !yield(d, err) {
+				return
+			}
+		}
 	}
-	afterVals, err := ins.Stream(in).Collect()
-	if err != nil {
-		return fmt.Errorf("decoding input: %w", err)
-	}
-	sd := diff.DiffStreams(beforeVals, afterVals)
 
-	if c.format == "json" || c.format == "jsonl" {
-		var doc []byte
+	w := &errorTracker{w: out}
+	switch c.format {
+	case "json", "jsonl":
+		indent := "  "
 		if c.format == "jsonl" {
-			doc, err = diff.StreamToJSON(sd)
-		} else {
-			doc, err = diff.StreamToJSONIndent(sd, "", "  ")
+			indent = "" // the whole document, compact, on one line
 		}
-		if err != nil {
-			return fmt.Errorf("marshaling diff: %w", err)
+		if _, err = diff.WriteStreamJSON(w, deltas, indent); err == nil {
+			_, err = w.Write([]byte{'\n'})
 		}
-		if err := writeLine(out, doc); err != nil {
-			return err
-		}
-	} else {
+	default:
 		var opts []diff.FormatOption
 		if color {
 			opts = append(opts, diff.WithColor(diff.ANSIColorScheme))
 		}
-		text := diff.FormatStream(sd, opts...)
-		if text == "" {
+		var n int
+		n, err = diff.WriteStream(w, deltas, opts...)
+		if err == nil && n == 0 {
 			// Still emit a visible marker so callers can tell "no change"
 			// from "program didn't run".
-			text = "(no differences)\n"
-		}
-		if _, err := out.WriteString(text); err != nil {
-			return err
+			_, err = io.WriteString(w, "(no differences)\n")
 		}
 	}
-	if diff.StreamHasChanges(sd) {
+	switch {
+	case err != nil && differs && w.err != nil && errors.Is(err, w.err):
+		// A failed write after a difference was found: the streams differ
+		// whatever became of the output. run reports the write error itself,
+		// and a broken pipe, like head(1) closing it, is no error at all.
+		return &exitError{code: exitDiffers}
+	case err != nil:
+		return err
+	case differs:
 		return &exitError{code: exitDiffers}
 	}
 	return nil
+}
+
+// decodeErrors prefixes the errors seq yields with context.
+func decodeErrors(seq iter.Seq2[gobspect.Value, error], context string) iter.Seq2[gobspect.Value, error] {
+	return func(yield func(gobspect.Value, error) bool) {
+		for v, err := range seq {
+			if err != nil {
+				err = fmt.Errorf("%s: %w", context, err)
+			}
+			if !yield(v, err) {
+				return
+			}
+		}
+	}
+}
+
+// errorTracker records the first error writing to w.
+type errorTracker struct {
+	w   io.Writer
+	err error
+}
+
+func (t *errorTracker) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	if err != nil && t.err == nil {
+		t.err = err
+	}
+	return n, err
 }
 
 // failCode is the exit code for an error without one of its own: 2 in

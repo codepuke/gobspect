@@ -174,7 +174,22 @@ gq -diff snapshot-2025-01.gob -f snapshot-2025-02.gob
 
 The file named by `-diff` is the **before** side and the main input (`-f` or stdin) is the **after** side, as with `diff old new`: a `-` line shows a value only the `-diff` file has, and a `+` line a value only the input has. Both sides get automatic decompression — a gzipped snapshot diffs against a zstd one without any extra flags.
 
-The exit code follows the `diff(1)` convention: **0 when the streams are identical, 1 when any position differs, and 2 on any error**, such as an unreadable or corrupt file or a failed write. That makes `-diff` usable directly in shell conditionals and CI checks, without mistaking a failure for a difference:
+### What counts as a difference
+
+`-diff` compares values structurally, by what they hold on the wire, never by how they print:
+
+- **Struct fields match by name**, in any order. Gob omits zero-valued fields, so a field that changed *to* its zero value (`0`, `""`, `false`, an empty slice) shows as removed (`-`), and one that changed *from* zero as added (`+`).
+- **Map entries match by key** and are listed in key order, so the output is the same on every run.
+- **Slices and arrays compare position by position.** An element inserted near the front shows every later element as changed, not as one insertion.
+- **The concrete type behind an interface counts.** A field of type `any` that held `Miles(5)` and now holds `Kilos(5)` is a change, shown with both type names, even though both print as `5`.
+- **Numbers compare exactly.** `-0` and `0` differ (gob keeps the sign), every `NaN` equals every other, and type labels such as a struct's or a map's type name are part of the value.
+- **JSON output keeps numbers exact**: integers past 2^53, such as `18446744073709551615`, are written in full, not rounded through `float64`.
+
+Both streams are read in step, one value from each at a time, and each differing position is written as soon as it is found, so `-diff` handles streams larger than memory. A decode error in either stream still exits 2, after the positions already written; with `-format json` or `jsonl` the document is then incomplete.
+
+### Exit codes
+
+The exit code follows the `diff(1)` convention: **0 when the streams are identical, 1 when any position differs, and 2 on any error**, such as an unreadable or corrupt file or a failed write. A closed pipe is not an error: `gq -diff old.gob -f new.gob | head` exits 1 if a difference was found before `head` stopped reading, as `diff` does. That makes `-diff` usable directly in shell conditionals and CI checks, without mistaking a failure for a difference:
 
 ```sh
 gq -diff expected.gob -f actual.gob >/dev/null

@@ -266,7 +266,11 @@ gq -diff snapshot-2025-01.gob -f snapshot-2025-02.gob
 
 The file named by `-diff` is the **before** side and the main input (`-f` or stdin) the **after** side, so `-` lines show what only the `-diff` file has and `+` lines what only the input has.
 
-Exit codes follow `diff(1)`: 0 when the streams are identical, 1 when any position differs, and 2 on any error (an unreadable or corrupt file, a write error), so a failure is never mistaken for a difference. Pair with `-format json` for a machine-readable delta document suitable for review tools, or `-format jsonl` for the same document on a single line.
+Values compare structurally, never by their text: struct fields match by name, map entries by key (listed in key order), slice and array elements by position. Gob omits zero-valued fields, so a field that changed to its zero value shows as removed. A change of the concrete type behind an `any` field is a difference even when the value prints the same, and numbers compare exactly (`-0` differs from `0`; JSON output writes integers past 2^53 in full).
+
+Both streams are read in step and each differing position is written as soon as it is found, so neither stream is held in memory.
+
+Exit codes follow `diff(1)`: 0 when the streams are identical, 1 when any position differs, and 2 on any error (an unreadable or corrupt file, a write error), so a failure is never mistaken for a difference; a closed pipe after a difference still exits 1. Pair with `-format json` for a machine-readable delta document suitable for review tools, or `-format jsonl` for the same document on a single line.
 
 Text output is colorized with ANSI escapes when stdout is a TTY — additions in green, removals in red, struct/map/slice headers in bold cyan, stream-position markers (`[N]`) dimmed. Use `-no-color` to force plain output (for piping into `less -R`-less readers or file redirects), or `-color` to force color on regardless of detection. `-format json` output is always plain.
 
