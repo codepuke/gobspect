@@ -82,7 +82,7 @@ func appendCanonical(b []byte, v Value) []byte {
 		return appendCanonString(append(b, canonBytes), string(v.V))
 	case OpaqueValue:
 		b = appendCanonString(append(b, canonOpaque), v.TypeName)
-		b = appendCanonString(b, v.Encoding)
+		b = appendCanonString(b, string(v.Encoding))
 		return appendCanonString(b, string(v.Raw))
 	case InterfaceValue:
 		b = appendCanonString(append(b, canonInterface), v.TypeName)

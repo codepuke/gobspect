@@ -138,11 +138,11 @@ func (d *decoder) decodeTyped(typeID int, iface string, c *cursor) (Value, error
 	case def.ArrayT != nil:
 		return d.decodeArrayValue(typeID, def.ArrayT, c)
 	case def.GobEncoderT != nil:
-		return d.decodeOpaqueValue(typeID, def.GobEncoderT.Common.Name, "gob", iface, c)
+		return d.decodeOpaqueValue(typeID, def.GobEncoderT.Common.Name, EncodingGob, iface, c)
 	case def.BinaryMarshalerT != nil:
-		return d.decodeOpaqueValue(typeID, def.BinaryMarshalerT.Common.Name, "binary", iface, c)
+		return d.decodeOpaqueValue(typeID, def.BinaryMarshalerT.Common.Name, EncodingBinary, iface, c)
 	case def.TextMarshalerT != nil:
-		return d.decodeOpaqueValue(typeID, def.TextMarshalerT.Common.Name, "text", iface, c)
+		return d.decodeOpaqueValue(typeID, def.TextMarshalerT.Common.Name, EncodingText, iface, c)
 	default:
 		return nil, fmt.Errorf("wireTypeDef for ID %d has no recognised variant", typeID)
 	}
@@ -300,7 +300,7 @@ func (d *decoder) decodeArrayValue(typeID int, def *wireArrayType, c *cursor) (V
 // TextMarshaler), the concrete value of the interface named iface if that is
 // not empty, and runs the Inspector's decoders on it. The wire encoding is
 // uint(length) + raw bytes.
-func (d *decoder) decodeOpaqueValue(typeID int, typeName, encoding, iface string, c *cursor) (Value, error) {
+func (d *decoder) decodeOpaqueValue(typeID int, typeName string, encoding OpaqueEncoding, iface string, c *cursor) (Value, error) {
 	n, err := c.uint()
 	if err != nil {
 		return nil, err

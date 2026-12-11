@@ -440,7 +440,7 @@ func TestTextMarshalerWire(t *testing.T) {
 			require.NoError(t, err)
 			ov, ok := findOpaque(vals[0])
 			require.True(t, ok)
-			assert.Equal(t, "text", ov.Encoding)
+			assert.Equal(t, EncodingText, ov.Encoding)
 			assert.Equal(t, tc.want, ov.Decoded)
 			assert.Equal(t, "encoding.TextMarshaler", ov.DecodedBy)
 			ti, ok := s.TypeByID(65)

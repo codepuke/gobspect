@@ -125,11 +125,11 @@ func Unwrap(v Value) Value {
 // type, never one of the inspected types themselves. Raw is always the
 // complete blob, whether or not a decoder succeeded.
 type OpaqueValue struct {
-	TypeName  string // from CommonType.Name; gob often leaves it empty
-	GobTypeID int    // stream-scoped type ID; use with Stream.TypeByID
-	Encoding  string // "gob", "binary", or "text"
-	Raw       []byte // the undecoded blob
-	Decoded   any    // best-effort decoded form, nil if no decoder succeeded
+	TypeName  string         // from CommonType.Name; gob often leaves it empty
+	GobTypeID int            // stream-scoped type ID; use with Stream.TypeByID
+	Encoding  OpaqueEncoding // EncodingGob, EncodingBinary or EncodingText
+	Raw       []byte         // the undecoded blob
+	Decoded   any            // best-effort decoded form, nil if no decoder succeeded
 
 	// DecodedBy names the decoder that produced Decoded: a built-in's type,
 	// such as "time.Time" or "math/big.Int", the name a decoder was
@@ -147,6 +147,18 @@ type OpaqueValue struct {
 	// Built-ins tried only by content sniffing do not report errors.
 	DecodeErr string
 }
+
+// OpaqueEncoding names the interface an opaque type implements, and so how
+// its blob was produced. It is a string type, so it marshals to JSON as its
+// value, such as "gob".
+type OpaqueEncoding string
+
+// The encodings of an opaque blob.
+const (
+	EncodingGob    OpaqueEncoding = "gob"    // a GobEncoder's GobEncode output
+	EncodingBinary OpaqueEncoding = "binary" // a BinaryMarshaler's MarshalBinary output
+	EncodingText   OpaqueEncoding = "text"   // a TextMarshaler's MarshalText output
+)
 
 func (StructValue) gobValue()    {}
 func (MapValue) gobValue()       {}

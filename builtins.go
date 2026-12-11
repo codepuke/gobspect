@@ -26,7 +26,7 @@ type builtin struct {
 	// value form.
 	name string
 	// encoding is the OpaqueValue.Encoding the type's values arrive with.
-	encoding string
+	encoding OpaqueEncoding
 	// wireName is the bare CommonType.Name gob sends for the type.
 	wireName string
 	// ifaceNames are further gob.Register names of the type: the pointer
@@ -48,31 +48,31 @@ type builtin struct {
 // time.Time with a sub-minute zone offset can also parse as a big.Rat.
 var builtins = []*builtin{
 	{
-		name: "time.Time", encoding: "gob", wireName: "Time",
+		name: "time.Time", encoding: EncodingGob, wireName: "Time",
 		ifaceNames: []string{"*time.Time"},
 		sniff:      true, plausible: plausibleTime,
 		render: renderTime, compare: compareTime,
 	},
 	{
-		name: "github.com/shopspring/decimal.Decimal", encoding: "gob", wireName: "Decimal",
+		name: "github.com/shopspring/decimal.Decimal", encoding: EncodingGob, wireName: "Decimal",
 		ifaceNames: []string{"*decimal.Decimal"},
 		sniff:      true, plausible: plausibleDecimal,
 		render: renderDecimal, compare: compareDecimal,
 	},
 	{
-		name: "math/big.Float", encoding: "gob", wireName: "Float",
+		name: "math/big.Float", encoding: EncodingGob, wireName: "Float",
 		ifaceNames: []string{"*big.Float"},
 		sniff:      true,
 		render:     renderBigFloat, compare: compareBigFloat,
 	},
 	{
-		name: "math/big.Int", encoding: "gob", wireName: "Int",
+		name: "math/big.Int", encoding: EncodingGob, wireName: "Int",
 		ifaceNames: []string{"*big.Int"},
 		sniff:      true,
 		render:     renderBigInt, compare: compareBigInt,
 	},
 	{
-		name: "math/big.Rat", encoding: "gob", wireName: "Rat",
+		name: "math/big.Rat", encoding: EncodingGob, wireName: "Rat",
 		ifaceNames: []string{"*big.Rat"},
 		sniff:      true,
 		render:     renderBigRat, compare: compareBigRat,
@@ -80,7 +80,7 @@ var builtins = []*builtin{
 	{
 		// Any 16 bytes are a valid UUID, so a sniffed UUID is only a guess:
 		// an IPv6 netip.Addr behind a pointer or a ULID looks the same.
-		name: "github.com/google/uuid.UUID", encoding: "binary", wireName: "UUID",
+		name: "github.com/google/uuid.UUID", encoding: EncodingBinary, wireName: "UUID",
 		ifaceNames: []string{"*uuid.UUID", "github.com/gofrs/uuid.UUID", "github.com/gofrs/uuid/v5.UUID"},
 		sniff:      true,
 		render:     renderUUID,
@@ -88,17 +88,17 @@ var builtins = []*builtin{
 	// The netip formats are too generic to sniff: four bytes are an IPv4
 	// address, and many types marshal to four bytes.
 	{
-		name: "net/netip.Addr", encoding: "binary", wireName: "Addr",
+		name: "net/netip.Addr", encoding: EncodingBinary, wireName: "Addr",
 		ifaceNames: []string{"*netip.Addr"},
 		render:     renderAddr,
 	},
 	{
-		name: "net/netip.Prefix", encoding: "binary", wireName: "Prefix",
+		name: "net/netip.Prefix", encoding: EncodingBinary, wireName: "Prefix",
 		ifaceNames: []string{"*netip.Prefix"},
 		render:     renderPrefix,
 	},
 	{
-		name: "net/netip.AddrPort", encoding: "binary", wireName: "AddrPort",
+		name: "net/netip.AddrPort", encoding: EncodingBinary, wireName: "AddrPort",
 		ifaceNames: []string{"*netip.AddrPort"},
 		render:     renderAddrPort,
 	},

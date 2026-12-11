@@ -69,7 +69,7 @@ Each `OpaqueValue` records how it was decoded:
 |---|---|---|
 | `TypeName` | `string` | The wire name (`CommonType.Name`). Often empty: see the table above. |
 | `GobTypeID` | `int` | The stream-scoped type ID; resolve it with `Stream.TypeByID`. |
-| `Encoding` | `string` | `"gob"`, `"binary"`, or `"text"`, for `GobEncoderT`, `BinaryMarshalerT`, and `TextMarshalerT`. |
+| `Encoding` | `OpaqueEncoding` | `EncodingGob`, `EncodingBinary`, or `EncodingText` (the strings `"gob"`, `"binary"` and `"text"`), for `GobEncoderT`, `BinaryMarshalerT`, and `TextMarshalerT`. |
 | `Raw` | `[]byte` | The complete blob, always kept. |
 | `Decoded` | `any` | The decoded form, or `nil` when no decoder succeeded. |
 | `DecodedBy` | `string` | Which decoder produced `Decoded`: a built-in's name (`time.Time`, `math/big.Int`, `math/big.Rat`, `math/big.Float`, `github.com/google/uuid.UUID`, `github.com/shopspring/decimal.Decimal`, `net/netip.Addr`, `net/netip.Prefix`, `net/netip.AddrPort`), the name you passed to `WithDecoder`, `unnamed[i]` for the i-th (from 0) `WithUnnamedDecoder`, or `encoding.TextMarshaler`. Empty when `Decoded` is nil. |

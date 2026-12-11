@@ -25,8 +25,9 @@ type OpaqueInfo struct {
 	InterfaceName string
 	// TypeID is the stream-scoped type ID of the blob's type.
 	TypeID int
-	// Encoding is "gob" for a GobEncoder and "binary" for a BinaryMarshaler.
-	Encoding string
+	// Encoding is EncodingGob for a GobEncoder and EncodingBinary for a
+	// BinaryMarshaler.
+	Encoding OpaqueEncoding
 }
 
 // DecoderFunc decodes the raw bytes of a GobEncoder or BinaryMarshaler blob
@@ -109,7 +110,7 @@ const byText = "encoding.TextMarshaler"
 // decodeOpaque sets ov's Decoded, DecodedBy, Guessed and DecodeErr. iface is
 // the name of the interface value ov is the concrete value of, if any.
 func (ins *Inspector) decodeOpaque(ov *OpaqueValue, iface string) {
-	if ov.Encoding == "text" {
+	if ov.Encoding == EncodingText {
 		// TextMarshaler blobs are valid UTF-8 text by contract.
 		ov.Decoded, ov.DecodedBy = string(ov.Raw), byText
 		return

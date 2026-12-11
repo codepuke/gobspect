@@ -279,7 +279,7 @@ func TestDecode_GobEncoder(t *testing.T) {
 	require.Len(t, vals, 1)
 	ov, ok := vals[0].(gobspect.OpaqueValue)
 	require.True(t, ok)
-	assert.Equal(t, "gob", ov.Encoding)
+	assert.Equal(t, gobspect.EncodingGob, ov.Encoding)
 	assert.Equal(t, []byte("hello"), ov.Raw)
 }
 
@@ -291,7 +291,7 @@ func TestDecode_BinaryMarshaler(t *testing.T) {
 	require.Len(t, vals, 1)
 	ov, ok := vals[0].(gobspect.OpaqueValue)
 	require.True(t, ok)
-	assert.Equal(t, "binary", ov.Encoding)
+	assert.Equal(t, gobspect.EncodingBinary, ov.Encoding)
 	assert.Equal(t, []byte("world"), ov.Raw)
 }
 

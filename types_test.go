@@ -153,3 +153,16 @@ func TestTypeInfo_JSON(t *testing.T) {
 	require.NoError(t, json.Unmarshal(got, &back))
 	assert.Equal(t, types, back)
 }
+
+// TestOpaqueEncoding_Values pins the string values of the encodings, which
+// JSON output and untyped comparisons rely on.
+func TestOpaqueEncoding_Values(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, gobspect.OpaqueEncoding("gob"), gobspect.EncodingGob)
+	assert.Equal(t, gobspect.OpaqueEncoding("binary"), gobspect.EncodingBinary)
+	assert.Equal(t, gobspect.OpaqueEncoding("text"), gobspect.EncodingText)
+
+	out, err := gobspect.ToJSON(gobspect.OpaqueValue{Encoding: gobspect.EncodingBinary, Raw: []byte{1}})
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"encoding":"binary"`)
+}

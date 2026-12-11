@@ -46,7 +46,7 @@ type OpaqueInfo struct {
     WireName      string // the bare type name on the wire ("Time"), often empty
     InterfaceName string // the gob.Register name of the enclosing interface value, if any
     TypeID        int
-    Encoding      string // "gob" or "binary"
+    Encoding      OpaqueEncoding // EncodingGob or EncodingBinary
 }
 ```
 
@@ -204,7 +204,7 @@ The node types:
 | `BytesValue` | `[]byte` | `V []byte` |
 | `NilValue` | nil pointer or nil interface | — |
 | `InterfaceValue` | interface value | `TypeName` (concrete type name), `Value` (inner value, or `NilValue`) |
-| `OpaqueValue` | GobEncoder / BinaryMarshaler / TextMarshaler blob | `TypeName`, `GobTypeID`, `Encoding` (`"gob"`, `"binary"`, or `"text"`), `Raw []byte`, `Decoded any`, `DecodedBy`, `Guessed`, `DecodeErr` |
+| `OpaqueValue` | GobEncoder / BinaryMarshaler / TextMarshaler blob | `TypeName`, `GobTypeID`, `Encoding` (`EncodingGob`, `EncodingBinary`, or `EncodingText`), `Raw []byte`, `Decoded any`, `DecodedBy`, `Guessed`, `DecodeErr` |
 
 Composite nodes and `OpaqueValue` carry a `GobTypeID` field — the stream-scoped type ID, also returned by their `TypeID()` method — which you can pass to `Stream.TypeByID`. Scalar nodes return 0 from `TypeID()`.
 
