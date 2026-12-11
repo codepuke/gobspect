@@ -9,7 +9,7 @@ go get github.com/codepuke/gobspect/query
 ## Quick start
 
 ```go
-root, _ := gobspect.New().Decode(r) // decode a gob stream
+root, _ := gobspect.New().Stream(r).Collect() // decode a gob stream
 
 // Extract a single value
 name, ok := query.Get(root[0], "Orders.0.Customer.Name")
@@ -47,59 +47,90 @@ Segments are separated by `.`.
 
 | Segment | Navigates |
 |---|---|
-| `Name` | Named field of a struct |
-| `0`, `42` | Non-negative integer index into a slice or array |
+| `Name` | Named field of a struct, or the entry of a `map[string]T` whose key is `Name` |
+| `0`, `42` | Index into a slice or array; on a map, the string key spelled exactly the same way |
 | `-1`, `-2` | Negative index: `-1` = last element, `-2` = second-to-last, etc. |
 | `*` | All elements of a slice, array, or map (produces multiple results; use with `All`) |
-| `key` | Entry in a `map[string]T` whose key equals `key` |
-| `[Field!]` | Filter: keep only elements that have `Field` set |
-| `[Field!!]` | Filter: keep only elements that do NOT have `Field` set |
-| `[Field=pattern]` | Filter: keep only elements where `Field` is a string matching `pattern` |
-| `[Field!=pattern]`| Filter: keep only elements where `Field` is a string NOT matching `pattern` |
-| `[Field~pattern]` | Filter: keep only elements where `Field` is a slice/array/map containing a string matching `pattern` |
-| `[Field!~pattern]`| Filter: keep only elements where `Field` is a slice/array/map NOT containing a string matching `pattern` |
-| `[Field==value]`  | Filter: keep only elements where `Field` is a number equal to `value`, or a bool equal to `true`/`false` (also `<`, `>`, `<=`, `>=` for numbers) |
+| `[Field!]` | Filter: `Field` is present |
+| `[Field!!]` | Filter: `Field` is absent |
+| `[Field=pattern]` | Filter: `Field` is a string matching the glob `pattern` |
+| `[Field!=pattern]`| Filter: `Field` is a string NOT matching `pattern` |
+| `[Field~pattern]` | Filter: `Field` is a slice/array/map containing a string matching `pattern` |
+| `[Field!~pattern]`| Filter: `Field` is a slice/array/map NOT containing a string matching `pattern` |
+| `[Field==value]`  | Filter: `Field` is a number equal to `value`, or a bool equal to `true`/`false` (also `<`, `>`, `<=`, `>=` for numbers) |
+| `[A=x]\|[B=y]` | Filter: OR of the bracketed conditions (see [Combining filters](#combining-filters-and-and-or)) |
 | `..Name` | Recursive descent: find all nodes named `Name` at any depth |
 | `..[Filter]` | Wildcard recursive descent: traverse all depths, keep nodes matching `Filter` |
 | `A,B,C` | Field projection: returns an anonymous struct containing only the requested fields (see [Field projection](#field-projection)) |
 
 An empty path (`""`) resolves to the root value itself.
 
+Names may contain any character except whitespace and `. [ ] | * , " ! = ~ < >`, so map keys such as `user-id`, `a/b`, or `日本` work as bare segments.
+
 `InterfaceValue` nodes are unwrapped transparently, however deeply they nest (an `any` holding an `any`): you do not need to add extra segments to step through an interface wrapper. This applies during navigation, in filters and projections, to map keys (a `map[any]T` whose keys are strings navigates like `map[string]T`), and to returned values — results are the inner concrete values. A nil interface behaves as `NilValue`.
 
-`Get` returns the **first match of `All`** in document order, evaluated lazily: a fan-out segment (`*`, a filter, or `..`) tries later elements when the rest of the path fails on earlier ones.
+`Get` returns the **first match of `All`** in document order (depth-first, pre-order), evaluated lazily: a fan-out segment (`*`, a filter, or `..`) tries later elements when the rest of the path fails on earlier ones.
 
-## Filter syntax
+## Filters
 
-Filters appear inside `[…]` and narrow a slice, array, or map to only the elements that match.
+Filters appear inside `[…]`. A run of filters written back to back attaches to the segment before it, with no `.` in between.
+
+### Where a filter applies
+
+What a filter run tests depends on where it sits:
+
+- **Right after `*` or `..`**, it tests each node that fan-out produces and keeps the ones that pass: `Orders.*[Status=shipped]`.
+- **Anywhere else**, if the current node is a slice, array, or map, it keeps the elements (map values) that pass: `Orders[Status=shipped]`. Any other node — a struct, a scalar — is kept or dropped as a whole: `Order[Status=shipped]` yields `Order` itself when it passes.
+
+Either way each candidate is tested as a **record**: a struct by its field names, a `map[string]T` by its keys. Struct records and map records therefore filter the same way:
+
+```go
+// Orders is []Order or []map[string]any — same results either way
+query.All(root, "Orders[Status=active]")       // the active orders
+query.All(root, "Orders.*[Status=shipped]")    // the shipped orders
+```
+
+A map reached by navigation (or at the root) is always treated as a collection of its values, so `Orders[Status=active]` also works when `Orders` is a `map[string]Order` keyed by ID. The flip side is that a single map-shaped record cannot be tested as a whole the way a struct can: filter it from the collection that holds it (`Orders[Status=active]`, `Orders.*[Status=active]`).
+
+### Combining filters: AND and OR
+
+Filters written back to back are ANDed: `[a][b]` means exactly `[a && b]`, a single test on each candidate.
+
+`|` between bracketed filters ORs them. `|` binds tighter than writing filters back to back, so `[a][b]|[c]` means *a AND (b OR c)*, and `[a]|[b][c]` means *(a OR b) AND c*:
+
+```go
+query.All(root, "Orders[Status=shipped]|[Status=delivered]")        // shipped OR delivered
+query.All(root, "Orders[Region=us][Status=shipped]|[Status=delivered]") // us AND (shipped OR delivered)
+```
+
+There is no way to group an AND inside an OR; write two queries instead.
 
 ### Quoting patterns
 
-If a filter pattern contains any of the filter operator characters (`!`, `=`, `~`, `<`, `>`), you should enclose the pattern in double quotes `"` to ensure it is parsed correctly. Inner quotes can be escaped with `\"`.
+An unquoted pattern runs to the next `]`, so it may contain `.`, `*`, `|`, `!`, and spaces freely. Quote a pattern with `"` when it contains `]`, or when you want it to read unambiguously next to the operator characters (`!`, `=`, `~`, `<`, `>`). Inside quotes, `\"` is a quote, `\\` a backslash, and `\n`, `\t`, `\r` the usual control characters; any other backslash is passed to the glob, where it makes the next character literal.
 
 ```go
 query.All(root, `Orders[Formula="a<b"]`)           // pattern contains <
 query.All(root, `Orders[Status="done!"]`)          // pattern contains !
 query.All(root, `Orders[Name="say \"hi\""]`)       // escaped quotes
+query.All(root, `Orders[Note="x]y"]`)              // pattern contains ]
 ```
 
 ### Existence filter `[Field!]`
 
-Keeps elements where `Field` is present and was encoded on the wire. Because Go's `encoding/gob` omits zero-valued struct fields, a field that is present was necessarily non-zero when encoded.
+Keeps elements where `Field` is present and was encoded on the wire. Because Go's `encoding/gob` omits zero-valued struct fields, a field that is present was necessarily non-zero when encoded. `[Field!!]` keeps the elements where it is absent.
 
 ```go
 // Orders that have a Customer field set
 query.All(root, "Orders[Customer!]")
 
 // Line items from orders that have a discount set
-query.All(root, "Orders[Discount!].*.Items")
+query.All(root, "Orders[Discount!].Items")
 ```
 
-### Equality filter `[Field=pattern]`
+### Glob filter `[Field=pattern]`
 
-Keeps elements where `Field` is a string matching `pattern`. Only `string`-typed fields match; integer, bool, and other types are never matched by this filter.
-
-Pattern matching follows `path.Match` glob semantics:
+Keeps elements where `Field` is a string matching the glob `pattern`. Patterns are compiled when the path is parsed:
 
 | Pattern | Matches |
 |---|---|
@@ -110,18 +141,25 @@ Pattern matching follows `path.Match` glob semantics:
 | `*` | any string, **including empty string** |
 | `?*` | any **non-empty** string (one or more characters) |
 | `ERR_?` | `"ERR_"` followed by exactly one character |
+| `https://*` | `*` matches `/` too: any `https://` URL |
+| `"v[0-9]*"` | `v` followed by a digit, then anything (`[^0-9]` negates a class) |
+| `"\*"` | a literal `*`: `\` makes the next character literal |
+
+`?` matches one character (one rune, so `é` counts once). Inside a class, escape a literal `-` or `]` with `\`. A malformed pattern — an unclosed or empty class, a reversed range like `[z-a]`, a trailing `\` — is a **parse error**, not a pattern that silently never matches. Because an unquoted pattern ends at the first `]`, a pattern with a class must be quoted.
+
+Globs test strings only. A field holding a number, a bool, a `time.Time`, a UUID, or any other opaque value fails **both** `[Field=pattern]` and `[Field!=pattern]`, as does an absent field; compare numbers with `==` and friends instead.
 
 > **Tip:** To filter for fields that are present and non-empty, use `[Field=?*]` rather than `[Field=*]`. The `?` requires at least one character, so empty strings are excluded. This is especially useful for optional string fields that gob may encode as `""` when explicitly set to the zero value through an interface or pointer.
 
 ```go
 query.All(root, "Orders[Status=active]")           // exact match
 query.All(root, "Orders[Status=err*]")             // prefix match
-query.All(root, "Orders[Status=?*].*.Customer")    // non-empty status only
+query.All(root, "Orders[Status=?*].Customer")      // customers of orders with a non-empty status
 ```
 
 ### Contains filter `[Field~pattern]`
 
-Keeps elements where `Field` is a slice, array, or map that contains at least one string entry matching `pattern`. Only `StringValue` elements (and map keys) are checked; non-string entries are silently skipped.
+Keeps elements where `Field` is a slice, array, or map that contains at least one string entry matching `pattern`. Only string elements (and map keys) are checked; non-string entries are silently skipped. `[Field!~pattern]` keeps the elements whose collection contains no match; both forms fail when `Field` is absent or not a collection.
 
 | Pattern | Matches elements containing… |
 |---|---|
@@ -160,9 +198,15 @@ Keeps elements where `Field` is a number or bool matching `value`. The `==`, `<`
 | `[Enabled==true]` | `Enabled` is `true` |
 | `[Enabled==false]` | `Enabled` is `false` |
 
-Bool literals are case-insensitive: `true`, `True`, `TRUE` all match `BoolValue{true}`. Any other word (e.g. `banana`) is a **parse-time error** — `Parse` returns a `*ParseError` and `All`/`Get`/`MustGet` panic.
+Bool literals are case-insensitive: `true`, `True`, `TRUE` all match `BoolValue{true}`. Any other word (e.g. `banana`), or a bool after an ordering operator (`[Enabled<true]`), is a **parse-time error** — `Parse` returns a `*ParseError` and `All`/`Get`/`MustGet` panic.
 
-Integer comparisons are exact across the full `int64`/`uint64` range — including values near `MaxInt64`/`MaxUint64` and integer literals that overflow both ranges. Signed literals (`+5`, `-0`) compare numerically. Only `FloatValue` fields and float-syntax literals (containing `.` or an exponent) use floating-point comparison.
+How a literal compares depends on how it is written:
+
+- **Integer syntax** — an optional sign and decimal digits (`42`, `+5`, `-0`, `18446744073709551615`) — compares **exactly** against integer fields across the full `int64`/`uint64` range, including literals beyond both ranges (every integer field is below `99999999999999999999`).
+- **Anything else** `strconv.ParseFloat` accepts — decimals, exponents, hex floats, `Inf` (`1.5`, `1e3`, `0x1p4`, `-Inf`) — is rounded to `float64` once, then compared exactly against integer fields (the integer is never rounded). A literal beyond the `float64` range saturates to `±Inf`, so `[N<1e400]` matches every finite number.
+- **`NaN`** never compares true, under every operator.
+
+`FloatValue` fields compare as `float64`; a `NaN` field never matches.
 
 ```go
 query.All(root, "Items[Count==5]")
@@ -179,19 +223,19 @@ The `..Name` and `..[Filter]` operators descend into the full subtree of the cur
 
 ### Named descent `..Name`
 
-`..Name` visits every node in the subtree (depth-first, pre-order) and collects the ones named `Name`. The current node itself is also considered.
+`..Name` visits every node in the subtree (depth-first, pre-order) and collects the values of fields — and string map keys — named `Name`. The current node itself is also considered.
 
 ```go
 // Find every Price field anywhere in a deep catalog struct
 prices := query.All(root, "..Price")
 
-// Chained descent: all Name fields within all Orders fields at any depth
+// Descend, then keep navigating: all Name fields within all Orders fields at any depth
 names := query.All(root, "..Orders.*.Name")
 ```
 
-`Get` returns the shallowest (first) match in depth-first pre-order. `All` returns every match.
+`Get` returns the first match in depth-first pre-order; `All` returns every match.
 
-Multiple descents compose: `..A..B` finds all `B` fields anywhere within all `A` fields found anywhere in the tree.
+A projection cannot follow a descent directly (`..SKU,Price` is a parse error, since it would be ambiguous); select the records first, e.g. `..[SKU!].SKU,Price`.
 
 ### Wildcard descent `..[Filter]`
 
@@ -206,13 +250,18 @@ active := query.All(root, "Resources.*..[Status=active]")
 tagged := query.All(root, "Resources.*..[Tags~devops][Status=active]")
 ```
 
-> **Note:** `Get` returns the shallowest match; `All` returns all matches in depth-first pre-order.
+### Chained descents
 
-> **Note:** Multiple descents compose. `..A..B` finds all `B` fields anywhere within all `A` fields anywhere in the tree.
+Multiple descents compose: `..A..B` finds all `B` fields anywhere within all `A` fields anywhere in the tree. Each node is yielded **at most once**, even when it lies inside several matching `A`s (an `A` nested in an `A`), and the work stays linear in the size of the tree.
+
+```go
+// Every Name inside any Orders field, at any depth, each once
+names := query.All(root, "..Orders..Name")
+```
 
 ## Field projection
 
-You can extract multiple fields from a struct or map simultaneously using a comma-separated projection. The result is a synthetic, anonymous `StructValue` containing exactly the requested fields.
+You can extract multiple fields from a struct or map simultaneously using a comma-separated projection. The result is a synthetic, anonymous `StructValue` (its `TypeName` is `query.ProjectionTypeName`) containing exactly the requested fields, in the order you name them. Whitespace around the commas is ignored.
 
 If a requested field does not exist in the source node, it is included in the output with a `NilValue`. This ensures that projected collections have a perfectly uniform shape, which is helpful when piping to tabular formatters like CSV.
 
@@ -226,7 +275,7 @@ query.Get(root, "Orders.0.Customer.Name,Email")
 
 ### Nested fields in projections
 
-Use `/` as a path separator *within* a projection field to reach a nested struct. The column name in the output is the last component after the final `/`.
+Use `/` as a path separator *within* a projection field to reach a nested struct. The column name in the output is the last component after the final `/`. Interface wrappers are unwrapped at every step, so `Meta/Owner` works when `Meta` is an `any` field.
 
 ```go
 // Items have a nested Address struct — pull Zip alongside flat fields
@@ -240,47 +289,59 @@ query.All(root, "Items.*.ID,Shipping/Address/Zip")
 
 `/` is only meaningful inside a projection segment (i.e. when a comma is also present). A bare token like `Address/Zip` with no comma is treated as a literal field name, not a nested path — use `Address.Zip` for regular single-value navigation.
 
-Two projection fields that resolve to the same leaf name are a **parse-time error**:
+Two projection fields that resolve to the same column name are a **parse-time error**:
 
 ```go
-query.All(root, "Billing/Zip,Shipping/Zip")  // error: duplicate column "Zip"
+query.All(root, "Billing/Zip,Shipping/Zip")
+// panics: ... duplicate projection column "Zip": "Billing/Zip" and "Shipping/Zip" both end in it
 ```
 
 ## Map key navigation
 
 Map navigation matches path segments (and filter field names) against map keys that are `StringValue` — maps declared as `map[string]T`, and interface-keyed maps (`map[any]T`) for their entries whose keys hold strings (interface wrappers around keys are unwrapped transparently). Maps with non-string keys (`map[int]T`, `map[uint64]T`, etc.) cannot be navigated by path: entries with non-string keys are silently skipped.
 
-Numeric-looking map keys (for `map[string]T` with `"42"` as a key) ARE navigable — integer-looking segments fall back to string key lookup when the node is a map.
+Numeric-looking map keys ARE navigable: an integer segment on a map looks up the string key spelled **exactly** as written, so leading zeros and signs matter.
 
 ```go
 // map[string]Address — works
 query.Get(root, "AddressBook.home.Street")
 
-// map[string]T where keys are "42", "100" — also works
+// map[string]T where keys are "42", "02134", "-1" — also works
 query.Get(root, "AddressBook.42.Street")
+query.Get(root, "ByZip.02134")   // the key "02134", not "2134"
+query.Get(root, "Offsets.-1")    // the key "-1", not the last entry
 
-// map[int]Order — index 0 is NOT navigable; use All + filter on a string field instead
+// map[int]Order — index 0 is NOT navigable; use * and a filter on a field instead
+query.All(root, "OrdersByID.*[Status=active]")
 ```
 
 ## API reference
 
 ### One-off (string) functions
 
-These accept a path expression as a plain string and panic if the expression is syntactically invalid. Use them in scripts, tests, and one-shot exploration where the path is a literal.
+These accept a path expression as a plain string. Use them in scripts, tests, and one-shot exploration where the path is a literal.
 
 ```go
 func Get(root gobspect.Value, expr string) (gobspect.Value, bool)
-func MustGet(root gobspect.Value, expr string) gobspect.Value
 func All(root gobspect.Value, expr string) []gobspect.Value
 func AllSeq(root gobspect.Value, expr string) iter.Seq[gobspect.Value]
 func Keys(root gobspect.Value, expr string) ([]string, bool)
+func MustGet(root gobspect.Value, expr string) gobspect.Value
+func MustAll(root gobspect.Value, expr string) []gobspect.Value
 ```
 
-`Get` returns the first match of `All` in document order, or `(nil, false)` when the path matches nothing. `MustGet` panics with a message identifying the full expression and the failing segment. `All` returns `nil` (not an empty slice) when nothing matches. `AllSeq` is the lazy iterator variant — use it for early-break or streaming scenarios.
+**Panics.** All six panic if `expr` is syntactically invalid, following the `regexp.MustCompile` convention: a path written as a constant in your code is a programming error if it doesn't parse. `MustGet` and `MustAll` additionally panic when the path matches nothing; they are meant for tests and scripts where the data shape is known. Use `Parse` and the path-typed functions below for error-based handling.
+
+`Get` returns the first match of `All` in document order, or `(nil, false)` when the path matches nothing. `All` returns `nil` (not an empty slice) when nothing matches. `AllSeq` is the lazy iterator variant — use it for early-break or streaming scenarios. `MustGet` and `MustAll` panic with a message naming the full expression and the furthest segment any branch of the evaluation reached — the one that stopped it:
+
+```go
+query.MustGet(root, "Orders.*.Discount.Code")
+// panics: query.MustGet: path "Orders.*.Discount.Code" did not resolve at segment "Code"
+```
 
 ### Pre-compiled path functions
 
-Use these when evaluating the same path against many roots, or when you need to handle syntax errors explicitly.
+Use these when evaluating the same path against many roots, or when you need to handle syntax errors explicitly. None of them panics.
 
 ```go
 func Parse(expr string) (Path, error)
@@ -300,6 +361,15 @@ for _, root := range roots {
     // ...
 }
 ```
+
+A syntax error is a `*query.ParseError` carrying the expression, the byte offset of the problem, and a message:
+
+```go
+_, err := query.Parse("Orders[Status")
+// err.Error() == `at position 6 in "Orders[Status": unclosed '['`
+```
+
+`Path.String()` returns the canonical form of a path, which parses back to the same path.
 
 `AllPathSeq` returns a lazy iterator; use it when you may break early or want to stream results without accumulating a slice:
 
@@ -342,13 +412,26 @@ func SchemaAt(schema *gobspect.Schema, rootTypeExpr string, p Path) (string, err
 
 ```go
 schema, _ := ins.Stream(r).Schema()
-p, _ := query.Parse("..Price")
+p, _ := query.Parse("Items.*.Price")
 t, err := query.SchemaAt(schema, "Order", p)
 // t == "float"
 ```
 
-When a path contains a recursive-descent segment (`..`), `SchemaAt` widens its search to every type reachable from the current candidates and reports the **union** of distinct result types as a pipe-joined string (`"int|string"`) in sorted order. For `map[string]T` fields, the value type `T` is also a candidate because any runtime string key could match the descent name.
+It works on schemas read from real streams, where gob names composite types the way `reflect` prints them (`[]main.LineItem`, `map[string]*main.Node`) but declares structs under their bare name (`LineItem`): pointers are dropped, since gob flattens them, and a package-qualified name falls back to the bare one.
 
-Filters directly following a wildcard descend (`..[Status=active]`) are treated as per-node predicates, matching the runtime: the result is the union of reachable types that could satisfy the filter — named struct types declaring the field, plus string-keyed map types. `[Field!!]` keeps every reachable type, since any node lacking the field passes.
+The result follows the runtime:
 
-A filter on a non-collection type (e.g. `[ID!]` on a struct root) is likewise a type-preserving predicate: the type expression is unchanged when the filter could match, and an error is returned when it cannot.
+- A field step on a map needs string (or interface) keys, and so does an index, since an index on a map looks up a string key. `map[int]T` is not navigable by path, and `SchemaAt` reports an error for it.
+- A step into an `interface{}` value yields `"interface{}"`: the concrete type is known only per value.
+- A filter right after `*` or `..` keeps the type of the nodes it tests; a filter elsewhere yields the element type of a collection, or keeps the type of any other node. Either way `SchemaAt` reports an error when no value of the type could pass the filter (the type lacks the field).
+
+When a path contains a recursive-descent segment (`..`), `SchemaAt` widens its search to every type reachable from the current candidates and reports the **union** of distinct result types as a pipe-joined string (`"int|string"`) in sorted order. For `map[string]T` fields, the value type `T` is also a candidate because any runtime string key could match the descent name, and an `interface{}` could hold anything:
+
+```go
+// Order{Items []LineItem; ByKey map[string]LineItem}, LineItem{SKU string; Price float64}
+p, _ = query.Parse("..Price")
+t, _ = query.SchemaAt(schema, "Order", p)
+// t == "LineItem|float": a ByKey entry keyed "Price" holds a LineItem
+```
+
+Filters directly following a wildcard descend (`..[Status=active]`) are per-node predicates, matching the runtime: the result is the union of reachable types that could satisfy the filter — named struct types declaring the field, plus string-keyed map types and interfaces. `[Field!!]` keeps every reachable type, since any node lacking the field passes.

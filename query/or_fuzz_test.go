@@ -4,6 +4,7 @@ package query
 import (
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/codepuke/gobspect"
@@ -22,6 +23,9 @@ func FuzzORGroups(f *testing.F) {
 		"Items.*[Status=active]|[Status=pending]",
 		"[a!]|[b!!]",
 		"[a==1]|[a>=2]",
+		"[a==NaN]|[b!]",
+		"[a<0x1p4]|[a>NaN][c!]",
+		"*[a=1]|[b=2][c!]",
 	}
 	for _, s := range seeds {
 		f.Add(s)
@@ -33,10 +37,11 @@ func FuzzORGroups(f *testing.F) {
 			return
 		}
 
-		// Invariant 5: parent-field zeroing.
-		assertORGroupInvariant(t, p)
+		// Invariant 5: predicate trees are in the shape the grammar allows.
+		assertPredicateShape(t, p)
 
-		// Invariant 1: round-trip stability.
+		// Invariant 1: round-trip stability. The AST holds no NaN (a NaN
+		// literal is its own kind), so DeepEqual is a sound comparison.
 		s1 := p.String()
 		p2, err := Parse(s1)
 		if err != nil {
@@ -70,22 +75,79 @@ func seedFor(expr string) uint64 {
 	return h
 }
 
-func assertORGroupInvariant(t *testing.T, p Path) {
+// predicatesOf returns the predicate trees of every segment that has one.
+func predicatesOf(p Path) []predicate {
+	var out []predicate
 	for _, s := range p.segs {
-		if len(s.orAlts) > 0 {
-			if s.name != "" || s.filterOp != 0 || s.filterPattern != "" ||
-				s.filterNumVal != 0 || s.filterNumOK ||
-				s.filterIntVal != 0 || s.filterIntOK ||
-				s.filterUintVal != 0 || s.filterUintOK ||
-				s.filterBoolVal || s.filterBoolOK {
-				t.Errorf("OR parent fields not zeroed: %+v", s)
+		switch s := s.(type) {
+		case filterSeg:
+			out = append(out, s.pred)
+		case wildcardSeg:
+			if s.pred != nil {
+				out = append(out, s.pred)
+			}
+		case descentSeg:
+			if s.pred != nil {
+				out = append(out, s.pred)
+			}
+		}
+	}
+	return out
+}
+
+// orGroups returns every orPred within pred.
+func orGroups(pred predicate) []orPred {
+	switch p := pred.(type) {
+	case orPred:
+		return []orPred{p}
+	case andPred:
+		var out []orPred
+		for _, q := range p {
+			out = append(out, orGroups(q)...)
+		}
+		return out
+	}
+	return nil
+}
+
+func isAtom(pred predicate) bool {
+	switch pred.(type) {
+	case andPred, orPred:
+		return false
+	}
+	return true
+}
+
+// assertPredicateShape checks the grammar's grouping: an AND has 2+ operands,
+// each an atom or an OR group; an OR has 2+ alternatives, each an atom.
+func assertPredicateShape(t *testing.T, p Path) {
+	t.Helper()
+	for _, pred := range predicatesOf(p) {
+		if and, ok := pred.(andPred); ok {
+			if len(and) < 2 {
+				t.Errorf("AND with %d operands: %#v", len(and), and)
+			}
+			for _, q := range and {
+				if _, nested := q.(andPred); nested {
+					t.Errorf("nested AND: %#v", and)
+				}
+			}
+		}
+		for _, or := range orGroups(pred) {
+			if len(or) < 2 {
+				t.Errorf("OR with %d alternatives: %#v", len(or), or)
+			}
+			for _, alt := range or {
+				if !isAtom(alt) {
+					t.Errorf("OR alternative is not an atom: %#v", or)
+				}
 			}
 		}
 	}
 }
 
 func exerciseMatching(t *testing.T, p Path, rng *rand.Rand) {
-	// Fixed test fixture covering various types.
+	t.Helper()
 	fixture := makeStruct("Fixture",
 		makeField("a", makeInt(1)),
 		makeField("b", makeInt(2)),
@@ -96,9 +158,7 @@ func exerciseMatching(t *testing.T, p Path, rng *rand.Rand) {
 		makeField("Enabled", makeBool(true)),
 		makeField("Tags", makeSlice(makeString("devops"), makeString("cloud"))),
 	)
-
-	// Also generate some random values to test against.
-	randomValues := []gobspect.Value{
+	values := []gobspect.Value{
 		fixture,
 		makeStruct("Empty"),
 		makeMap(entry(makeString("a"), makeInt(1))),
@@ -106,58 +166,37 @@ func exerciseMatching(t *testing.T, p Path, rng *rand.Rand) {
 		makeString("hello"),
 	}
 
-	for _, v := range randomValues {
-		v = gobspect.Unwrap(v)
-		for _, seg := range p.segs {
-			if seg.kind != segFilter || len(seg.orAlts) == 0 {
-				continue
-			}
-
-			// Invariant 2: Match equivalence under de-sugaring.
-			resGroup := matchesFilter(v, seg)
-
-			anyMatch := false
-			for _, alt := range seg.orAlts {
-				if matchesFilter(v, alt) {
-					anyMatch = true
-					break
-				}
-			}
-			if resGroup != anyMatch {
-				t.Errorf("Match non-equivalence: v=%+v seg=%+v got=%v want=%v", v, seg, resGroup, anyMatch)
-			}
-
-			// Invariant 3: Commutativity.
-			alts := make([]segment, len(seg.orAlts))
-			copy(alts, seg.orAlts)
-			rng.Shuffle(len(alts), func(i, j int) { alts[i], alts[j] = alts[j], alts[i] })
-
-			shuffledSeg := seg
-			shuffledSeg.orAlts = alts
-			resShuffled := matchesFilter(v, shuffledSeg)
-			if resShuffled != resGroup {
-				t.Errorf("Commutativity failure: v=%+v original=%+v shuffled=%+v", v, seg, shuffledSeg)
-			}
-
-			// Associativity (partial check): Nest them.
-			if len(seg.orAlts) >= 3 {
-				// (A|B)|C
-				nestedSeg := seg
-				nestedSeg.orAlts = []segment{
-					{
-						kind:   segFilter,
-						orAlts: []segment{seg.orAlts[0], seg.orAlts[1]},
-					},
-					seg.orAlts[2],
-				}
-				// Append any remaining
-				if len(seg.orAlts) > 3 {
-					nestedSeg.orAlts = append(nestedSeg.orAlts, seg.orAlts[3:]...)
+	for _, v := range values {
+		for _, pred := range predicatesOf(p) {
+			for _, or := range orGroups(pred) {
+				// Invariant 2: an OR holds iff some alternative holds.
+				got := or.match(v)
+				want := slices.ContainsFunc(or, func(alt predicate) bool { return alt.match(v) })
+				if got != want {
+					t.Errorf("OR non-equivalence: v=%+v or=%#v got=%v want=%v", v, or, got, want)
 				}
 
-				resNested := matchesFilter(v, nestedSeg)
-				if resNested != resGroup {
-					t.Errorf("Associativity failure: v=%+v original=%+v nested=%+v", v, seg, nestedSeg)
+				// Invariant 3: commutativity.
+				shuffled := slices.Clone(or)
+				rng.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
+				if shuffled.match(v) != got {
+					t.Errorf("commutativity failure: v=%+v or=%#v shuffled=%#v", v, or, shuffled)
+				}
+
+				// Invariant 4: associativity, (A|B)|C == A|B|C.
+				if len(or) >= 3 {
+					nested := append(orPred{orPred{or[0], or[1]}}, or[2:]...)
+					if nested.match(v) != got {
+						t.Errorf("associativity failure: v=%+v or=%#v", v, or)
+					}
+				}
+			}
+
+			// An AND holds iff every operand holds.
+			if and, ok := pred.(andPred); ok {
+				want := !slices.ContainsFunc(and, func(q predicate) bool { return !q.match(v) })
+				if and.match(v) != want {
+					t.Errorf("AND non-equivalence: v=%+v and=%#v", v, and)
 				}
 			}
 		}

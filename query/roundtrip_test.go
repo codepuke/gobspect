@@ -3,6 +3,9 @@ package query
 import (
 	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestRoundTripCorpus is a property-style test that verifies every path
@@ -97,6 +100,19 @@ func TestRoundTripCorpus(t *testing.T) {
 		{"unicode field name", "Ünïcödé"},
 		{"unicode pattern", "[Name=日本語]"},
 
+		// --- Literals that are not plain integers ---
+		{"NaN literal", "[N==NaN]"},
+		{"hex float literal", "[N<0x1p4]"},
+		{"overflowing float literal", "[N<1e400]"},
+		{"long integer literal", "[N<123456789012345678901234567890]"},
+
+		// --- Parser edge cases from the sweep ---
+		{"quoted pattern with !]", `[Note="x!]y"]`},
+		{"quoted pattern with !!]", `[Note="a!!]"]`},
+		{"index with leading zero", "Zips.02134"},
+		{"negative zero index", "Items.-0"},
+		{"filters after wildcard", "Orders.*[Status=shipped][Region=us]"},
+
 		// --- Complex composed ---
 		{"complex descent", "..Resources[Tags~prod][Status=active].Name"},
 		{"wildcard + filter + field", "*[Status=active].Name"},
@@ -132,86 +148,30 @@ func TestRoundTripCorpus(t *testing.T) {
 	}
 }
 
-// TestRoundTripDirectConstruction verifies that Path values built by direct
-// segment construction (not via Parse) also round-trip through String() → Parse.
-// This catches issues where String() emits forms the parser can't handle.
+// TestRoundTripDirectConstruction verifies that Paths built directly (not via
+// Parse) round-trip through String() → Parse, which catches String() emitting
+// forms the parser cannot read back.
 func TestRoundTripDirectConstruction(t *testing.T) {
+	glob := func(field, pattern string) predicate { return globPred{field: field, g: mustGlob(pattern)} }
 	tests := []struct {
 		name string
 		segs []segment
 	}{
-		{
-			name: "pattern with literal newline",
-			segs: []segment{
-				{kind: segFilter, name: "Notes", filterOp: filterOpGlob, filterPattern: "line1\nline2"},
-			},
-		},
-		{
-			name: "pattern with literal tab",
-			segs: []segment{
-				{kind: segFilter, name: "Notes", filterOp: filterOpGlob, filterPattern: "col1\tcol2"},
-			},
-		},
-		{
-			name: "pattern with literal carriage return",
-			segs: []segment{
-				{kind: segFilter, name: "Notes", filterOp: filterOpGlob, filterPattern: "a\rb"},
-			},
-		},
-		{
-			name: "pattern with pipe char",
-			segs: []segment{
-				{kind: segFilter, name: "Tag", filterOp: filterOpGlob, filterPattern: "a|b"},
-			},
-		},
-		{
-			name: "OR group with bracket in pattern",
-			segs: []segment{
-				{kind: segFilter, orAlts: []segment{
-					{kind: segFilter, name: "A", filterOp: filterOpGlob, filterPattern: "x]y"},
-					{kind: segFilter, name: "B", filterOp: filterOpExist},
-				}},
-			},
-		},
-		{
-			name: "OR group with pipe in pattern",
-			segs: []segment{
-				{kind: segFilter, orAlts: []segment{
-					{kind: segFilter, name: "A", filterOp: filterOpGlob, filterPattern: "x|y"},
-					{kind: segFilter, name: "B", filterOp: filterOpExist},
-				}},
-			},
-		},
-		{
-			name: "pattern with only backslash",
-			segs: []segment{
-				{kind: segFilter, name: "F", filterOp: filterOpGlob, filterPattern: `\`},
-			},
-		},
-		{
-			name: "pattern with only double quote",
-			segs: []segment{
-				{kind: segFilter, name: "F", filterOp: filterOpGlob, filterPattern: `"`},
-			},
-		},
-		{
-			name: "pattern with only bracket",
-			segs: []segment{
-				{kind: segFilter, name: "F", filterOp: filterOpGlob, filterPattern: "]"},
-			},
-		},
-		{
-			name: "empty pattern glob",
-			segs: []segment{
-				{kind: segFilter, name: "F", filterOp: filterOpGlob, filterPattern: ""},
-			},
-		},
-		{
-			name: "pattern with all special chars",
-			segs: []segment{
-				{kind: segFilter, name: "F", filterOp: filterOpGlob, filterPattern: "a\"b\\c]d\ne|f"},
-			},
-		},
+		{"pattern with literal newline", []segment{filterSeg{pred: glob("Notes", "line1\nline2")}}},
+		{"pattern with literal tab", []segment{filterSeg{pred: glob("Notes", "col1\tcol2")}}},
+		{"pattern with literal carriage return", []segment{filterSeg{pred: glob("Notes", "a\rb")}}},
+		{"pattern with pipe char", []segment{filterSeg{pred: glob("Tag", "a|b")}}},
+		{"OR group with bracket in pattern", []segment{filterSeg{pred: orPred{glob("A", `x\]y`), existsPred{field: "B"}}}}},
+		{"OR group with pipe in pattern", []segment{filterSeg{pred: orPred{glob("A", "x|y"), existsPred{field: "B"}}}}},
+		{"pattern of an escaped backslash", []segment{filterSeg{pred: glob("F", `\\`)}}},
+		{"pattern with only double quote", []segment{filterSeg{pred: glob("F", `"`)}}},
+		{"pattern of an escaped bracket", []segment{filterSeg{pred: glob("F", `\]`)}}},
+		{"empty pattern glob", []segment{filterSeg{pred: glob("F", "")}}},
+		{"pattern with all special chars", []segment{filterSeg{pred: glob("F", "a\"b\\\\c\\]d\ne|f")}}},
+		{"wildcard with AND of OR", []segment{wildcardSeg{pred: andPred{existsPred{field: "A"}, orPred{glob("B", "x"), existsPred{field: "C", negate: true}}}}}},
+		{"descent predicate", []segment{descentSeg{pred: cmpPred{field: "N", op: cmpLTE, lit: mustLit("NaN", cmpLTE)}}}},
+		{"index with leading zero", []segment{fieldSeg{name: "Zips"}, indexSeg{index: 2134, raw: "02134"}}},
+		{"nested projection", []segment{projectSeg{cols: []projCol{{path: []string{"SKU"}}, {path: []string{"Address", "Zip"}}}}}},
 	}
 
 	for _, tc := range tests {
@@ -220,56 +180,9 @@ func TestRoundTripDirectConstruction(t *testing.T) {
 			s1 := p1.String()
 
 			p2, err := Parse(s1)
-			if err != nil {
-				t.Fatalf("Parse(String()) = Parse(%q) failed: %v", s1, err)
-			}
-
-			// Compare only the structurally significant fields (ignore numeric
-			// caching fields which are populated lazily by Parse).
-			if !segmentsEqualStructural(p1.segs, p2.segs) {
-				t.Errorf("segments not equal after round-trip\n  String()=%q\n  p1.segs=%+v\n  p2.segs=%+v",
-					s1, p1.segs, p2.segs)
-			}
-
-			s2 := p2.String()
-			if s1 != s2 {
-				t.Errorf("String() not stable\n  first =%q\n  second=%q",
-					s1, s2)
-			}
+			require.NoError(t, err, "Parse(String()) = Parse(%q)", s1)
+			assert.Equal(t, p1.segs, p2.segs, "String() = %q", s1)
+			assert.Equal(t, s1, p2.String(), "String() not stable")
 		})
 	}
-}
-
-// segmentsEqualStructural compares segments by their structural fields,
-// ignoring computed/cached numeric fields (filterNumVal, filterIntVal, etc.)
-// that are populated by Parse but not by direct construction.
-func segmentsEqualStructural(a, b []segment) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !segEqualStructural(a[i], b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func segEqualStructural(a, b segment) bool {
-	if a.kind != b.kind || a.name != b.name || a.index != b.index ||
-		a.filterOp != b.filterOp || a.filterPattern != b.filterPattern {
-		return false
-	}
-	if !reflect.DeepEqual(a.projectFields, b.projectFields) {
-		return false
-	}
-	if len(a.orAlts) != len(b.orAlts) {
-		return false
-	}
-	for i := range a.orAlts {
-		if !segEqualStructural(a.orAlts[i], b.orAlts[i]) {
-			return false
-		}
-	}
-	return true
 }

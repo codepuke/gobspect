@@ -634,10 +634,10 @@ func TestWildcardDescentDeepTree(t *testing.T) {
 	assert.Equal(t, makeInt(3), MustGet(got[1], "Level"), "depth-3 match second")
 }
 
-// — descendAll edge case tests ————————————————————————————————————————————————
+// — descent edge case tests ————————————————————————————————————————————————
 
 // TestDescendAll_EmptyStruct verifies that ..Name on an empty struct produces
-// no results (descendAll returns nil for a StructValue with no Fields).
+// no results .
 func TestDescendAll_EmptyStruct(t *testing.T) {
 	root := makeStruct("Empty")
 	got := All(root, "..Name")
@@ -645,7 +645,7 @@ func TestDescendAll_EmptyStruct(t *testing.T) {
 }
 
 // TestDescendAll_EmptySlice verifies that ..Name on an empty slice produces
-// no results (descendAll returns nil for a SliceValue with no Elems).
+// no results .
 func TestDescendAll_EmptySlice(t *testing.T) {
 	root := makeSlice()
 	got := All(root, "..Name")
@@ -653,7 +653,7 @@ func TestDescendAll_EmptySlice(t *testing.T) {
 }
 
 // TestDescendAll_EmptyArray verifies that ..Name on an empty array produces
-// no results (descendAll returns nil for an ArrayValue with no Elems).
+// no results .
 func TestDescendAll_EmptyArray(t *testing.T) {
 	root := makeArray()
 	got := All(root, "..Name")
@@ -661,15 +661,14 @@ func TestDescendAll_EmptyArray(t *testing.T) {
 }
 
 // TestDescendAll_EmptyMap verifies that ..Name on an empty map produces no
-// results (descendAll returns nil for a MapValue with no Entries).
+// results .
 func TestDescendAll_EmptyMap(t *testing.T) {
 	root := makeMap()
 	got := All(root, "..Name")
 	assert.Nil(t, got)
 }
 
-// TestAllWalkStepIndexFails verifies allWalk returns nil when a segIndex segment
-// is out of bounds (the `!ok` branch in allWalk's segIndex case).
+// TestAllWalkStepIndexFails verifies an out-of-bounds index matches nothing.
 func TestAllWalkStepIndexFails(t *testing.T) {
 	// A path with index 99 on a 1-element array.
 	arr := makeArray(makeInt(1))
@@ -677,7 +676,7 @@ func TestAllWalkStepIndexFails(t *testing.T) {
 	assert.Nil(t, got)
 }
 
-// TestAllWalkNilInterfaceInner verifies allWalk returns nil when it encounters
+// TestAllWalkNilInterfaceInner verifies All returns nil when it encounters
 // an InterfaceValue whose inner Value is nil, rather than panicking.
 func TestAllWalkNilInterfaceInner(t *testing.T) {
 	// An InterfaceValue wrapping nil unwraps to NilValue, which has no fields.
@@ -687,40 +686,11 @@ func TestAllWalkNilInterfaceInner(t *testing.T) {
 	assert.Nil(t, got)
 }
 
-// TestAllWalkDefaultSegmentKind verifies the default case in allWalk (unknown
-// segment kind) returns nil without panicking.
-func TestAllWalkDefaultSegmentKind(t *testing.T) {
-	root := makeString("x")
-	p := Path{segs: []segment{{kind: segKind(999)}}}
-	got := AllPath(root, p)
-	assert.Nil(t, got)
-}
-
-// TestApplyFiltersToNodeEmptySegs verifies applyFiltersToNode falls back to
-// allWalk when segs is empty (first branch: len(segs)==0).
-func TestApplyFiltersToNodeEmptySegs(t *testing.T) {
-	// No expression reaches this branch — it needs ".." with an empty remainder,
-	// which the parser rejects — so call the unexported function directly.
-	result := applyFiltersToNode(makeString("x"), nil)
-	assert.Equal(t, []gobspect.Value{makeString("x")}, result)
-}
-
-// TestApplyFiltersToNodeNonFilterFirstSeg verifies applyFiltersToNode falls back
-// to allWalk when segs[0].kind != segFilter.
-func TestApplyFiltersToNodeNonFilterFirstSeg(t *testing.T) {
-	// segs starts with a segField, not a segFilter.
-	segs := []segment{{kind: segField, name: "Name"}}
-	root := makeStruct("Item", makeField("Name", makeString("hello")))
-	result := applyFiltersToNode(root, segs)
-	assert.Equal(t, []gobspect.Value{makeString("hello")}, result)
-}
-
-// TestDescendAllNilInterfaceInner verifies descendAll returns nil when passed an
-// InterfaceValue whose inner Value is nil.
-func TestDescendAllNilInterfaceInner(t *testing.T) {
+// TestDescendNilInterfaceInner verifies a descent through an InterfaceValue
+// whose inner Value is nil finds nothing below it.
+func TestDescendNilInterfaceInner(t *testing.T) {
 	nilWrapped := gobspect.InterfaceValue{TypeName: "T", Value: nil}
-	result := descendAll(nilWrapped)
-	assert.Nil(t, result)
+	assert.Nil(t, All(makeStruct("R", makeField("X", nilWrapped)), "X..Name"))
 }
 
 // TestDescendAll_NonEmptyArray verifies that descendAll on an ArrayValue with
@@ -737,11 +707,10 @@ func TestDescendAll_NonEmptyArray(t *testing.T) {
 	assert.Equal(t, makeString("bob"), got[1])
 }
 
-// TestApplyFiltersToNodeNonFilterFallback exercises the applyFiltersToNode
-// fallback through a real expression: "..[Status=active].Name" consumes the
-// leading filter, then hands the non-filter "Name" remainder to allWalk. The
-// two matches sit at different depths so the fallback is reached more than once.
-func TestApplyFiltersToNodeNonFilterFallback(t *testing.T) {
+// TestWildcardDescentThenField verifies "..[Status=active].Name": the
+// descent's filter selects nodes at two depths, and the rest of the path is
+// applied to each.
+func TestWildcardDescentThenField(t *testing.T) {
 	match1 := makeStruct("Item",
 		makeField("Status", makeString("active")),
 		makeField("Name", makeString("one")),

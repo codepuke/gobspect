@@ -18,12 +18,17 @@
 // Segments are separated by dots. Supported segment forms:
 //
 //   - Named field (e.g. "Name") — navigates a struct field or a map[string]T entry
-//   - Non-negative integer (e.g. "0", "42") — indexes into a slice or array
+//   - Integer (e.g. "0", "42") — indexes into a slice or array; on a map it
+//     looks up the string key spelled exactly the same way ("02134", "-1")
 //   - Negative integer (e.g. "-1") — counts from the end; -1 is the last element
 //   - Wildcard "*" — expands to all elements of a slice, array, or map
-//   - Existence filter "[Field!]" — keeps elements that have Field present
-//   - Glob filter "[Field=pattern]" — keeps elements where Field is a string matching pattern
-//   - Contains filter "[Field~pattern]" — keeps elements where Field is a slice/array/map containing a string matching pattern
+//   - Existence filter "[Field!]" / absence filter "[Field!!]"
+//   - Glob filter "[Field=pattern]" / "[Field!=pattern]" — Field is a string that
+//     matches (does not match) pattern
+//   - Contains filter "[Field~pattern]" / "[Field!~pattern]" — Field is a slice,
+//     array, or map that contains (does not contain) a string matching pattern
+//   - Comparison filter "[Field==value]", "<", ">", "<=", ">=" — numbers, and
+//     bools with "=="
 //   - Recursive descent "..Name" — finds all nodes named Name at any depth
 //   - Wildcard recursive descent "..[Filter]" — traverses all depths, keeping nodes matching Filter
 //   - Field projection "A,B" — returns an anonymous struct with only the selected
@@ -39,17 +44,35 @@
 // strings), and in returned values. A nil interface behaves as NilValue.
 // Out-of-bounds indices return (nil, false) rather than panicking.
 //
-// # One-off functions
+// # Filters
 //
-// [Get], [All], [AllSeq], [Keys], [MustGet], and [MustAll] accept a path
-// expression as a plain string and panic if the expression is syntactically
-// invalid. This is intentional: these functions are designed for call sites
-// where the path is a compile-time constant and a bad expression is a
-// programming error.
+// A filter run is one or more bracket groups written back to back. Adjacent
+// groups AND together, and "|" between groups ORs them, binding tighter than
+// adjacency: "[a][b]|[c]" means a AND (b OR c).
 //
-// [Get] returns the first match of [All] in document order, evaluated
-// lazily — a fan-out segment (*, a filter, or ..) tries later elements when
-// the rest of the path fails on earlier ones.
+// Where the run sits decides what it tests:
+//
+//   - Right after "*" or "..", it tests each node that fan-out produces and
+//     keeps the ones that pass: "Orders.*[Status=shipped]".
+//   - Anywhere else, if the current node is a slice, array, or map, it keeps
+//     the elements (map values) that pass: "Orders[Status=shipped]". Any other
+//     node is kept or dropped as a whole: "Order[Status=shipped]".
+//
+// Either way each candidate is tested as a record, so struct records and
+// map[string]T records behave the same, and "[a][b]" is exactly "[a && b]".
+//
+// # Panicking helpers
+//
+// [Get], [All], [AllSeq], and [Keys] accept a path expression as a plain string
+// and panic if the expression is syntactically invalid, following the
+// [regexp.MustCompile] convention: the path is meant to be a constant in the
+// caller's code, so a bad one is a programming error. [MustGet] and [MustAll]
+// additionally panic when the path matches nothing; they are for tests and
+// scripts where the data shape is known. Every other function returns errors.
+//
+// [Get] returns the first match of [All] in document order (depth-first
+// pre-order), evaluated lazily — a fan-out segment (*, a filter, or ..) tries
+// later elements when the rest of the path fails on earlier ones.
 //
 //	v, ok   := query.Get(root, "Orders.0.Customer.Name")
 //	names   := query.All(root, "Orders.*.Customer.Name")
@@ -74,13 +97,23 @@
 //
 // # Filter patterns
 //
-// Glob patterns follow path.Match semantics. "*" matches zero or more characters;
-// "?" matches exactly one character. Use "[Field=?*]" to require a non-empty string.
+// "=", "!=", "~" and "!~" take glob patterns, compiled when the path is
+// parsed. "*" matches any run of characters, including none and including "/";
+// "?" matches exactly one character; "[a-z]" and "[^a-z]" match one character
+// from (or not from) a class; "\" makes the next character literal. Use
+// "[Field=?*]" to require a non-empty string. A malformed pattern, such as an
+// unclosed class, is a parse error. A pattern containing "]" must be quoted:
+// [Note="x]y"].
 //
-// The "[Field~pattern]" filter checks collection membership: it keeps elements where
-// Field is a slice, array, or map that contains at least one string entry matching
-// pattern. Only StringValue elements and keys are checked; non-string entries are
-// silently skipped. Use "[Field~?*]" to require at least one non-empty entry.
+// Globs test strings only. A field holding a number, a bool, a time.Time or
+// any other opaque value fails both "[F=p]" and "[F!=p]". The "~" filters
+// test only the string elements (or keys) of a collection field.
+//
+// Comparison literals with integer syntax ("42", "-7") are compared exactly
+// against integer fields across the full int64 and uint64 ranges, including
+// literals beyond both. Any other number strconv.ParseFloat accepts ("1.5",
+// "1e3", "0x1p4", "Inf") is rounded to float64 first; literals past the
+// float64 range become ±Inf. A NaN literal never compares true.
 //
 // See the package README for the full path syntax reference and examples.
 package query

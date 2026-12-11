@@ -1,7 +1,6 @@
 package query
 
 import (
-	"fmt"
 	"strconv"
 
 	"github.com/codepuke/gobspect"
@@ -26,14 +25,11 @@ func KeysPath(root gobspect.Value, p Path) ([]string, bool) {
 }
 
 // Keys returns the navigable keys at the node resolved by expr against root.
-// Panics if expr is syntactically invalid.
-// Returns (nil, false) if the path does not resolve, or if the node is a type that cannot be navigated by key (e.g. a scalar or a map with no string keys).
+// Returns (nil, false) if the path does not resolve, or if the node is a
+// type that cannot be navigated by key (e.g. a scalar or a map with no string
+// keys). It panics if expr is syntactically invalid (see [Get]).
 func Keys(root gobspect.Value, expr string) ([]string, bool) {
-	p, err := Parse(expr)
-	if err != nil {
-		panic(fmt.Sprintf("query.Keys: invalid path expression %q: %v", expr, err))
-	}
-	return KeysPath(root, p)
+	return KeysPath(root, mustParse("query.Keys", expr))
 }
 
 // keysOf returns the navigable keys of v, unwrapping InterfaceValue first.

@@ -24,6 +24,7 @@ func TestORGroupSeedCorpus(t *testing.T) {
 		{"Items.*[Status=active]|[Status=pending]", false},
 		{"[a!]|[b!!]", false},
 		{"[a==1]|[a>=2]", false},
+		{"[a==NaN]|[b!]", false},
 		{"[a=1]|", true},
 		{"|[a=1]", true},
 		{"[a=1]||[b=2]", true},
@@ -63,6 +64,6 @@ func TestORGroupInvariants(t *testing.T) {
 	for _, expr := range exprs {
 		p, err := Parse(expr)
 		require.NoError(t, err)
-		assertORGroupInvariant(t, p)
+		assertPredicateShape(t, p)
 	}
 }

@@ -1,59 +1,50 @@
 package query
 
 import (
-	"strings"
-
 	"github.com/codepuke/gobspect"
 )
 
 // ProjectionTypeName is the TypeName sentinel set on StructValues produced by
-// buildProjection. The tabular printer uses this to bypass heterogeneous-type
-// checking, since projections intentionally unify fields from disparate source
-// types into a uniform synthetic struct.
+// a projection segment ("A,B"). The tabular printer uses this to bypass
+// heterogeneous-type checking, since projections intentionally unify fields
+// from disparate source types into a uniform synthetic struct.
 const ProjectionTypeName = "gobspect:projection"
 
-// buildProjection constructs a synthetic StructValue from the requested field
-// names. It works on StructValue (lookup by field name) and MapValue (lookup
-// by string key). Missing fields are filled with NilValue to guarantee a
-// uniform shape for downstream formatters.
+// buildProjection constructs a synthetic StructValue with one field per
+// column. It works on StructValue (lookup by field name) and MapValue (lookup
+// by string key). A column whose path misses is filled with NilValue so that
+// every projected row has the same shape for downstream formatters.
 //
-// Field names may contain "/" to navigate nested structs: "Address/Zip"
-// walks to the Address field then the Zip field within it. The column name
-// in the output is the last "/"-component (e.g. "Zip").
+// A column path such as "Address/Zip" walks to the Address field and then
+// to Zip within it; the column is named after the last component ("Zip").
+// Interface wrappers are unwrapped before every step and on the resolved
+// value, exactly as in ordinary navigation.
 //
-// The returned StructValue carries TypeName == ProjectionTypeName so that
-// downstream consumers (e.g. the tabular printer) can identify it as a
-// projection and bypass normal heterogeneous-type restrictions.
-//
-// Returns nil if v is not a StructValue or MapValue.
-func buildProjection(v gobspect.Value, fields []string) gobspect.Value {
-	if _, ok := v.(gobspect.StructValue); !ok {
-		if _, ok := v.(gobspect.MapValue); !ok {
-			return nil
-		}
+// The returned StructValue carries TypeName == ProjectionTypeName. It
+// returns false if v is not a StructValue or MapValue.
+func buildProjection(v gobspect.Value, cols []projCol) (gobspect.Value, bool) {
+	switch v.(type) {
+	case gobspect.StructValue, gobspect.MapValue:
+	default:
+		return nil, false
 	}
-	out := make([]gobspect.Field, len(fields))
-	for i, name := range fields {
-		colName, val := resolveProjectionField(v, name)
-		out[i] = gobspect.Field{Name: colName, Value: val}
+	out := make([]gobspect.Field, len(cols))
+	for i, c := range cols {
+		out[i] = gobspect.Field{Name: c.name(), Value: resolveColumn(v, c.path)}
 	}
-	return gobspect.StructValue{TypeName: ProjectionTypeName, Fields: out}
+	return gobspect.StructValue{TypeName: ProjectionTypeName, Fields: out}, true
 }
 
-// resolveProjectionField looks up a single projection field name, which may
-// contain "/" separators for nested navigation. Returns the column name (last
-// component) and the resolved value (NilValue if any step misses). Interface
-// wrappers are unwrapped before every step and on the resolved value, exactly
-// as in ordinary navigation.
-func resolveProjectionField(v gobspect.Value, name string) (string, gobspect.Value) {
-	components := strings.Split(name, "/")
+// resolveColumn follows a column path from v, returning NilValue if any step
+// misses.
+func resolveColumn(v gobspect.Value, path []string) gobspect.Value {
 	cur := v
-	for _, c := range components {
-		next, ok := stepField(gobspect.Unwrap(cur), c)
+	for _, name := range path {
+		next, _, ok := stepField(gobspect.Unwrap(cur), name)
 		if !ok {
-			return components[len(components)-1], gobspect.NilValue{}
+			return gobspect.NilValue{}
 		}
 		cur = next
 	}
-	return components[len(components)-1], gobspect.Unwrap(cur)
+	return gobspect.Unwrap(cur)
 }

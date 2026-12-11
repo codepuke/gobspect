@@ -113,11 +113,11 @@ func TestGetPathNestedStruct(t *testing.T) {
 		makeField("Order", order),
 	)
 
-	v, ok := GetPath(root, mustParse("Order.Customer.Name"))
+	v, ok := GetPath(root, parsed("Order.Customer.Name"))
 	require.True(t, ok)
 	assert.Equal(t, makeString("Bob"), v)
 
-	_, ok = GetPath(root, mustParse("Order.Customer.Missing"))
+	_, ok = GetPath(root, parsed("Order.Customer.Missing"))
 	assert.False(t, ok)
 }
 
@@ -730,11 +730,11 @@ func TestMustGetPanicMessageContainsContainsFilter(t *testing.T) {
 	assert.Contains(t, msg, "[Tags~go]")
 }
 
-// TestCollectFilteredNonCollection verifies that applying a filter to a
+// TestFilterOnScalar verifies that applying a filter to a
 // non-collection value that does NOT match the filter produces nil results.
 // Scalars like StringValue and IntValue have no fields, so filters on them
 // never match and always produce nil.
-func TestCollectFilteredNonCollection(t *testing.T) {
+func TestFilterOnScalar(t *testing.T) {
 	// A StringValue has no fields; [Field!] cannot match it.
 	got := All(makeString("hello"), "[Field!]")
 	assert.Nil(t, got, "filter on a scalar should produce nil results")
@@ -785,16 +785,8 @@ func TestAllFilterOnNonCollectionViaPath(t *testing.T) {
 	assert.Nil(t, got, "non-matching filter on a single struct should return nil")
 }
 
-// TestSegStringDefaultCase verifies that segString returns "?" for an unknown
-// segment kind. This exercises the default branch.
-func TestSegStringDefaultCase(t *testing.T) {
-	s := segment{kind: segKind(999)}
-	result := segString(s)
-	assert.Equal(t, "?", result)
-}
-
-// TestWalkGetPathNilInterfaceInner verifies walkGetPath returns (nil, false) when
-// it encounters a nil value mid-path (unwrapped InterfaceValue with nil inner).
+// TestWalkGetPathNilInterfaceInner verifies Get returns (nil, false) when it
+// meets a nil interface mid-path.
 func TestWalkGetPathNilInterfaceInner(t *testing.T) {
 	// An InterfaceValue whose Value is nil unwraps to NilValue, which has no
 	// fields, so the next segment fails to resolve.
@@ -802,34 +794,6 @@ func TestWalkGetPathNilInterfaceInner(t *testing.T) {
 	root := makeStruct("Root", makeField("Child", nilWrapped))
 	_, ok := Get(root, "Child.Field")
 	assert.False(t, ok)
-}
-
-// TestWalkGetPathDefaultSegmentKind verifies the default case in walkGetPath
-// (unknown segment kind) returns (nil, false) without panicking.
-func TestWalkGetPathDefaultSegmentKind(t *testing.T) {
-	root := makeString("x")
-	// Build a Path with an unknown segment kind directly.
-	p := Path{segs: []segment{{kind: segKind(999)}}}
-	v, ok := GetPath(root, p)
-	assert.False(t, ok)
-	assert.Nil(t, v)
-}
-
-// TestSegStringOrAltFilter verifies that segString for an OR-group filter
-// delegates to Path.String() to produce the canonical form.
-func TestSegStringOrAltFilter(t *testing.T) {
-	// Build an OR-group segment directly.
-	orSeg := segment{
-		kind: segFilter,
-		orAlts: []segment{
-			{kind: segFilter, name: "A", filterOp: filterOpGlob, filterPattern: "x"},
-			{kind: segFilter, name: "B", filterOp: filterOpGlob, filterPattern: "y"},
-		},
-	}
-	result := segString(orSeg)
-	assert.Contains(t, result, "[A=x]")
-	assert.Contains(t, result, "[B=y]")
-	assert.Contains(t, result, "|")
 }
 
 // — TestGetPath projection ——————————————————————————————————————————————————
@@ -1015,13 +979,6 @@ func TestGetBareSlashIsLiteralName(t *testing.T) {
 	assert.Equal(t, makeString("97201"), v)
 }
 
-// TestSegStringProjectionCase verifies segString output for a segProject segment.
-func TestSegStringProjectionCase(t *testing.T) {
-	s := segment{kind: segProject, projectFields: []string{"A", "B", "C"}}
-	result := segString(s)
-	assert.Equal(t, "A,B,C", result)
-}
-
 // — Get/All unified semantics —————————————————————————————————————————————————
 
 // TestGetFirstMatchAcrossElements verifies Get returns the first full match in
@@ -1073,8 +1030,8 @@ func TestGetUnwrapsTerminalInterfaceValue(t *testing.T) {
 
 // — helpers ——————————————————————————————————————————————————————————————————
 
-// mustParse is a test helper that calls Parse and panics on error.
-func mustParse(expr string) Path {
+// parsed is a test helper that calls Parse and panics on error.
+func parsed(expr string) Path {
 	p, err := Parse(expr)
 	if err != nil {
 		panic(err)
