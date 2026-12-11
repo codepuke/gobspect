@@ -95,28 +95,6 @@ func TestStream_TypesLiveGrows(t *testing.T) {
 	}
 }
 
-// TestStream_ValuesSingleUse verifies that calling Values() twice panics.
-func TestStream_ValuesSingleUse(t *testing.T) {
-	buf := encodeStream(t, streamPoint{1, 2}, streamPoint{3, 4})
-
-	ins := gobspect.New()
-	stream := ins.Stream(buf)
-
-	// First call: fully consume.
-	var count int
-	for _, err := range stream.Values() {
-		require.NoError(t, err)
-		count++
-	}
-	assert.Equal(t, 2, count)
-
-	// Second call must panic.
-	assert.Panics(t, func() {
-		for range stream.Values() {
-		}
-	}, "Values() on a consumed Stream must panic")
-}
-
 // TestStream_CollectAfterPartialValues verifies that Collect() after a partial
 // Values() iteration returns only the remaining values.
 func TestStream_CollectAfterPartialValues(t *testing.T) {
@@ -363,27 +341,6 @@ func TestStream_MessagesCountsAndOffsets(t *testing.T) {
 	// The total bytes consumed should not exceed the original buffer size.
 	last := infos[len(infos)-1]
 	assert.LessOrEqual(t, int(last.Offset)+last.BodyLen, rawLen+16)
-}
-
-// TestStream_MessagesSecondCallPanics verifies that Messages, like the other
-// stream iterators, panics rather than silently yielding nothing when called a
-// second time on an exhausted stream.
-func TestStream_MessagesSecondCallPanics(t *testing.T) {
-	buf := encodeStream(t, streamPoint{X: 1, Y: 2})
-
-	ins := gobspect.New()
-	s := ins.Stream(buf)
-
-	for range s.Messages() {
-		// drain
-	}
-
-	defer func() {
-		r := recover()
-		assert.NotNil(t, r, "second Messages call must panic")
-	}()
-	for range s.Messages() {
-	}
 }
 
 // TestStream_ErrorMessageIncludesOffset verifies that value-level decode

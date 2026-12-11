@@ -1,4 +1,5 @@
-// Fuzzing baseline: 2026-12-10. Ran 3m, no failures, 376 corpus entries.
+// Fuzzing baseline: 2026-12-10, after the byte-cursor decoder. Ran 3m, no
+// failures, 416 corpus entries. (Previously: 2026-12-10, 3m, 376.)
 package gobspect_test
 
 import (

@@ -29,12 +29,8 @@ func TestDecodeStructValue_LargeDeltaNoPanic(t *testing.T) {
 		},
 	}
 
-	ins := New()
-	sd := newStreamDecoder(wrapWithLimit(bytes.NewReader(nil), 0))
-	vd := newValueDecoder(ins, sd)
-	mr := newMessageReader(overflowDelta, 0, 0, 1)
-
-	_, err := vd.decodeStructValue(65, def, mr)
+	d := newDecoder(New(), bytes.NewReader(nil))
+	_, err := d.decodeStructValue(65, def, &cursor{buf: overflowDelta, start: 1})
 	require.Error(t, err, "expected an error, not a panic")
 	assert.Contains(t, err.Error(), "out of range")
 }
@@ -53,12 +49,8 @@ func TestDecodeStructValue_DeltaEqualToFieldCount_Error(t *testing.T) {
 	}
 	deltaBytes := []byte{3} // gob encodes uints below 128 as a single byte
 
-	ins := New()
-	sd := newStreamDecoder(wrapWithLimit(bytes.NewReader(nil), 0))
-	vd := newValueDecoder(ins, sd)
-	mr := newMessageReader(deltaBytes, 0, 0, 1)
-
-	_, err := vd.decodeStructValue(65, def, mr)
+	d := newDecoder(New(), bytes.NewReader(nil))
+	_, err := d.decodeStructValue(65, def, &cursor{buf: deltaBytes, start: 1})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "out of range")
 }

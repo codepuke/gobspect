@@ -1,18 +1,21 @@
 package gobspect
 
 import (
+	"errors"
 	"fmt"
 	"io"
 )
 
-// decodeUint reads a gob-encoded unsigned integer from r.
+// readUint reads a gob-encoded unsigned integer from r, a byte at a time. It
+// reads the length prefix of each message off the stream; everything inside a
+// message is read with a cursor instead.
 //
 // Gob varint encoding: if the first byte b < 128, the value is b.
 // Otherwise b is the negated byte count (e.g. 0xFF → 1 byte, 0xFE → 2 bytes),
 // and the value follows as a big-endian unsigned integer.
 //
 // It returns io.EOF only if r is exhausted before the first byte.
-func decodeUint(r io.ByteReader) (uint64, error) {
+func readUint(r io.ByteReader) (uint64, error) {
 	b, err := r.ReadByte()
 	if err != nil {
 		return 0, err
@@ -22,7 +25,7 @@ func decodeUint(r io.ByteReader) (uint64, error) {
 	}
 	n := -int(int8(b))
 	if n > 8 {
-		return 0, fmt.Errorf("encoded unsigned integer out of range")
+		return 0, errUintRange
 	}
 	var x uint64
 	for range n {
@@ -40,12 +43,59 @@ func decodeUint(r io.ByteReader) (uint64, error) {
 	return x, nil
 }
 
-// decodeInt reads a gob-encoded signed integer from r.
+var errUintRange = errors.New("encoded unsigned integer out of range")
+
+// cursor reads the body of one message. Bodies are read off the stream whole
+// before decoding starts, so every item is decoded straight from the slice,
+// with no per-byte reader calls. Every item lies wholly inside a message:
+// running off the end of the body is a truncation, reported as
+// io.ErrUnexpectedEOF.
+type cursor struct {
+	buf   []byte
+	pos   int
+	index int   // stream index of the message
+	start int64 // stream offset of buf[0]
+}
+
+// len reports the number of unread bytes.
+func (c *cursor) len() int { return len(c.buf) - c.pos }
+
+// offset reports the stream offset of the next unread byte.
+func (c *cursor) offset() int64 { return c.start + int64(c.pos) }
+
+// uint reads a gob-encoded unsigned integer; see readUint for the scheme. A
+// truncated integer consumes the rest of the body.
+func (c *cursor) uint() (uint64, error) {
+	if c.pos >= len(c.buf) {
+		return 0, io.ErrUnexpectedEOF
+	}
+	b := c.buf[c.pos]
+	c.pos++
+	if b <= 0x7F {
+		return uint64(b), nil
+	}
+	n := -int(int8(b))
+	if n > 8 {
+		return 0, errUintRange
+	}
+	if n > len(c.buf)-c.pos {
+		c.pos = len(c.buf)
+		return 0, io.ErrUnexpectedEOF
+	}
+	var x uint64
+	for _, b := range c.buf[c.pos : c.pos+n] {
+		x = x<<8 | uint64(b)
+	}
+	c.pos += n
+	return x, nil
+}
+
+// int reads a gob-encoded signed integer.
 //
 // Signed integers are zig-zag encoded over unsigned: non-negative x → 2*x,
 // negative x → ~(2*x). Decoded by reversing the transformation.
-func decodeInt(r io.ByteReader) (int64, error) {
-	u, err := decodeUint(r)
+func (c *cursor) int() (int64, error) {
+	u, err := c.uint()
 	if err != nil {
 		return 0, err
 	}
@@ -56,44 +106,36 @@ func decodeInt(r io.ByteReader) (int64, error) {
 	return x, nil
 }
 
-// readBytes reads exactly n bytes from r, one byte at a time.
-//
-// The length n comes off the wire, so it is validated against the bytes
-// actually remaining in the source before the full buffer is allocated;
-// when the remaining count is unknown the buffer grows as bytes arrive.
-// Either way a hostile length cannot force a large allocation up front.
-func readBytes(r io.ByteReader, n uint64) ([]byte, error) {
-	if n > 1<<30 {
-		return nil, fmt.Errorf("size too large: %d", n)
+// span returns the next n bytes without copying them. The length comes off
+// the wire, so it is checked against the bytes left in the body.
+func (c *cursor) span(n uint64) ([]byte, error) {
+	if n > uint64(c.len()) {
+		return nil, fmt.Errorf("size %d exceeds %d remaining message bytes", n, c.len())
 	}
-	capHint := uint64(4096)
-	if rem := srcRemaining(r); rem >= 0 {
-		if n > uint64(rem) {
-			return nil, fmt.Errorf("size %d exceeds %d remaining message bytes", n, rem)
-		}
-		capHint = n
-	}
-	buf := make([]byte, 0, min(n, capHint))
-	for range n {
-		b, err := r.ReadByte()
-		if err != nil {
-			if err == io.EOF {
-				err = io.ErrUnexpectedEOF
-			}
-			return nil, err
-		}
-		buf = append(buf, b)
-	}
-	return buf, nil
+	b := c.buf[c.pos : c.pos+int(n)]
+	c.pos += int(n)
+	return b, nil
 }
 
-// decodeString reads a gob-encoded string (uint length + bytes).
-func decodeString(r io.ByteReader) (string, error) {
-	n, err := decodeUint(r)
+// bytes reads n bytes into a new slice. Decoded values never alias the
+// message body, so a small value cannot keep a large message alive.
+func (c *cursor) bytes(n uint64) ([]byte, error) {
+	b, err := c.span(n)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out, nil
+}
+
+// string reads a gob-encoded string (uint length + bytes).
+func (c *cursor) string() (string, error) {
+	n, err := c.uint()
 	if err != nil {
 		return "", err
 	}
-	b, err := readBytes(r, n)
+	b, err := c.span(n)
 	if err != nil {
 		return "", err
 	}
@@ -163,13 +205,13 @@ type wireTypeDef struct {
 // Gob encodes only non-zero fields, each preceded by a delta from the
 // previous field number (1-based). A delta of 0 signals end of struct.
 type structReader struct {
-	r     io.ByteReader
+	c     *cursor
 	field int // last absolute field number read
 	err   error
 }
 
-func newStructReader(r io.ByteReader) *structReader {
-	return &structReader{r: r}
+func newStructReader(c *cursor) *structReader {
+	return &structReader{c: c}
 }
 
 // nextField reads the next field delta and returns the absolute 1-based field
@@ -178,7 +220,7 @@ func (sr *structReader) nextField() int {
 	if sr.err != nil {
 		return -1
 	}
-	delta, err := decodeUint(sr.r)
+	delta, err := sr.c.uint()
 	if err != nil {
 		sr.err = err
 		return -1
@@ -201,7 +243,7 @@ func (sr *structReader) uint() uint64 {
 	if sr.err != nil {
 		return 0
 	}
-	v, err := decodeUint(sr.r)
+	v, err := sr.c.uint()
 	if err != nil {
 		sr.err = err
 	}
@@ -212,7 +254,7 @@ func (sr *structReader) int() int64 {
 	if sr.err != nil {
 		return 0
 	}
-	v, err := decodeInt(sr.r)
+	v, err := sr.c.int()
 	if err != nil {
 		sr.err = err
 	}
@@ -223,7 +265,7 @@ func (sr *structReader) string() string {
 	if sr.err != nil {
 		return ""
 	}
-	v, err := decodeString(sr.r)
+	v, err := sr.c.string()
 	if err != nil {
 		sr.err = err
 	}
@@ -251,8 +293,8 @@ func (sr *structReader) skipUnknownField() {
 //   gobEncoderType: {1:CommonType}
 //   fieldType:      {1:Name string, 2:Id typeId}
 
-func decodeCommonType(r io.ByteReader) (wireCommonType, error) {
-	sr := newStructReader(r)
+func decodeCommonType(c *cursor) (wireCommonType, error) {
+	sr := newStructReader(c)
 	var ct wireCommonType
 	for field := sr.nextField(); field > 0; field = sr.nextField() {
 		switch field {
@@ -267,14 +309,14 @@ func decodeCommonType(r io.ByteReader) (wireCommonType, error) {
 	return ct, sr.err
 }
 
-func decodeWireArrayType(r io.ByteReader) (*wireArrayType, error) {
-	sr := newStructReader(r)
+func decodeWireArrayType(c *cursor) (*wireArrayType, error) {
+	sr := newStructReader(c)
 	t := new(wireArrayType)
 	for field := sr.nextField(); field > 0; field = sr.nextField() {
 		var err error
 		switch field {
 		case 1:
-			t.Common, err = decodeCommonType(r)
+			t.Common, err = decodeCommonType(c)
 			if err != nil {
 				return nil, err
 			}
@@ -289,14 +331,14 @@ func decodeWireArrayType(r io.ByteReader) (*wireArrayType, error) {
 	return t, sr.err
 }
 
-func decodeWireSliceType(r io.ByteReader) (*wireSliceType, error) {
-	sr := newStructReader(r)
+func decodeWireSliceType(c *cursor) (*wireSliceType, error) {
+	sr := newStructReader(c)
 	t := new(wireSliceType)
 	for field := sr.nextField(); field > 0; field = sr.nextField() {
 		var err error
 		switch field {
 		case 1:
-			t.Common, err = decodeCommonType(r)
+			t.Common, err = decodeCommonType(c)
 			if err != nil {
 				return nil, err
 			}
@@ -309,14 +351,14 @@ func decodeWireSliceType(r io.ByteReader) (*wireSliceType, error) {
 	return t, sr.err
 }
 
-func decodeWireMapType(r io.ByteReader) (*wireMapType, error) {
-	sr := newStructReader(r)
+func decodeWireMapType(c *cursor) (*wireMapType, error) {
+	sr := newStructReader(c)
 	t := new(wireMapType)
 	for field := sr.nextField(); field > 0; field = sr.nextField() {
 		var err error
 		switch field {
 		case 1:
-			t.Common, err = decodeCommonType(r)
+			t.Common, err = decodeCommonType(c)
 			if err != nil {
 				return nil, err
 			}
@@ -331,8 +373,8 @@ func decodeWireMapType(r io.ByteReader) (*wireMapType, error) {
 	return t, sr.err
 }
 
-func decodeWireFieldType(r io.ByteReader) (wireFieldType, error) {
-	sr := newStructReader(r)
+func decodeWireFieldType(c *cursor) (wireFieldType, error) {
+	sr := newStructReader(c)
 	var ft wireFieldType
 	for field := sr.nextField(); field > 0; field = sr.nextField() {
 		switch field {
@@ -347,14 +389,14 @@ func decodeWireFieldType(r io.ByteReader) (wireFieldType, error) {
 	return ft, sr.err
 }
 
-func decodeWireStructType(r io.ByteReader) (*wireStructType, error) {
-	sr := newStructReader(r)
+func decodeWireStructType(c *cursor) (*wireStructType, error) {
+	sr := newStructReader(c)
 	t := new(wireStructType)
 	for field := sr.nextField(); field > 0; field = sr.nextField() {
 		var err error
 		switch field {
 		case 1:
-			t.Common, err = decodeCommonType(r)
+			t.Common, err = decodeCommonType(c)
 			if err != nil {
 				return nil, err
 			}
@@ -369,9 +411,9 @@ func decodeWireStructType(r io.ByteReader) (*wireStructType, error) {
 			}
 			// Every field entry takes at least one byte, so a count beyond
 			// the bytes left is a lie; don't allocate for it.
-			t.Fields = make([]wireFieldType, 0, min(count, uint64(max(srcRemaining(r), 0))))
+			t.Fields = make([]wireFieldType, 0, min(count, uint64(c.len())))
 			for range count {
-				f, err := decodeWireFieldType(r)
+				f, err := decodeWireFieldType(c)
 				if err != nil {
 					sr.err = err
 					break
@@ -385,14 +427,14 @@ func decodeWireStructType(r io.ByteReader) (*wireStructType, error) {
 	return t, sr.err
 }
 
-func decodeWireGobEncoderType(r io.ByteReader) (*wireGobEncoderType, error) {
-	sr := newStructReader(r)
+func decodeWireGobEncoderType(c *cursor) (*wireGobEncoderType, error) {
+	sr := newStructReader(c)
 	t := new(wireGobEncoderType)
 	for field := sr.nextField(); field > 0; field = sr.nextField() {
 		var err error
 		switch field {
 		case 1:
-			t.Common, err = decodeCommonType(r)
+			t.Common, err = decodeCommonType(c)
 			if err != nil {
 				return nil, err
 			}
@@ -403,34 +445,34 @@ func decodeWireGobEncoderType(r io.ByteReader) (*wireGobEncoderType, error) {
 	return t, sr.err
 }
 
-// decodeWireType decodes a gob-encoded wireType struct from r.
+// decodeWireType decodes a gob-encoded wireType struct from c.
 // The wireType struct has 7 optional pointer fields, exactly one of which
 // must be set; a definition with none or several is rejected, because the
 // schema and the value decoder would otherwise disagree about its kind.
 // Field deltas: 1=ArrayT, 2=SliceT, 3=StructT, 4=MapT,
 //
 //	5=GobEncoderT, 6=BinaryMarshalerT, 7=TextMarshalerT.
-func decodeWireType(r io.ByteReader) (wireTypeDef, error) {
-	sr := newStructReader(r)
+func decodeWireType(c *cursor) (wireTypeDef, error) {
+	sr := newStructReader(c)
 	var def wireTypeDef
 	variants := 0
 	for field := sr.nextField(); field > 0; field = sr.nextField() {
 		var err error
 		switch field {
 		case 1:
-			def.ArrayT, err = decodeWireArrayType(r)
+			def.ArrayT, err = decodeWireArrayType(c)
 		case 2:
-			def.SliceT, err = decodeWireSliceType(r)
+			def.SliceT, err = decodeWireSliceType(c)
 		case 3:
-			def.StructT, err = decodeWireStructType(r)
+			def.StructT, err = decodeWireStructType(c)
 		case 4:
-			def.MapT, err = decodeWireMapType(r)
+			def.MapT, err = decodeWireMapType(c)
 		case 5:
-			def.GobEncoderT, err = decodeWireGobEncoderType(r)
+			def.GobEncoderT, err = decodeWireGobEncoderType(c)
 		case 6:
-			def.BinaryMarshalerT, err = decodeWireGobEncoderType(r)
+			def.BinaryMarshalerT, err = decodeWireGobEncoderType(c)
 		case 7:
-			def.TextMarshalerT, err = decodeWireGobEncoderType(r)
+			def.TextMarshalerT, err = decodeWireGobEncoderType(c)
 		default:
 			sr.skipUnknownField()
 		}

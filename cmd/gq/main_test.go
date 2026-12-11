@@ -296,9 +296,10 @@ func TestRun_StatsJSON(t *testing.T) {
 	exitCode := run([]string{"-stats", "-format", "json"}, r, &stdout, &stderr)
 	require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
 	out := stdout.String()
-	assert.Contains(t, out, `"TotalMessages"`)
-	assert.Contains(t, out, `"ByType"`)
-	assert.Contains(t, out, `"FieldPresence"`)
+	assert.Contains(t, out, `"totalMessages": 3`)
+	assert.Contains(t, out, `"byType"`)
+	assert.Contains(t, out, `"kind": "struct"`)
+	assert.Contains(t, out, `"fieldPresence"`)
 }
 
 // TestRun_TypesJSON verifies -types prints each definition with lowercase

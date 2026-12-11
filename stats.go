@@ -15,153 +15,151 @@ import (
 //
 // A Stats describes the complete stream after Stream.Stats has drained it;
 // partial stats from an aborted pass are not exposed.
+//
+// Message counts and byte totals cover every message, including the
+// continuation messages a value with interface fields pulls in: the type
+// definitions for its concrete types, and the message holding the rest of
+// the value. Each message counts once, as a type-definition message, as a
+// value message, or, belonging to a value skipped under
+// [WithSkipCorruptValues], as neither. So TotalMessages equals
+// TypeDefMessages plus ValueMessages unless values were skipped, and
+// TotalBodyBytes equals the type-definition messages' bytes plus the sum of
+// ByType's BodyBytes on the same terms.
 type Stats struct {
-	// TotalMessages counts every length-prefixed message in the stream
-	// (type definitions + values).
-	TotalMessages int
+	// TotalMessages counts every length-prefixed message in the stream.
+	TotalMessages int `json:"totalMessages"`
 	// TotalBodyBytes is the sum of every message body's length in bytes
 	// (excluding the length prefix itself). It is a close approximation of
 	// "bytes on the wire" for the stream.
-	TotalBodyBytes int64
-	// TypeDefMessages counts messages that carry a type definition.
-	TypeDefMessages int
-	// ValueMessages counts messages whose top-level value decoded
-	// successfully. Corrupt value messages skipped under
-	// [WithSkipCorruptValues] appear in Skipped instead, so a message never
-	// counts in both.
-	ValueMessages int
+	TotalBodyBytes int64 `json:"totalBodyBytes"`
+	// TypeDefMessages counts messages that carry a type definition,
+	// whether they arrive between values or inside one.
+	TypeDefMessages int `json:"typeDefMessages"`
+	// ValueMessages counts the messages holding the values that decoded
+	// successfully: each value's first message and its continuation
+	// messages other than type definitions.
+	ValueMessages int `json:"valueMessages"`
 
-	// ByType summarises value messages grouped by the top-level type ID.
-	// Entries are sorted by ValueCount descending, then by Name ascending for
-	// determinism. TypeInfo from the stream's registry is also included.
-	ByType []TypeStats
+	// ByType summarises top-level values grouped by their wire type ID.
+	// Entries are sorted by ValueCount descending, then by Name and TypeID
+	// ascending.
+	ByType []TypeStats `json:"byType"`
 
 	// DecodedOpaques is the number of opaque values (anywhere in the tree)
 	// whose registered decoder returned a non-nil Decoded value.
-	DecodedOpaques int
+	DecodedOpaques int `json:"decodedOpaques"`
 	// UndecodedOpaques is the number of opaque values (anywhere in the tree)
 	// for which no decoder matched — their Decoded field is nil.
-	UndecodedOpaques int
+	UndecodedOpaques int `json:"undecodedOpaques"`
 
-	// Skipped is the count of corrupt value messages silently skipped because
+	// Skipped is the count of corrupt values silently skipped because
 	// [WithSkipCorruptValues] was enabled. Zero in strict mode.
-	Skipped int
+	Skipped int `json:"skipped"`
 }
 
 // TypeStats describes how a single top-level type contributed to the stream.
 type TypeStats struct {
-	TypeID     int
-	Name       string
-	Kind       TypeKind
-	ValueCount int
-	// BodyBytes is the total body-byte count of all value messages of this
-	// type (excluding length prefixes). Useful for spotting which types
-	// dominate the stream.
-	BodyBytes int64
-	// FieldPresence counts the number of value messages of this type in
-	// which each struct field was present (gob omits zero-valued fields).
-	// Keyed by field name; non-struct types leave it nil.
-	FieldPresence map[string]int
+	// TypeID is the wire type ID of the top-level values: a type the stream
+	// defines, or a builtin one such as int (2) or string (6).
+	TypeID int `json:"typeId"`
+	// Name is the type's name; for a builtin type, its gob name, such as
+	// "int" or "[]byte".
+	Name string `json:"name"`
+	// Kind is the type's kind; KindBuiltin for a builtin type.
+	Kind       TypeKind `json:"kind"`
+	ValueCount int      `json:"valueCount"`
+	// BodyBytes is the total body-byte count of the value messages of this
+	// type, continuation messages other than type definitions included
+	// (excluding length prefixes). Useful for spotting which types dominate
+	// the stream.
+	BodyBytes int64 `json:"bodyBytes"`
+	// FieldPresence counts the number of values of this type in which each
+	// struct field was present (gob omits zero-valued fields). Keyed by
+	// field name; non-struct types leave it nil.
+	FieldPresence map[string]int `json:"fieldPresence,omitempty"`
 }
 
-// Stats drains the remainder of the stream, accumulating per-type and
-// per-field statistics. On error it returns (nil, err): a Stats always
-// describes a completely drained stream, never an aborted pass. Value-level
-// decode failures count toward Skipped when [WithSkipCorruptValues] is
-// enabled and otherwise abort the pass.
+// Stats drains the stream, accumulating per-type and per-field statistics.
+// On error it returns (nil, err): a Stats always describes a completely
+// drained stream, never an aborted pass. Value-level decode failures count
+// toward Skipped when [WithSkipCorruptValues] is enabled and otherwise abort
+// the pass.
 //
-// Stats consumes the stream — a subsequent call to Values or Messages will
-// panic just as after a normal Collect.
+// Stats reads the stream from its start, so it needs an unused Stream; on
+// any other it returns [ErrStreamConsumed]. Each value is discarded once it
+// has been counted, so memory does not grow with the number of values.
 func (s *Stream) Stats() (*Stats, error) {
-	if s.consumed {
-		panic("gobspect: Stats called on an already-consumed Stream")
+	if err := s.begin(modeDecode, true); err != nil {
+		return nil, err
 	}
-	s.consumed = true
 
 	out := &Stats{}
 	byID := make(map[int]*TypeStats)
-
-	for {
-		rawID, mr, info, err := s.sd.nextMessage()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, s.sd.decodeError(err, mr)
-		}
+	// The value messages read since the last record: the messages of the
+	// value next returns, if it decodes.
+	var valueMsgs int
+	var valueBytes int64
+	s.d.onMessage = func(m MessageInfo) {
 		out.TotalMessages++
-		out.TotalBodyBytes += int64(info.BodyLen)
-
-		if rawID < 0 {
+		out.TotalBodyBytes += int64(m.BodyLen)
+		if m.IsTypeDef() {
 			out.TypeDefMessages++
-			if err := s.sd.typeDefMessage(rawID, mr); err != nil {
-				return nil, s.sd.decodeError(err, mr)
-			}
-			continue
+			return
 		}
+		valueMsgs++
+		valueBytes += int64(m.BodyLen)
+	}
+	defer func() { s.d.onMessage = nil }()
 
-		v, decErr := s.vd.decodeValueMessage(rawID, mr)
-		if decErr != nil {
-			if s.skipCorrupt && !s.sd.fatal {
-				s.skipCount++
-				continue
-			}
-			return nil, s.sd.decodeError(decErr, mr)
+	for rec, err := range s.records() {
+		if err != nil {
+			return nil, err
 		}
-		out.ValueMessages++
-
-		typeID := topLevelTypeID(v)
-		ts, ok := byID[typeID]
-		if !ok {
-			ts = &TypeStats{TypeID: typeID}
-			if ti, found := s.TypeByID(typeID); found {
-				ts.Name = ti.Name
-				ts.Kind = ti.Kind
+		if rec.kind == recordValue {
+			ts, ok := byID[rec.info.TypeID]
+			if !ok {
+				ts = s.newTypeStats(rec.info.TypeID)
+				byID[rec.info.TypeID] = ts
 			}
-			byID[typeID] = ts
+			out.ValueMessages += valueMsgs
+			ts.ValueCount++
+			ts.BodyBytes += valueBytes
+			accumulateFieldPresence(ts, rec.value)
+			accumulateOpaques(out, rec.value)
 		}
-		ts.ValueCount++
-		ts.BodyBytes += int64(info.BodyLen)
-
-		accumulateFieldPresence(ts, v)
-		accumulateOpaques(out, v)
+		valueMsgs, valueBytes = 0, 0
 	}
 
-	out.finalize(byID, s)
+	out.ByType = make([]TypeStats, 0, len(byID))
+	for _, ts := range byID {
+		out.ByType = append(out.ByType, *ts)
+	}
+	slices.SortFunc(out.ByType, func(a, b TypeStats) int {
+		return cmp.Or(
+			cmp.Compare(b.ValueCount, a.ValueCount),
+			cmp.Compare(a.Name, b.Name),
+			cmp.Compare(a.TypeID, b.TypeID),
+		)
+	})
+	out.Skipped = s.d.skipCount
 	return out, nil
 }
 
-// finalize sorts ByType deterministically and records the skip counter.
-func (st *Stats) finalize(byID map[int]*TypeStats, s *Stream) {
-	st.ByType = make([]TypeStats, 0, len(byID))
-	for _, ts := range byID {
-		st.ByType = append(st.ByType, *ts)
+// newTypeStats returns the TypeStats for top-level values of wire type id,
+// named after the stream's definition or the builtin type.
+func (s *Stream) newTypeStats(id int) *TypeStats {
+	ts := &TypeStats{TypeID: id}
+	if ti, ok := s.TypeByID(id); ok {
+		ts.Name, ts.Kind = ti.Name, ti.Kind
+	} else if name, ok := builtinTypeName(id); ok {
+		ts.Name, ts.Kind = name, KindBuiltin
 	}
-	slices.SortFunc(st.ByType, func(a, b TypeStats) int {
-		if c := cmp.Compare(b.ValueCount, a.ValueCount); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Name, b.Name)
-	})
-	st.Skipped = s.SkipCount()
-}
-
-// topLevelTypeID returns the effective type ID for a top-level value: the
-// struct's GobTypeID, the slice/map/array wrapper's GobTypeID, the interface's
-// inner type, or 0 for scalars/nil.
-func topLevelTypeID(v Value) int {
-	if iv, ok := v.(InterfaceValue); ok {
-		v = iv.Value
-	}
-	return v.TypeID()
+	return ts
 }
 
 // accumulateFieldPresence credits each present field of a top-level struct
 // value to the corresponding TypeStats counter.
 func accumulateFieldPresence(ts *TypeStats, v Value) {
-	if iv, ok := v.(InterfaceValue); ok {
-		v = iv.Value
-	}
 	sv, ok := v.(StructValue)
 	if !ok {
 		return

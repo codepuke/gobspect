@@ -1,14 +1,21 @@
 package gobspect
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
+// ErrStreamConsumed is returned, or yielded as the first error, by a
+// [Stream] accessor that cannot read the stream because an earlier pass
+// already has: a second call to Values, Messages or Stats, or Collect or
+// Schema after Messages. Create a new Stream to read the data again.
+var ErrStreamConsumed = errors.New("gobspect: stream already consumed")
+
 // DecodeError reports a failure to decode a gob stream. Every error a
-// [Stream] returns is a *DecodeError. Use [errors.As] to read its position,
+// [Stream] returns, apart from [ErrStreamConsumed], is a *DecodeError. Use [errors.As] to read its position,
 // and [errors.Is] to match its cause: a stream that ends partway through a
 // message, for example, matches [io.ErrUnexpectedEOF].
 type DecodeError struct {

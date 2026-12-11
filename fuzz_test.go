@@ -1,5 +1,6 @@
-// Fuzzing baseline: 2026-12-10. Ran 5m with the allocation budget and hostile
-// seeds, no failures, 869 corpus entries. (Previously: 2026-08-17, 3h, 888.)
+// Fuzzing baseline: 2026-12-10, after the byte-cursor decoder. Ran 4m with
+// the allocation budget and hostile seeds, no failures, 1046 corpus entries.
+// (Previously: 2026-12-10, 5m, 869; 2026-08-17, 3h, 888.)
 package gobspect_test
 
 import (

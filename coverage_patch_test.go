@@ -105,24 +105,9 @@ func TestStats_FormatAndJSON(t *testing.T) {
 
 	jb, err := stats.JSON()
 	require.NoError(t, err)
-	assert.Contains(t, string(jb), `"ValueMessages":2`)
+	assert.Contains(t, string(jb), `"valueMessages":2`)
 
 	indented, err := stats.JSONIndent("", "  ")
 	require.NoError(t, err)
-	assert.Contains(t, string(indented), `"ValueMessages": 2`)
-}
-
-// TestStream_StatsConsumedPanics confirms that Stats shares the single-use
-// contract with Values and Messages.
-func TestStream_StatsConsumedPanics(t *testing.T) {
-	var buf bytes.Buffer
-	require.NoError(t, gob.NewEncoder(&buf).Encode(struct{ X int }{X: 1}))
-
-	ins := gobspect.New()
-	s := ins.Stream(&buf)
-	_, err := s.Stats()
-	require.NoError(t, err)
-
-	defer func() { assert.NotNil(t, recover(), "second Stats must panic") }()
-	_, _ = s.Stats()
+	assert.Contains(t, string(indented), `"valueMessages": 2`)
 }

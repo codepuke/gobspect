@@ -6,68 +6,108 @@ import (
 )
 
 // Stream represents an in-progress decoding of a gob stream. Obtain one with
-// [Inspector.Stream]. A Stream is consumed by calling [Stream.Values], which
-// returns an iterator over top-level decoded values. Type definitions
-// encountered during decoding are accumulated and accessible via [Stream.Types]
-// at any point.
+// [Inspector.Stream], then read it with exactly one of [Stream.Values],
+// [Stream.Messages] or [Stream.Stats], each of which reads the stream from
+// its start; or drain it with [Stream.Collect] or [Stream.Schema], which
+// also finish a decoding pass that Values or Stats began. Type definitions
+// encountered during decoding are accumulated and accessible via
+// [Stream.Types] at any point.
 //
-// A Stream is single-use: calling Values a second time panics. It is not safe
-// for concurrent use.
+// A Stream is single-use. Values, Messages or Stats on a Stream that has
+// already been read, and Collect or Schema after Messages, return
+// [ErrStreamConsumed] instead of reading. Once a Stream has returned a fatal
+// error (a framing, I/O or read-limit failure, an unreadable type ID, or a
+// bad type definition), every later call returns that same error: the decoder can no longer tell
+// where the next message starts, or which types later values use. A value
+// that merely fails to decode is not fatal; see [Stream.Values].
 //
-// A Stream does not own its reader. The caller is responsible for closing the
-// underlying io.Reader if needed.
+// A Stream is not safe for concurrent use. It does not own its reader: the
+// caller is responsible for closing the underlying io.Reader if needed.
 type Stream struct {
-	sd          *streamDecoder
-	vd          *valueDecoder
-	consumed    bool
-	skipCorrupt bool
-	skipCount   int
+	d    *decoder
+	mode streamMode
 }
+
+// streamMode records how a Stream has been read so far.
+type streamMode uint8
+
+const (
+	modeUnused streamMode = iota
+	modeDecode            // Values, Stats, Collect or Schema
+	modeFrames            // Messages
+)
 
 // Stream begins decoding the gob stream from r. Decoding is lazy: nothing is
 // read from r until the iterator returned by Values is advanced, or a helper
 // like Collect or Schema drains the stream. Calling Types before advancing
 // returns an empty slice.
 func (ins *Inspector) Stream(r io.Reader) *Stream {
-	sd := newStreamDecoder(wrapWithLimit(r, ins.maxBytes))
-	vd := newValueDecoder(ins, sd)
-	return &Stream{sd: sd, vd: vd, skipCorrupt: ins.skipCorruptValues}
+	return &Stream{d: newDecoder(ins, r)}
 }
 
-// drainSeq returns a fresh iteration sequence backed by sd.r. Each call
-// produces a new closure that reads from wherever sd.r currently sits.
-func (s *Stream) drainSeq() iter.Seq2[Value, error] {
-	return func(yield func(Value, error) bool) {
+// begin claims the stream for a pass in mode m. A pass that reads the stream
+// from its start (Values, Messages, Stats) needs an unused stream; one that
+// drains the rest of a decoding pass (Collect, Schema) may also follow
+// another decoding pass. A fatal error from an earlier pass takes precedence
+// over ErrStreamConsumed.
+func (s *Stream) begin(m streamMode, fromStart bool) error {
+	if s.d.err != nil {
+		return s.d.err
+	}
+	if s.mode == modeUnused || (!fromStart && s.mode == m) {
+		s.mode = m
+		return nil
+	}
+	return ErrStreamConsumed
+}
+
+// failed returns an iterator that yields err once.
+func failed[T any](err error) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		var zero T
+		yield(zero, err)
+	}
+}
+
+// records returns an iterator over the stream's records from wherever it
+// currently stands, ending without error at a clean end of stream.
+func (s *Stream) records() iter.Seq2[record, error] {
+	return func(yield func(record, error) bool) {
 		for {
-			rawID, mr, _, err := s.sd.nextMessage()
+			rec, err := s.d.next()
 			if err == io.EOF {
 				return
 			}
-			if err != nil {
-				yield(nil, s.sd.decodeError(err, mr))
-				return
-			}
-			if rawID < 0 {
-				if err := s.sd.typeDefMessage(rawID, mr); err != nil {
-					yield(nil, s.sd.decodeError(err, mr))
-					return
-				}
-				continue
-			}
-			v, err := s.vd.decodeValueMessage(rawID, mr)
-			if err != nil {
-				if s.skipCorrupt && !s.sd.fatal {
-					s.skipCount++
-					continue
-				}
-				yield(nil, s.sd.decodeError(err, mr))
-				return
-			}
-			if !yield(v, nil) {
+			if !yield(rec, err) || err != nil {
 				return
 			}
 		}
 	}
+}
+
+// values projects records onto the decoded values.
+func (s *Stream) values() iter.Seq2[Value, error] {
+	return func(yield func(Value, error) bool) {
+		for rec, err := range s.records() {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if rec.kind == recordValue && !yield(rec.value, nil) {
+				return
+			}
+		}
+	}
+}
+
+// drain decodes the rest of the stream, discarding the values.
+func (s *Stream) drain() error {
+	for _, err := range s.records() {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Messages returns an iterator that yields one [MessageInfo] per length-
@@ -75,31 +115,29 @@ func (s *Stream) drainSeq() iter.Seq2[Value, error] {
 // cheap way to profile a stream (per-message byte count, type-ID distribution)
 // or to locate message boundaries for tooling that processes the raw frames.
 //
-// The stream is consumed by Messages just like by Values: you cannot call
-// Values on a stream after Messages has drained it, and you cannot call
-// Messages twice.
+// Messages reads the stream from its start, so it needs an unused Stream; on
+// any other it yields [ErrStreamConsumed]. Since it does not decode
+// anything, it does not register type definitions either: Types stays empty,
+// and a decoding pass cannot follow it. If you need both decoded values and
+// per-message framing, run Messages and Values over two Streams of the same
+// data.
 //
-// Unlike [Stream.Values], Messages does not register type definitions against
-// the decoder's type registry. If you need both decoded values and per-
-// message framing, use Values and call [Stream.TypeByID] / [Stream.Types] at
-// each step, or read the underlying Stream.Messages separately on a second
-// Inspector.Stream over a rewound reader.
+// A message whose type ID cannot be read ends the iteration with an error.
+// Messages reports frames, not records: an interface value that continues
+// into later messages appears as several messages, the later ones starting
+// with a type definition or with the interface's concrete type ID.
 func (s *Stream) Messages() iter.Seq2[MessageInfo, error] {
-	if s.consumed {
-		panic("gobspect: Messages called on an already-consumed Stream")
+	if err := s.begin(modeFrames, true); err != nil {
+		return failed[MessageInfo](err)
 	}
-	s.consumed = true
+	s.d.framesOnly = true
 	return func(yield func(MessageInfo, error) bool) {
-		for {
-			_, mr, info, err := s.sd.nextMessage()
-			if err == io.EOF {
-				return
-			}
+		for rec, err := range s.records() {
 			if err != nil {
-				yield(MessageInfo{}, s.sd.decodeError(err, mr))
+				yield(MessageInfo{}, err)
 				return
 			}
-			if !yield(info, nil) {
+			if !yield(rec.info, nil) {
 				return
 			}
 		}
@@ -111,6 +149,11 @@ func (s *Stream) Messages() iter.Seq2[MessageInfo, error] {
 // [*DecodeError]. A stream that ends partway through a message yields an
 // error matching [io.ErrUnexpectedEOF]; only a stream that ends cleanly
 // between messages ends the iteration without one.
+//
+// A value that fails to decode, in a message whose framing is intact, is not
+// fatal: the stream stands at the next message, and [Stream.Collect] can
+// carry on from there. [WithSkipCorruptValues] skips such values without
+// stopping. Any other error is fatal and returned again by every later call.
 //
 // Breaking out of the loop early is safe: no further messages are decoded.
 // The underlying reader may still have been read past the last yielded
@@ -125,13 +168,15 @@ func (s *Stream) Messages() iter.Seq2[MessageInfo, error] {
 // definitions seen so far. Callers may call Types() from inside the loop
 // body to look up the type definition for the value just received.
 //
-// A Stream is single-use. Calling Values on an already-consumed Stream panics.
+// Values reads the stream from its start, so it needs an unused Stream; on
+// any other it yields [ErrStreamConsumed] as its first and only element. To
+// finish a pass after breaking out of the loop, use Collect or Schema, or
+// range over the same iterator again: it continues where it stopped.
 func (s *Stream) Values() iter.Seq2[Value, error] {
-	if s.consumed {
-		panic("gobspect: Values called on an already-consumed Stream")
+	if err := s.begin(modeDecode, true); err != nil {
+		return failed[Value](err)
 	}
-	s.consumed = true
-	return s.drainSeq()
+	return s.values()
 }
 
 // Types returns the live slice of type definitions encountered so far, in the
@@ -147,31 +192,36 @@ func (s *Stream) Values() iter.Seq2[Value, error] {
 // The returned slice is owned by the Stream and must not be mutated. If a
 // stable snapshot is needed, the caller should copy it with slices.Clone.
 func (s *Stream) Types() []TypeInfo {
-	return s.sd.types
+	return s.d.types
 }
 
-// SkipCount reports the number of value messages silently skipped so far
-// because [WithSkipCorruptValues] is enabled and they failed to decode.
-// When WithSkipCorruptValues is disabled this is always zero.
-func (s *Stream) SkipCount() int { return s.skipCount }
+// SkipCount reports the number of values silently skipped so far because
+// [WithSkipCorruptValues] is enabled and they failed to decode. A skipped
+// value counts once, however many continuation messages it spanned. When
+// WithSkipCorruptValues is disabled this is always zero.
+func (s *Stream) SkipCount() int { return s.d.skipCount }
 
 // TypeByID returns the TypeInfo for the given stream-scoped type ID, if known.
 func (s *Stream) TypeByID(id int) (TypeInfo, bool) {
-	idx, ok := s.sd.byID[id]
+	idx, ok := s.d.byID[id]
 	if !ok {
 		return TypeInfo{}, false
 	}
-	return s.sd.types[idx], true
+	return s.d.types[idx], true
 }
 
 // Collect drains the remainder of the stream and returns all decoded values.
 // If Values has been partially consumed, Collect returns only the values that
-// had not yet been yielded. On error, returns the values collected before the
-// error alongside it.
+// had not yet been yielded, and after a pass that reached the end of the
+// stream it returns none. On error, returns the values collected before the
+// error alongside it. After Messages it returns [ErrStreamConsumed], and
+// after a fatal error that same error.
 func (s *Stream) Collect() ([]Value, error) {
-	s.consumed = true
+	if err := s.begin(modeDecode, false); err != nil {
+		return nil, err
+	}
 	var values []Value
-	for v, err := range s.drainSeq() {
+	for v, err := range s.values() {
 		if err != nil {
 			return values, err
 		}
@@ -185,16 +235,17 @@ func (s *Stream) Collect() ([]Value, error) {
 // discarded at once, so memory does not grow with the number of values; only
 // type information survives. Returns the partial schema alongside any error.
 //
+// Like Collect, Schema may follow a partial Values iteration or Stats; it
+// still covers every type definition since the start of the stream. After
+// Messages it returns [ErrStreamConsumed], and after a fatal error that same
+// error, each alongside the schema of the types seen so far.
+//
 // Value bodies are still decoded in full, because the definitions an
 // interface value needs can arrive in the middle of it.
 func (s *Stream) Schema() (*Schema, error) {
-	s.consumed = true
-	var err error
-	for _, e := range s.drainSeq() {
-		if e != nil {
-			err = e
-			break
-		}
+	err := s.begin(modeDecode, false)
+	if err == nil {
+		err = s.drain()
 	}
-	return FormatSchema(s.sd.types), err
+	return FormatSchema(s.d.types), err
 }

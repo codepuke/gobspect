@@ -8,6 +8,12 @@ import (
 	"slices"
 )
 
+// byteReadReader satisfies both io.Reader and io.ByteReader.
+type byteReadReader interface {
+	io.Reader
+	io.ByteReader
+}
+
 // countingReader wraps a byteReadReader and tracks the total number of bytes
 // read. When limit > 0, ReadByte and Read also return an error once the total
 // crosses limit.
@@ -23,8 +29,8 @@ func (cr *countingReader) ReadByte() (byte, error) {
 		cr.n++
 		if cr.limit > 0 && cr.n > cr.limit {
 			// Return the byte alongside the error, consistent with Read which
-			// returns n > 0 alongside the limit error.  All callers in the
-			// decode path (decodeUint and friends) check err before using b,
+			// returns n > 0 alongside the limit error.  The caller in the
+			// decode path (readUint, the only one) checks err before using b,
 			// so neither behavior causes correctness problems — but returning
 			// b makes the contract uniform.
 			return b, fmt.Errorf("stream exceeds MaxBytes limit of %d", cr.limit)
@@ -131,32 +137,55 @@ func (ins *Inspector) RegisterUnnamedDecoder(dec DecoderFunc) {
 
 // — Stream state ————————————————————————————————————————————————————————————
 
-// byteReadReader satisfies both io.Reader and io.ByteReader.
-type byteReadReader interface {
-	io.Reader
-	io.ByteReader
-}
+// decoder holds the state of one stream: the source, the type registry, the
+// message being read, and the working state of the value being decoded.
+// Every Stream accessor reads the stream through decoder.next.
+type decoder struct {
+	ins *Inspector
+	r   *countingReader
 
-// streamDecoder holds per-stream state: the type registry and the source reader.
-type streamDecoder struct {
-	r           *countingReader
 	registry    map[int]wireTypeDef // type ID → wireTypeDef
 	types       []TypeInfo          // accumulated in definition order
 	byID        map[int]int         // type ID → index in types
 	pendingRefs map[int][]*TypeRef  // type ID → refs awaiting that ID's name
-	msgIdx      int                 // index of the next message to read
+
+	msg    cursor // the message being decoded; continuations replace it
+	msgIdx int    // index of the next message to read
+
+	// onMessage, when set, is called for every message read: the first
+	// message of each record and every continuation message an interface
+	// value pulls in.
+	onMessage func(MessageInfo)
+
+	framesOnly  bool // read message frames without decoding them
+	skipCorrupt bool // skip value messages that fail to decode
+	skipCount   int
+
 	// fatal is set once a failure has left the stream impossible to resume:
-	// a framing or I/O error, or a bad type-definition message. Skip mode
-	// never skips past it.
+	// a framing or I/O error, an unreadable type ID, or a bad type
+	// definition. Skip mode never skips past it, and next turns it into err.
 	fatal bool
+	// err is the fatal error, returned again by every later call to next.
+	err error
+	// eof is set once the stream has ended cleanly, so next does not read
+	// the source again.
+	eof bool
+
+	depth int // value nesting depth
+	// allocBudget is how many more container elements the value being
+	// decoded may pre-allocate; see capFor.
+	allocBudget int
 }
 
-func newStreamDecoder(r *countingReader) *streamDecoder {
-	return &streamDecoder{
-		r:           r,
+// newDecoder returns a decoder for the stream read from r, configured by ins.
+func newDecoder(ins *Inspector, r io.Reader) *decoder {
+	return &decoder{
+		ins:         ins,
+		r:           wrapWithLimit(r, ins.maxBytes),
 		registry:    make(map[int]wireTypeDef),
 		byID:        make(map[int]int),
 		pendingRefs: make(map[int][]*TypeRef),
+		skipCorrupt: ins.skipCorruptValues,
 	}
 }
 
@@ -182,43 +211,131 @@ func typeDefID(rawID int64) (int, error) {
 	return int(-rawID), nil
 }
 
-// readMessage reads the next length-prefixed message and points mr at its
-// body. It returns a bare io.EOF only when the stream ends cleanly at a
-// message boundary. Every other failure is a *DecodeError positioned where
-// reading stopped, and marks the stream fatal: once framing is lost, nothing
-// after it can be trusted. On failure mr is left unchanged.
-func (sd *streamDecoder) readMessage(mr *messageReader) error {
-	start := sd.r.bytesRead()
-	n, err := decodeUint(sd.r)
-	if err == io.EOF && sd.r.bytesRead() == start {
-		return io.EOF
+// — The message loop ————————————————————————————————————————————————————————
+
+// recordKind classifies a record.
+type recordKind uint8
+
+const (
+	recordFrame   recordKind = iota // a message read without decoding it
+	recordTypeDef                   // a type-definition message, registered
+	recordValue                     // a top-level value, decoded
+	recordSkipped                   // a value that failed to decode, skipped
+)
+
+// record is one step through the stream: a type-definition message, a
+// top-level value together with any continuation messages it pulled in, a
+// value skipped under WithSkipCorruptValues, or, when only frames are read,
+// one message.
+type record struct {
+	kind  recordKind
+	info  MessageInfo // the record's first message
+	value Value       // set for recordValue
+}
+
+// next reads the next record. It returns io.EOF at a clean end of stream;
+// any other error is a *DecodeError. A fatal error is also kept and
+// returned by every later call, so nothing reads on from a position the
+// stream can no longer be trusted at.
+func (d *decoder) next() (record, error) {
+	if d.err != nil {
+		return record{}, d.err
+	}
+	if d.eof {
+		return record{}, io.EOF
+	}
+	rec, err := d.step()
+	switch {
+	case err == io.EOF:
+		d.eof = true
+	case err != nil && d.fatal:
+		d.err = err
+	}
+	return rec, err
+}
+
+// step reads and processes one record for next.
+func (d *decoder) step() (record, error) {
+	info, err := d.readMessage(&d.msg)
+	if err != nil {
+		return record{}, err
+	}
+	rec := record{kind: recordFrame, info: info}
+	rawID, err := d.msg.int()
+	if err != nil {
+		d.fatal = true
+		return rec, d.decodeError(fmt.Errorf("reading type ID: %w", err))
+	}
+	switch {
+	case d.framesOnly:
+	case rawID < 0:
+		rec.kind = recordTypeDef
+		if err := d.typeDefMessage(rawID, &d.msg); err != nil {
+			d.fatal = true
+			return rec, d.decodeError(err)
+		}
+	default:
+		v, err := d.decodeValueMessage(rawID, &d.msg)
+		if err != nil {
+			if d.fatal || !d.skipCorrupt {
+				return rec, d.decodeError(err)
+			}
+			d.skipCount++
+			rec.kind = recordSkipped
+			return rec, nil
+		}
+		rec.kind, rec.value = recordValue, v
+	}
+	return rec, nil
+}
+
+// readMessage reads the next length-prefixed message, points c at its body
+// and reports it to onMessage. It returns a bare io.EOF only when the stream
+// ends cleanly at a message boundary. Every other failure is a *DecodeError
+// positioned where reading stopped, and is fatal: once framing is lost,
+// nothing after it can be trusted. On failure c is left unchanged.
+func (d *decoder) readMessage(c *cursor) (MessageInfo, error) {
+	start := d.r.bytesRead()
+	n, err := readUint(d.r)
+	if err == io.EOF && d.r.bytesRead() == start {
+		return MessageInfo{}, io.EOF
 	}
 	if err == nil && n > maxMessageLen {
 		err = fmt.Errorf("message length %d exceeds sanity limit", n)
 	}
-	if err == nil && sd.r.limit > 0 && int64(n) > sd.r.limit-sd.r.n {
-		err = fmt.Errorf("message length %d exceeds MaxBytes limit of %d", n, sd.r.limit)
+	if err == nil && d.r.limit > 0 && int64(n) > d.r.limit-d.r.n {
+		err = fmt.Errorf("message length %d exceeds MaxBytes limit of %d", n, d.r.limit)
 	}
 	if err != nil {
-		return sd.framingError(fmt.Errorf("reading message length: %w", err))
+		return MessageInfo{}, d.framingError(fmt.Errorf("reading message length: %w", err))
 	}
-	body, err := readBody(sd.r, int(n))
+	body, err := readBody(d.r, int(n))
 	if err != nil {
 		if err == io.EOF { // nothing of the body arrived
 			err = io.ErrUnexpectedEOF
 		}
-		return sd.framingError(fmt.Errorf("reading message body: %w", err))
+		return MessageInfo{}, d.framingError(fmt.Errorf("reading message body: %w", err))
 	}
-	mr.reset(body, sd.msgIdx, start, sd.r.bytesRead()-int64(n))
-	sd.msgIdx++
-	return nil
+	*c = cursor{buf: body, index: d.msgIdx, start: d.r.bytesRead() - int64(n)}
+	info := MessageInfo{Index: d.msgIdx, Offset: start, BodyLen: len(body), Body: body}
+	// Peek at the type ID; whoever reads the message decodes it again and
+	// reports it if it is unreadable.
+	peek := *c
+	if id, err := peek.int(); err == nil {
+		info.TypeID = int(id)
+	}
+	d.msgIdx++
+	if d.onMessage != nil {
+		d.onMessage(info)
+	}
+	return info, nil
 }
 
 // framingError marks the stream fatal and positions err at the message being
 // read.
-func (sd *streamDecoder) framingError(err error) *DecodeError {
-	sd.fatal = true
-	return &DecodeError{Message: sd.msgIdx, Offset: sd.r.bytesRead(), Err: err}
+func (d *decoder) framingError(err error) *DecodeError {
+	d.fatal = true
+	return &DecodeError{Message: d.msgIdx, Offset: d.r.bytesRead(), Err: err}
 }
 
 // readBody reads an n-byte message body. Bodies up to msgChunk are read into
@@ -246,45 +363,21 @@ func readBody(r io.Reader, n int) ([]byte, error) {
 	return buf, nil
 }
 
-// nextMessage reads the next stream message and its signed type ID: negative
-// for a type definition, positive for a value. The returned reader is
-// positioned after the type ID. It returns a bare io.EOF at a clean end of
-// stream.
-func (sd *streamDecoder) nextMessage() (rawID int64, mr *messageReader, info MessageInfo, err error) {
-	mr = new(messageReader)
-	if err := sd.readMessage(mr); err != nil {
-		return 0, nil, MessageInfo{}, err
-	}
-	info = MessageInfo{
-		Index:   mr.index,
-		Offset:  mr.frameStart,
-		BodyLen: len(mr.body),
-		Body:    mr.body,
-	}
-	rawID, err = decodeInt(mr)
-	if err != nil {
-		return 0, mr, info, fmt.Errorf("reading type ID: %w", err)
-	}
-	info.TypeID = int(rawID)
-	return rawID, mr, info, nil
-}
-
-// continueValue swaps the next message into r, for a value whose interface
+// continueValue points c at the next message, for a value whose interface
 // type sequence ran off the end of the current one. The stream ending here
 // is a truncation, and any failure is fatal.
-func (sd *streamDecoder) continueValue(r *messageReader) error {
-	err := sd.readMessage(r)
+func (d *decoder) continueValue(c *cursor) error {
+	_, err := d.readMessage(c)
 	if err == io.EOF {
-		err = sd.framingError(fmt.Errorf("reading continuation message: %w", io.ErrUnexpectedEOF))
+		err = d.framingError(fmt.Errorf("reading continuation message: %w", io.ErrUnexpectedEOF))
 	}
 	return err
 }
 
 // decodeError converts err into the *DecodeError a Stream returns. Unless
-// err is already positioned (a framing failure), it is placed where mr
-// stopped reading. mr may be nil only for a framing failure: readMessage
-// returns nothing else without a message.
-func (sd *streamDecoder) decodeError(err error, mr *messageReader) error {
+// err is already positioned (a framing failure), it is placed where d.msg
+// stopped reading.
+func (d *decoder) decodeError(err error) *DecodeError {
 	var path string
 	if pe, ok := err.(*pathError); ok {
 		path, err = pe.path(), pe.err
@@ -293,31 +386,31 @@ func (sd *streamDecoder) decodeError(err error, mr *messageReader) error {
 		de.Path = path
 		return de
 	}
-	return &DecodeError{Message: mr.index, Offset: mr.offset(), Path: path, Err: err}
+	return &DecodeError{Message: d.msg.index, Offset: d.msg.offset(), Path: path, Err: err}
 }
 
-// processTypeDef decodes the wireType for rawID from r and registers it.
-func (sd *streamDecoder) processTypeDef(rawID int64, r io.ByteReader) error {
+// processTypeDef decodes the wireType for rawID from c and registers it.
+func (d *decoder) processTypeDef(rawID int64, c *cursor) error {
 	id, err := typeDefID(rawID)
 	if err != nil {
 		return err
 	}
-	def, err := decodeWireType(r)
+	def, err := decodeWireType(c)
 	if err != nil {
 		return fmt.Errorf("decoding wireType for type ID %d: %w", id, err)
 	}
-	return sd.registerAndResolve(id, def)
+	return d.registerAndResolve(id, def)
 }
 
 // typeDefMessage registers the definition that makes up the body of a
 // type-definition message. Like the stdlib decoder, it rejects bytes after
 // the definition: only a definition inside an interface value may be
 // followed by more data.
-func (sd *streamDecoder) typeDefMessage(rawID int64, mr *messageReader) error {
-	if err := sd.processTypeDef(rawID, mr); err != nil {
+func (d *decoder) typeDefMessage(rawID int64, c *cursor) error {
+	if err := d.processTypeDef(rawID, c); err != nil {
 		return err
 	}
-	if n := mr.Len(); n > 0 {
+	if n := c.len(); n > 0 {
 		return fmt.Errorf("%d bytes of extra data after type definition", n)
 	}
 	return nil
@@ -332,35 +425,35 @@ func (sd *streamDecoder) typeDefMessage(rawID int64, mr *messageReader) error {
 // definitions are rejected, matching the stdlib decoder: accepting either
 // would let a stream make TypeByID and Schema disagree with how values are
 // actually decoded.
-func (sd *streamDecoder) registerAndResolve(id int, def wireTypeDef) error {
+func (d *decoder) registerAndResolve(id int, def wireTypeDef) error {
 	if id < firstUserTypeID {
 		return fmt.Errorf("type definition for reserved ID %d", id)
 	}
-	if _, dup := sd.registry[id]; dup {
+	if _, dup := d.registry[id]; dup {
 		return fmt.Errorf("duplicate definition for type ID %d", id)
 	}
-	ti, err := sd.wireTypeToTypeInfo(id, def)
+	ti, err := d.wireTypeToTypeInfo(id, def)
 	if err != nil {
 		return fmt.Errorf("converting wireType to TypeInfo for ID %d: %w", id, err)
 	}
-	sd.registry[id] = def
+	d.registry[id] = def
 	// Back-fill the TypeRefs that were waiting for this ID, including any the
 	// conversion above just made for a self-reference. Duplicate IDs are
 	// rejected above, so this is the only definition the waiters can get.
 	if name := wireTypeDefName(def); name != "" {
-		for _, ref := range sd.pendingRefs[id] {
+		for _, ref := range d.pendingRefs[id] {
 			ref.Name = name
 		}
 	}
-	delete(sd.pendingRefs, id)
-	sd.byID[id] = len(sd.types)
-	sd.types = append(sd.types, ti)
+	delete(d.pendingRefs, id)
+	d.byID[id] = len(d.types)
+	d.types = append(d.types, ti)
 	return nil
 }
 
 // wireTypeToTypeInfo converts an internal wireTypeDef to the public TypeInfo.
 // It resolves TypeRef names from the registry where possible.
-func (sd *streamDecoder) wireTypeToTypeInfo(id int, def wireTypeDef) (TypeInfo, error) {
+func (d *decoder) wireTypeToTypeInfo(id int, def wireTypeDef) (TypeInfo, error) {
 	switch {
 	case def.ArrayT != nil:
 		t := def.ArrayT
@@ -368,7 +461,7 @@ func (sd *streamDecoder) wireTypeToTypeInfo(id int, def wireTypeDef) (TypeInfo, 
 			ID:   id,
 			Name: t.Common.Name,
 			Kind: KindArray,
-			Elem: sd.resolveRef(t.Elem),
+			Elem: d.resolveRef(t.Elem),
 			Len:  t.Len,
 		}, nil
 
@@ -378,7 +471,7 @@ func (sd *streamDecoder) wireTypeToTypeInfo(id int, def wireTypeDef) (TypeInfo, 
 			ID:   id,
 			Name: t.Common.Name,
 			Kind: KindSlice,
-			Elem: sd.resolveRef(t.Elem),
+			Elem: d.resolveRef(t.Elem),
 		}, nil
 
 	case def.MapT != nil:
@@ -387,8 +480,8 @@ func (sd *streamDecoder) wireTypeToTypeInfo(id int, def wireTypeDef) (TypeInfo, 
 			ID:   id,
 			Name: t.Common.Name,
 			Kind: KindMap,
-			Key:  sd.resolveRef(t.Key),
-			Elem: sd.resolveRef(t.Elem),
+			Key:  d.resolveRef(t.Key),
+			Elem: d.resolveRef(t.Elem),
 		}, nil
 
 	case def.StructT != nil:
@@ -434,17 +527,17 @@ func (sd *streamDecoder) wireTypeToTypeInfo(id int, def wireTypeDef) (TypeInfo, 
 // if the type is already known (builtin or previously defined). Refs to
 // not-yet-defined IDs are indexed in pendingRefs so registerAndResolve can
 // fill the name in O(1) when the definition arrives.
-func (sd *streamDecoder) resolveRef(id int) *TypeRef {
+func (d *decoder) resolveRef(id int) *TypeRef {
 	ref := &TypeRef{ID: id}
 	if name, ok := builtinTypeName(id); ok {
 		ref.Name = name
 		return ref
 	}
-	if def, ok := sd.registry[id]; ok {
+	if def, ok := d.registry[id]; ok {
 		ref.Name = wireTypeDefName(def)
 		return ref
 	}
-	sd.pendingRefs[id] = append(sd.pendingRefs[id], ref)
+	d.pendingRefs[id] = append(d.pendingRefs[id], ref)
 	return ref
 }
 

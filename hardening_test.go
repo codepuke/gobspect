@@ -322,7 +322,7 @@ func TestHostile_WireTypeVariantCount(t *testing.T) {
 // definition that fails conversion is not left in the registry that value
 // decoding consults while missing from Types.
 func TestRegisterAndResolve_RejectedDefinitionLeavesNoTrace(t *testing.T) {
-	sd := newStreamDecoder(wrapWithLimit(bytes.NewReader(nil), 0))
+	sd := newDecoder(New(), bytes.NewReader(nil))
 	require.Error(t, sd.registerAndResolve(65, wireTypeDef{}))
 	assert.NotContains(t, sd.registry, 65)
 	assert.Empty(t, sd.types)

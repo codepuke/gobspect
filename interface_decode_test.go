@@ -91,7 +91,7 @@ func fieldByName(sv gobspect.StructValue, name string) (gobspect.Value, bool) {
 }
 
 // gobUintEncode encodes v using gob's variable-length unsigned integer format.
-// This mirrors decodeUint in wire.go so that splitGobMessages can parse the
+// This mirrors readUint in wire.go so that splitGobMessages can parse the
 // stream without importing internal symbols.
 func gobUintEncode(v uint64) []byte {
 	if v <= 0x7F {
