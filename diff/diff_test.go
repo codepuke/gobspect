@@ -118,7 +118,10 @@ func TestDiff_Slice_PositionAlign(t *testing.T) {
 func TestDiff_InterfaceUnwrap(t *testing.T) {
 	a := gobspect.InterfaceValue{TypeName: "any", Value: gobspect.IntValue{V: 7}}
 	b := gobspect.IntValue{V: 7}
-	assert.Nil(t, diff.Diff(a, b), "interface wrapper should not affect equality")
+	assert.Equal(t, diff.Changed{Before: a, After: b}, diff.Diff(a, b),
+		"a wrapper on one side is a change, shown with the wrapper")
+	assert.Nil(t, diff.Diff(a, b, diff.WithComparer(gobspect.Comparer{IgnoreInterfaceTypeName: true})),
+		"ignoring interface type names drops the wrapper")
 }
 
 func TestDiffStreams_IndexAligned(t *testing.T) {
@@ -415,7 +418,7 @@ func TestDiff_Slice_Of_Structs_Positional(t *testing.T) {
 	assert.True(t, added, "position 3 should be Added")
 
 	// And the reverse direction: shortening the slice yields a Removed.
-	short := gobspect.SliceValue{Elems: []gobspect.Value{mk("A1", 1), mk("B2", 2)}}
+	short := gobspect.SliceValue{ElemType: "LineItem", Elems: []gobspect.Value{mk("A1", 1), mk("B2", 2)}}
 	d2 := diff.Diff(a, short)
 	sd2, ok := d2.(diff.SliceDelta)
 	require.True(t, ok)
@@ -460,8 +463,8 @@ func TestDiff_Map_Of_Structs_ByKey(t *testing.T) {
 	assert.True(t, charlieAdded, "charlie should be Added")
 }
 
-// TestDiff_InterfaceWrapping_InsideComposites verifies that InterfaceValue is
-// unwrapped transparently at every depth, not just the root.
+// TestDiff_InterfaceWrapping_InsideComposites verifies that InterfaceValue
+// layers are handled alike at every depth, not just the root.
 func TestDiff_InterfaceWrapping_InsideComposites(t *testing.T) {
 	wrap := func(s gobspect.StructValue) gobspect.Value {
 		return gobspect.InterfaceValue{TypeName: "any", Value: s}
@@ -473,8 +476,14 @@ func TestDiff_InterfaceWrapping_InsideComposites(t *testing.T) {
 	aWrapped := gobspect.SliceValue{ElemType: "any", Elems: []gobspect.Value{wrap(p1), wrap(p2)}}
 	bUnwrapped := gobspect.SliceValue{ElemType: "any", Elems: []gobspect.Value{p1, p2}}
 
-	// A one-sided wrapper is a difference under the default Comparer.
-	assert.False(t, gobspect.Equal(aWrapped, bUnwrapped))
+	// A one-sided wrapper is a difference under the default Comparer, at
+	// each position, and nothing once interface type names are ignored.
+	d0 := diff.Diff(aWrapped, bUnwrapped)
+	require.IsType(t, diff.SliceDelta{}, d0)
+	assert.Len(t, d0.(diff.SliceDelta).Elems, 2)
+	ignore := diff.WithComparer(gobspect.Comparer{IgnoreInterfaceTypeName: true})
+	assert.Nil(t, diff.Diff(aWrapped, bUnwrapped, ignore),
+		"InterfaceValue wrapping must not register as a difference when names are ignored")
 
 	// Now modify one wrapped struct: the delta should point to the mutated slot.
 	p2b := structVal("Payload", strField("Note", "three"))

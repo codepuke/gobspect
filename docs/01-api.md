@@ -430,7 +430,7 @@ Six subpackages build on the core AST.
 
 :::examples query-get
 
-**`github.com/codepuke/gobspect/diff`** — structural diffing of two `Value` trees or two streams. Produces a `Delta` AST mirroring the input structure, with text, color, and JSON rendering, plus `HasChanges` for quick regression checks. Equality follows a `gobspect.Comparer`.
+**`github.com/codepuke/gobspect/diff`** — structural diffing of two `Value` trees or two streams. Produces a `Delta` AST mirroring the input structure, with text, color, and JSON rendering, plus `HasChanges` for quick regression checks. `diff.WithComparer` sets the `gobspect.Comparer` that decides equality, and a delta is empty exactly when that comparer calls the values equal: an interface's concrete type changing is a change unless the comparer ignores interface type names. Struct fields match by name and map entries by key, with map deltas in key order; slices, arrays and streams align by position. Gob omits zero-valued struct fields, so a field changed to its zero value shows as removed. `DiffSeq` diffs two `iter.Seq2[Value, error]` sequences, such as two streams' `Values()`, one position at a time without collecting either, and `WriteStream` and `WriteStreamJSON` render its deltas as they arrive. Values in the JSON form are embedded exactly as `ToJSON` renders them.
 
 **`github.com/codepuke/gobspect/sortval`** — sorting utilities for sequences of `Value` nodes, with multi-key `SortSpec` support and a parser for CLI-style sort flags.
 

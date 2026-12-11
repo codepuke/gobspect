@@ -96,15 +96,14 @@ func FuzzCompareDiff(f *testing.F) {
 				}
 			}
 
-			eq := gobspect.Equal(a, b)
-
-			// Diff is permitted to be more forgiving than Equal
-			// (it matches struct fields by name rather than by position), so
-			// only the Equal-implies-no-changes direction holds.
-			d := diff.Diff(a, b)
-			if eq && diff.HasChanges(d) {
-				t.Fatalf("Equal says equal but Diff reports changes at index %d", i)
+			// Diff reports a change exactly when the comparer says the
+			// values differ, under every setting.
+			for _, c := range comparers {
+				if eq, d := c.Equal(a, b), diff.Diff(a, b, diff.WithComparer(c)); eq != (d == nil) {
+					t.Fatalf("Equal = %v but Diff = %#v at index %d under %+v", eq, d, i, c)
+				}
 			}
+			d := diff.Diff(a, b)
 			if diff.HasChanges(diff.Diff(a, a)) {
 				t.Fatalf("Diff(a, a) reports changes at index %d", i)
 			}

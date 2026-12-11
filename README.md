@@ -166,7 +166,7 @@ for m, err := range ins.Stream(r).Messages() {
 
 ### Structural diff
 
-The `gobspect/diff` subpackage compares two `Value` trees or two streams position-by-position, producing a `Delta` AST that can be rendered as text or JSON. The CLI exposes it via `gq -diff old.gob -f new.gob`, which exits 0 when the streams are identical, 1 when there are changes, and 2 on error, like `diff(1)`.
+The `gobspect/diff` subpackage compares two `Value` trees or two streams position-by-position, producing a `Delta` AST that can be rendered as text or JSON. A delta is empty exactly when the values are equal under the `Comparer` passed with `diff.WithComparer` (the zero `Comparer` by default), so a change of the concrete type held in an interface is a change unless the comparer ignores interface type names. `diff.DiffSeq` diffs two value sequences, such as two `Stream.Values()`, holding one value of each at a time, and `WriteStream`/`WriteStreamJSON` render its deltas as they arrive. Because gob omits zero-valued struct fields, a field changed to its zero value shows as removed. The CLI exposes it via `gq -diff old.gob -f new.gob`, which exits 0 when the streams are identical, 1 when there are changes, and 2 on error, like `diff(1)`.
 
 ### Compressed streams
 

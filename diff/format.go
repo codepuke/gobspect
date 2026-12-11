@@ -1,9 +1,11 @@
 package diff
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"iter"
 	"strings"
 	"unicode/utf8"
 
@@ -56,17 +58,44 @@ func FormatTo(w io.Writer, d Delta, opts ...FormatOption) error {
 // FormatStream renders a StreamDelta as indexed entries. The per-entry "[N]"
 // marker is styled with ColorScheme.Index when color is configured.
 func FormatStream(sd StreamDelta, opts ...FormatOption) string {
-	if len(sd.Entries) == 0 {
-		return ""
-	}
-	cfg := buildConfig(opts)
 	var b strings.Builder
-	for _, e := range sd.Entries {
+	_, _ = WriteStream(&b, entriesSeq(sd.Entries), opts...) // a strings.Builder does not fail
+	return b.String()
+}
+
+// WriteStream writes the deltas seq yields to w as [FormatStream] renders
+// them, each as soon as seq yields it, so that a [DiffSeq] can be rendered
+// without collecting it. It returns the number of deltas written and the
+// first error from seq or w.
+func WriteStream(w io.Writer, seq iter.Seq2[ElemDelta, error], opts ...FormatOption) (int, error) {
+	cfg := buildConfig(opts)
+	n := 0
+	var b strings.Builder
+	for e, err := range seq {
+		if err != nil {
+			return n, err
+		}
+		b.Reset()
 		b.WriteString(cfg.color.Index.Apply(fmt.Sprintf("[%d]", e.Index)))
 		b.WriteByte('\n')
 		writeDelta(&b, e.Delta, "  ", cfg)
+		if _, err := io.WriteString(w, b.String()); err != nil {
+			return n, err
+		}
+		n++
 	}
-	return b.String()
+	return n, nil
+}
+
+// entriesSeq yields the entries of a StreamDelta.
+func entriesSeq(entries []ElemDelta) iter.Seq2[ElemDelta, error] {
+	return func(yield func(ElemDelta, error) bool) {
+		for _, e := range entries {
+			if !yield(e, nil) {
+				return
+			}
+		}
+	}
 }
 
 func writeDelta(b *strings.Builder, d Delta, indent string, cfg *formatConfig) {
@@ -168,8 +197,10 @@ func oneLine(v gobspect.Value) string {
 }
 
 // ToJSON serializes a Delta as a discriminated-union JSON document. Each
-// node carries a "kind" field identifying which Delta variant it is.
-// JSON output is always plain; color options do not apply.
+// node carries a "kind" field identifying which Delta variant it is, and
+// each value is embedded as [gobspect.ToJSON] renders it, unchanged, so no
+// number loses precision. JSON output is always plain; color options do
+// not apply.
 func ToJSON(d Delta) ([]byte, error) { return json.Marshal(deltaToMap(d)) }
 
 // ToJSONIndent is like ToJSON with indentation.
@@ -177,28 +208,82 @@ func ToJSONIndent(d Delta, prefix, indent string) ([]byte, error) {
 	return json.MarshalIndent(deltaToMap(d), prefix, indent)
 }
 
-// StreamToJSON serializes a StreamDelta.
-func StreamToJSON(sd StreamDelta) ([]byte, error) {
-	entries := make([]map[string]any, 0, len(sd.Entries))
-	for _, e := range sd.Entries {
-		entries = append(entries, map[string]any{
-			"index": e.Index,
-			"delta": deltaToMap(e.Delta),
-		})
-	}
-	return json.Marshal(map[string]any{"entries": entries})
-}
+// StreamToJSON serializes a StreamDelta as {"entries": [{"index": N,
+// "delta": ...}, ...]}, on one line.
+func StreamToJSON(sd StreamDelta) ([]byte, error) { return json.Marshal(streamToMap(sd.Entries)) }
 
 // StreamToJSONIndent is like StreamToJSON with indentation.
 func StreamToJSONIndent(sd StreamDelta, prefix, indent string) ([]byte, error) {
-	entries := make([]map[string]any, 0, len(sd.Entries))
-	for _, e := range sd.Entries {
-		entries = append(entries, map[string]any{
-			"index": e.Index,
-			"delta": deltaToMap(e.Delta),
-		})
+	return json.MarshalIndent(streamToMap(sd.Entries), prefix, indent)
+}
+
+// WriteStreamJSON writes the deltas seq yields to w as the document
+// [StreamToJSON] produces, each entry as soon as seq yields it, so that a
+// [DiffSeq] can be serialized without collecting it. With an empty indent
+// the document is compact, as StreamToJSON writes it; otherwise it is
+// indented as StreamToJSONIndent indents it with an empty prefix. No
+// newline follows the document. It returns the number of deltas written and
+// the first error from seq, w or the encoding; after an error the document
+// is incomplete.
+func WriteStreamJSON(w io.Writer, seq iter.Seq2[ElemDelta, error], indent string) (int, error) {
+	open, sep, closeEmpty, closeFull := `{"entries":[`, ",", "]}", "]}"
+	entryPrefix := ""
+	if indent != "" {
+		entryPrefix = indent + indent
+		open = "{\n" + indent + `"entries": [`
+		sep = ","
+		closeEmpty = "]\n}"
+		closeFull = "\n" + indent + "]\n}"
 	}
-	return json.MarshalIndent(map[string]any{"entries": entries}, prefix, indent)
+	if _, err := io.WriteString(w, open); err != nil {
+		return 0, err
+	}
+	n := 0
+	var buf bytes.Buffer
+	for e, err := range seq {
+		if err != nil {
+			return n, err
+		}
+		var doc []byte
+		if indent == "" {
+			doc, err = json.Marshal(entryToMap(e))
+		} else {
+			doc, err = json.MarshalIndent(entryToMap(e), entryPrefix, indent)
+		}
+		if err != nil {
+			return n, fmt.Errorf("encoding delta %d: %w", e.Index, err)
+		}
+		buf.Reset()
+		if n > 0 {
+			buf.WriteString(sep)
+		}
+		if indent != "" {
+			buf.WriteString("\n" + entryPrefix)
+		}
+		buf.Write(doc)
+		if _, err := w.Write(buf.Bytes()); err != nil {
+			return n, err
+		}
+		n++
+	}
+	end := closeFull
+	if n == 0 {
+		end = closeEmpty
+	}
+	_, err := io.WriteString(w, end)
+	return n, err
+}
+
+func streamToMap(entries []ElemDelta) map[string]any {
+	out := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, entryToMap(e))
+	}
+	return map[string]any{"entries": out}
+}
+
+func entryToMap(e ElemDelta) map[string]any {
+	return map[string]any{"index": e.Index, "delta": deltaToMap(e.Delta)}
 }
 
 func deltaToMap(d Delta) map[string]any {
@@ -245,6 +330,9 @@ func elemDeltasToJSON(elems []ElemDelta) []map[string]any {
 	return out
 }
 
+// valueToJSON embeds gobspect.ToJSON's rendering of v as it is. Decoding it
+// into an any first would turn every number into a float64, losing integers
+// past 2^53.
 func valueToJSON(v gobspect.Value) any {
 	if v == nil {
 		return nil
@@ -253,9 +341,5 @@ func valueToJSON(v gobspect.Value) any {
 	if err != nil {
 		return map[string]any{"error": err.Error()}
 	}
-	var out any
-	if err := json.Unmarshal(b, &out); err != nil {
-		return map[string]any{"error": err.Error()}
-	}
-	return out
+	return json.RawMessage(b)
 }
