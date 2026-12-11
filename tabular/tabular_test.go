@@ -95,6 +95,29 @@ func TestPrinter_InterfaceWrappedBytesHonorFormat(t *testing.T) {
 	assert.Equal(t, "yv4=", lines[1], "interface-wrapped bytes must use the base64 format, not hex")
 }
 
+// TestPrinter_NestedInterfaceUnwrap verifies that every interface layer is
+// peeled, not just the outermost one: a struct behind two wrappers still
+// becomes a struct row, and bytes behind two wrappers still honor the
+// configured format.
+func TestPrinter_NestedInterfaceUnwrap(t *testing.T) {
+	wrap2 := func(v gobspect.Value) gobspect.Value {
+		return gobspect.InterfaceValue{TypeName: "outer", Value: gobspect.InterfaceValue{TypeName: "inner", Value: v}}
+	}
+
+	var buf bytes.Buffer
+	p := tabular.NewPrinter(&buf, tabular.WithBytesFormat(gobspect.BytesBase64))
+	row := gobspect.StructValue{Fields: []gobspect.Field{
+		{Name: "Name", Value: gobspect.StringValue{V: "alice"}},
+		{Name: "Blob", Value: wrap2(gobspect.BytesValue{V: []byte{0xca, 0xfe}})},
+	}}
+	require.NoError(t, p.WriteValue(wrap2(row)))
+	require.NoError(t, p.Flush())
+
+	assert.Equal(t, "Name,Blob\nalice,yv4=\n", buf.String())
+	assert.Equal(t, "inner", tabular.CellString(wrap2(gobspect.StringValue{V: "inner"})))
+	assert.Empty(t, tabular.CellString(gobspect.InterfaceValue{TypeName: "nil"}), "a nil interface is an empty cell")
+}
+
 // — Printer tests ————————————————————————————————————————————————————————————
 
 func TestPrinterCSVStruct(t *testing.T) {

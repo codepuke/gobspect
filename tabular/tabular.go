@@ -152,12 +152,10 @@ func (p *Printer) HeterogeneousMode() HeterogeneousMode {
 
 // cellString converts a single Value to a flat string for a CSV cell,
 // respecting the printer's configured bytes format and truncation limit.
-// Interface wrappers are unwrapped here so that a []byte behind an `any`
-// field still honors the configured format.
+// Interface wrappers are unwrapped through every nested layer, so a []byte
+// behind an `any` field still honors the configured format.
 func (p *Printer) cellString(v gobspect.Value) string {
-	if iv, ok := v.(gobspect.InterfaceValue); ok {
-		return p.cellString(iv.Value)
-	}
+	v = gobspect.Unwrap(v)
 	if bv, ok := v.(gobspect.BytesValue); ok {
 		return gobspect.FormatBytes(bv.V, p.bytesFormat, p.maxBytes)
 	}
@@ -165,11 +163,10 @@ func (p *Printer) cellString(v gobspect.Value) string {
 }
 
 // WriteValue writes a single Value as a tabular row. On the first call it also
-// emits a header row (unless WithNoHeaders was set).
+// emits a header row (unless WithNoHeaders was set). Interface wrappers are
+// unwrapped through every nested layer first.
 func (p *Printer) WriteValue(v gobspect.Value) error {
-	if iv, ok := v.(gobspect.InterfaceValue); ok {
-		v = iv.Value
-	}
+	v = gobspect.Unwrap(v)
 
 	sv, isStruct := v.(gobspect.StructValue)
 	if isStruct {
@@ -446,7 +443,7 @@ func CellString(v gobspect.Value) string {
 		}
 		return "(opaque)"
 	case gobspect.InterfaceValue:
-		return CellString(v.Value)
+		return CellString(gobspect.Unwrap(v))
 	case gobspect.StructValue:
 		return "(struct)"
 	case gobspect.SliceValue:
