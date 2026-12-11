@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 
 	"github.com/codepuke/gobspect"
 	"github.com/codepuke/gobspect/decompress"
@@ -122,8 +123,12 @@ func runValues(c *config, stream *gobspect.Stream, out *bufio.Writer, color bool
 		)
 		matched, err = pipeline.RunTabular(stream, tp)
 		// Flush even after an error: union mode holds its rows until now,
-		// and rows written before a decode error stand.
-		err = errors.Join(err, tp.Flush())
+		// and rows written before a decode error stand. A flush can only
+		// fail writing stdout, which run records on its own, so it must not
+		// mask an earlier decode error.
+		if ferr := tp.Flush(); err == nil {
+			err = ferr
+		}
 	} else {
 		format, _ := gq.ParseFormat(c.format) // validated by parseConfig
 		var jsonOpts []gobspect.JSONOption
@@ -160,7 +165,7 @@ func runValues(c *config, stream *gobspect.Stream, out *bufio.Writer, color bool
 }
 
 // isTabular reports whether values are written by the tabular printer.
-func (c *config) isTabular() bool { return c.format == "csv" || c.format == "tsv" }
+func (c *config) isTabular() bool { return slices.Contains(tabularFormats, c.format) }
 
 // runAggregate reduces the query matches to one number and prints it.
 func runAggregate(c *config, stream *gobspect.Stream, out *bufio.Writer) error {

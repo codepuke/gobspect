@@ -517,6 +517,34 @@ func TestRun_WriteErrorsSetExitCode(t *testing.T) {
 	}
 }
 
+// TestRun_DecodeErrorAndWriteErrorBothReported verifies a decode error is
+// not swallowed when the final flush of a table also fails.
+func TestRun_DecodeErrorAndWriteErrorBothReported(t *testing.T) {
+	// Enough union rows that flushing the table overflows the stdout
+	// buffer, so the table flush itself sees the write error.
+	raw := gobStream(t, testPerson{Name: strings.Repeat("a", 100)}, 2000).(*bytes.Buffer).Bytes()
+	truncated := raw[:len(raw)-2]
+
+	for _, w := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "disk full", err: errors.New("disk full"), want: "gq: disk full\n"},
+		{name: "broken pipe", err: syscall.EPIPE},
+	} {
+		t.Run(w.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			exitCode := run([]string{"-format", "csv", "-hetero", "union"}, bytes.NewReader(truncated),
+				&errorWriter{err: w.err}, &stderr)
+			assert.Equal(t, 1, exitCode)
+			assert.Contains(t, stderr.String(), "gq: ", "the decode error is reported")
+			assert.Equal(t, 1+strings.Count(w.want, "\n"), strings.Count(stderr.String(), "\n"), "stderr: %s", stderr.String())
+			assert.Contains(t, stderr.String(), w.want)
+		})
+	}
+}
+
 // TestRun_OutputIsBuffered verifies pretty output reaches stdout in a few
 // large writes rather than one or more writes per value.
 func TestRun_OutputIsBuffered(t *testing.T) {
