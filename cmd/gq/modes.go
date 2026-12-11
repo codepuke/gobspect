@@ -114,6 +114,7 @@ func runValues(c *config, stream *gobspect.Stream, out *bufio.Writer, color bool
 		tp := tabular.NewPrinter(out,
 			tabular.WithFormat(dialect),
 			tabular.WithNoHeaders(c.noHeaders),
+			tabular.WithFormulaGuard(c.csvSafe),
 			tabular.WithStream(stream),
 			tabular.WithBytesFormat(c.bytesFormat),
 			tabular.WithMaxBytes(c.maxBytes),

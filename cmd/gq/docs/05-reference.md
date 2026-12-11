@@ -54,6 +54,7 @@ Covered in depth on the Output Formats page.
 | `-format` | `pretty` | Output format: `pretty`, `json`, `jsonl`, `csv`, or `tsv` |
 | `-compact` | false | Compact JSON output (no indentation); `-format json` only |
 | `-no-headers` | false | Suppress header row; `csv`/`tsv` only |
+| `-csv-safe` | false | Prefix a single quote to cells a spreadsheet would run as formulas (CSV injection); `csv`/`tsv` only |
 | `-hetero` | `first` | Heterogeneous-type handling for `csv`/`tsv`: `first`, `reject`, `union`, or `partition` |
 | `-nonfinite` | `strings` | JSON rendering of non-finite floats (NaN, ±Inf): `strings` (`"NaN"`, `"+Inf"`, `"-Inf"`) or `null`; `json`/`jsonl` only |
 
@@ -122,7 +123,7 @@ So `-format csv` with `-stats`, `-sort` with `-schema`, `-color` with `-types`, 
 - `-compact` requires `-format json` (`jsonl` is always compact and rejects `-compact` explicitly).
 - `-r` and `-color` require `-format pretty`.
 - `-nonfinite` requires `-format json` or `jsonl`.
-- `-no-headers` and `-hetero` require `-format csv` or `tsv`.
+- `-no-headers`, `-hetero`, and `-csv-safe` require `-format csv` or `tsv`.
 - `-bytes` and `-max-bytes` require `-format pretty`, `csv`, or `tsv`: JSON always writes byte slices as complete base64.
 - `-sort-desc`, `-sort-fold`, and `-sort-drop-missing` require `-sort`.
 - `-null-on-miss` requires a query expression: without one there is nothing to miss.

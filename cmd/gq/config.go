@@ -47,6 +47,7 @@ type config struct {
 	raw          bool
 	compact      bool
 	noHeaders    bool
+	csvSafe      bool
 	hetero       string
 	nonfinite    string
 	bytes        string
@@ -110,6 +111,7 @@ func newFlagSet(c *config) *flag.FlagSet {
 	fs.BoolVar(&c.nullOnMiss, "null-on-miss", false, "print null/nothing instead of exiting 1 when path not found")
 	fs.StringVar(&c.timeFormat, "time-format", "", "layout for time.Time values (default: RFC3339Nano)")
 	fs.BoolVar(&c.noHeaders, "no-headers", false, "suppress header row in csv/tsv output")
+	fs.BoolVar(&c.csvSafe, "csv-safe", false, "in csv/tsv output, quote-prefix cells a spreadsheet would run as formulas")
 	fs.StringVar(&c.hetero, "hetero", "first", "heterogeneous-type handling for csv/tsv: first, reject, union, or partition")
 	fs.IntVar(&c.limit, "limit", 0, "stop after N results (0 = no limit)")
 	fs.IntVar(&c.offset, "offset", 0, "skip the first N results")
@@ -309,6 +311,7 @@ var flagScopes = map[string]map[mode][]string{
 	"compact":           {modeValues: {"json"}},
 	"nonfinite":         {modeValues: {"json", "jsonl"}},
 	"no-headers":        {modeValues: tabularFormats},
+	"csv-safe":          {modeValues: tabularFormats},
 	"hetero":            {modeValues: tabularFormats},
 	"bytes":             {modeValues: byteFormats},
 	"max-bytes":         {modeValues: byteFormats},
@@ -442,5 +445,5 @@ var allFlagNames = []string{
 	"bytes", "max-bytes", "color", "no-color", "r", "compact", "null-on-miss",
 	"time-format", "no-headers", "hetero", "limit", "offset", "sort",
 	"sort-desc", "sort-fold", "sort-drop-missing", "skip-errors", "diff",
-	"count", "sum", "min", "max", "avg", "nonfinite", "read-limit",
+	"count", "sum", "min", "max", "avg", "nonfinite", "read-limit", "csv-safe",
 }

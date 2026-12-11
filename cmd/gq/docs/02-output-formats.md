@@ -140,6 +140,16 @@ CSV output follows RFC 4180: a cell containing a comma, a double quote, or a lin
 
 TSV output never quotes. Instead, a tab, newline, carriage return, or backslash inside a cell is written as the escape `\t`, `\n`, `\r`, or `\\`, following the PostgreSQL text-format convention. Every record is one line and every tab separates columns, so `cut -f2` or `awk -F'\t'` always lands on the right field, and PostgreSQL's `COPY ... FROM` loads the file as-is. A quote is just a quote: `say "hi"` comes out unchanged.
 
+### Spreadsheet safety
+
+Spreadsheets run a cell that starts with `=`, `+`, `-`, or `@` as a formula, and some also act on a leading tab or carriage return. Cell text comes straight from the gob stream, so a hostile stream can plant `=HYPERLINK(...)` or a command payload in your export — the attack known as CSV injection. When a person may open the output in a spreadsheet, pass `-csv-safe`:
+
+```sh
+gq -format csv -csv-safe -f untrusted.gob '.Users.*' > users.csv
+```
+
+Each such cell, headers included, gets a leading single quote (`'=HYPERLINK(...)`), which spreadsheets display as text. Cells that are plain numbers, such as `-5` or `+1.5e3`, are left alone. The flag works with `csv` and `tsv` and is off by default, because it changes the data a program reading the file would see.
+
 Suppress the header row with `-no-headers` — handy when appending to an existing file or feeding tools that expect data only:
 
 ```sh

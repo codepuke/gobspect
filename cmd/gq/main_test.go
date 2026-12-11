@@ -772,3 +772,35 @@ func TestRun_NullOnMiss(t *testing.T) {
 		})
 	}
 }
+
+// TestRun_CSVSafe verifies -csv-safe neutralizes formula-looking cells in
+// both tabular formats, and that output is untouched without it.
+func TestRun_CSVSafe(t *testing.T) {
+	type rec struct {
+		Name  string
+		Delta int
+	}
+	vals := []any{rec{Name: "=HYPERLINK(\"http://x\")", Delta: -5}, rec{Name: "@SUM(A1)", Delta: 2}}
+
+	tests := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-format", "csv", "-csv-safe"}, "Name,Delta\n\"'=HYPERLINK(\"\"http://x\"\")\",-5\n'@SUM(A1),2\n"},
+		{[]string{"-format", "tsv", "-csv-safe"}, "Name\tDelta\n'=HYPERLINK(\"http://x\")\t-5\n'@SUM(A1)\t2\n"},
+		{[]string{"-format", "tsv"}, "Name\tDelta\n=HYPERLINK(\"http://x\")\t-5\n@SUM(A1)\t2\n"},
+	}
+	for _, tt := range tests {
+		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			exitCode := run(tt.args, gobEncodeValues(t, vals...), &stdout, &stderr)
+			require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
+			assert.Equal(t, tt.want, stdout.String())
+		})
+	}
+
+	var stderr bytes.Buffer
+	exitCode := run([]string{"-csv-safe"}, gobEncodeValues(t, vals...), io.Discard, &stderr)
+	assert.Equal(t, 2, exitCode)
+	assert.Contains(t, stderr.String(), "-csv-safe has no effect with -format pretty")
+}

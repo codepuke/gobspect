@@ -67,6 +67,7 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 | `-r` | false | Raw string: omit quotes for string results; `pretty` only. Also applies to strings wrapped in an interface value (common for top-level `any` fields). |
 | `-compact` | false | Compact JSON output (no indentation); `json` only |
 | `-no-headers` | false | Suppress header row; `csv`/`tsv` only |
+| `-csv-safe` | false | Prefix a single quote to cells a spreadsheet would run as formulas (CSV injection); `csv`/`tsv` only |
 | `-null-on-miss` | false | Print `null` (nothing, in `csv`/`tsv`) instead of exiting 1 when the query matches nothing; requires a query |
 | `-time-format` | RFC3339Nano | Go time layout for `time.Time` values |
 | `-hetero` | `first` | Heterogeneous-type handling for `csv`/`tsv`: `first`, `reject`, `union`, or `partition` (see below) |
@@ -239,6 +240,8 @@ SKU,Price
 A1,9.99
 B5,4.50
 ```
+
+When the export may be opened in a spreadsheet, add `-csv-safe`: a cell starting with `=`, `+`, `-`, `@`, a tab, or a carriage return gets a leading `'`, so `=HYPERLINK(...)` from an untrusted stream is shown as text instead of running. Plain numbers such as `-5` are left alone. It is off by default because it changes the data.
 
 CSV quotes cells that contain a comma, quote, or line break (RFC 4180). TSV never quotes: a tab, newline, carriage return, or backslash inside a cell is written as `\t`, `\n`, `\r`, or `\\` (the PostgreSQL text-format convention), so every record is one line and every tab separates columns.
 
