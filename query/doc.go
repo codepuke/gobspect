@@ -31,8 +31,8 @@
 //     bools with "=="
 //   - Recursive descent "..Name" — finds all nodes named Name at any depth
 //   - Wildcard recursive descent "..[Filter]" — traverses all depths, keeping nodes matching Filter
-//   - Field projection "A,B" — returns an anonymous struct with only the selected
-//     fields. Within a projection, "/" navigates nested structs ("SKU,Address/Zip";
+//   - Field projection "A,B" — returns a synthetic struct, whose TypeName is
+//     [gobspect.ProjectionTypeName], with only the selected fields. Within a projection, "/" navigates nested structs ("SKU,Address/Zip";
 //     the column takes the last component's name). A bare token containing "/"
 //     with no comma is a literal field/key name — string map keys may contain
 //     slashes — so use "Address.Zip" for single-value nested navigation.

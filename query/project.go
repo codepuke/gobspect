@@ -4,12 +4,6 @@ import (
 	"github.com/codepuke/gobspect"
 )
 
-// ProjectionTypeName is the TypeName sentinel set on StructValues produced by
-// a projection segment ("A,B"). The tabular printer uses this to bypass
-// heterogeneous-type checking, since projections intentionally unify fields
-// from disparate source types into a uniform synthetic struct.
-const ProjectionTypeName = "gobspect:projection"
-
 // buildProjection constructs a synthetic StructValue with one field per
 // column. It works on StructValue (lookup by field name) and MapValue (lookup
 // by string key). A column whose path misses is filled with NilValue so that
@@ -20,7 +14,7 @@ const ProjectionTypeName = "gobspect:projection"
 // Interface wrappers are unwrapped before every step and on the resolved
 // value, exactly as in ordinary navigation.
 //
-// The returned StructValue carries TypeName == ProjectionTypeName. It
+// The returned StructValue carries TypeName == [gobspect.ProjectionTypeName]. It
 // returns false if v is not a StructValue or MapValue.
 func buildProjection(v gobspect.Value, cols []projCol) (gobspect.Value, bool) {
 	if k := v.Kind(); k != gobspect.KindStruct && k != gobspect.KindMap {
@@ -30,7 +24,7 @@ func buildProjection(v gobspect.Value, cols []projCol) (gobspect.Value, bool) {
 	for i, c := range cols {
 		out[i] = gobspect.Field{Name: c.name(), Value: resolveColumn(v, c.path)}
 	}
-	return gobspect.StructValue{TypeName: ProjectionTypeName, Fields: out}, true
+	return gobspect.StructValue{TypeName: gobspect.ProjectionTypeName, Fields: out}, true
 }
 
 // resolveColumn follows a column path from v, returning NilValue if any step

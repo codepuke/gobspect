@@ -168,7 +168,7 @@ dave,7
 
 ## Projection structs
 
-When a value is a projection struct (produced by a `gobspect/query` projection expression like `.Name,Score`), the printer uses the struct's own field order and accepts values from any source type without triggering heterogeneous-type logic.
+When a value is a projection struct (produced by a `gobspect/query` projection expression like `.Name,Score`, and marked by its `TypeName` being `gobspect.ProjectionTypeName`), the printer uses the struct's own field order and accepts values from any source type without triggering heterogeneous-type logic.
 
 ## CellString
 

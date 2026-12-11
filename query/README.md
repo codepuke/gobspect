@@ -265,7 +265,7 @@ names := query.All(root, "..Orders..Name")
 
 ## Field projection
 
-You can extract multiple fields from a struct or map simultaneously using a comma-separated projection. The result is a synthetic, anonymous `StructValue` (its `TypeName` is `query.ProjectionTypeName`) containing exactly the requested fields, in the order you name them. Whitespace around the commas is ignored.
+You can extract multiple fields from a struct or map simultaneously using a comma-separated projection. The result is a synthetic, anonymous `StructValue` (its `TypeName` is `gobspect.ProjectionTypeName`) containing exactly the requested fields, in the order you name them. Whitespace around the commas is ignored.
 
 If a requested field does not exist in the source node, it is included in the output with a `NilValue`. This ensures that projected collections have a perfectly uniform shape, which is helpful when piping to tabular formatters like CSV.
 

@@ -12,7 +12,6 @@ import (
 
 	"github.com/codepuke/gobspect"
 	"github.com/codepuke/gobspect/internal/escape"
-	"github.com/codepuke/gobspect/query"
 )
 
 // HeterogeneousMode controls what the Printer does when a row with a different
@@ -151,7 +150,7 @@ func WithStream(s *gobspect.Stream) Option {
 //
 // Column order is determined by the canonical type definition for the first
 // struct received, looked up via stream.TypeByID. For projection structs
-// (TypeName == query.ProjectionTypeName), the struct's own fields define the
+// (TypeName == [gobspect.ProjectionTypeName]), the struct's own fields define the
 // column order, and heterogeneous source types are accepted without error.
 //
 // When structs of a locked type arrive with fewer fields than the header (gob
@@ -368,7 +367,7 @@ func (p *Printer) WriteValue(v gobspect.Value) error {
 func (p *Printer) writeStructRow(sv gobspect.StructValue) error {
 	p.rowCount++
 
-	if sv.TypeName == query.ProjectionTypeName {
+	if sv.TypeName == gobspect.ProjectionTypeName {
 		if !p.headerDone {
 			p.headerDone = true
 			p.projMode = true

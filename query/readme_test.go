@@ -421,7 +421,7 @@ func TestReadmeProjection(t *testing.T) {
 
 	rows := query.All(items, "Items.*.SKU,Price")
 	require.Len(t, rows, 2)
-	assert.Equal(t, query.ProjectionTypeName, rows[0].(gobspect.StructValue).TypeName)
+	assert.Equal(t, gobspect.ProjectionTypeName, rows[0].(gobspect.StructValue).TypeName)
 	assert.Equal(t, []string{"SKU", "Price"}, fieldNames(rows[0]))
 	assert.Equal(t, rows, query.All(items, "Items.*.SKU , Price"), "whitespace around commas is ignored")
 

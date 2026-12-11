@@ -812,7 +812,7 @@ func TestGetPathProjectionStruct(t *testing.T) {
 
 	sv, isSV := v.(gobspect.StructValue)
 	require.True(t, isSV, "projection should return a StructValue")
-	assert.Equal(t, ProjectionTypeName, sv.TypeName, "projected struct should have ProjectionTypeName")
+	assert.Equal(t, gobspect.ProjectionTypeName, sv.TypeName, "projected struct should have ProjectionTypeName")
 	require.Len(t, sv.Fields, 2)
 	assert.Equal(t, "SKU", sv.Fields[0].Name)
 	assert.Equal(t, makeString("ABC-123"), sv.Fields[0].Value)
@@ -887,7 +887,7 @@ func TestGetPathProjectionAfterWildcard(t *testing.T) {
 	require.True(t, ok, "Get should resolve *.SKU,Price")
 
 	sv := v.(gobspect.StructValue)
-	assert.Equal(t, ProjectionTypeName, sv.TypeName)
+	assert.Equal(t, gobspect.ProjectionTypeName, sv.TypeName)
 	require.Len(t, sv.Fields, 2)
 	assert.Equal(t, "SKU", sv.Fields[0].Name)
 	assert.Equal(t, makeString("A"), sv.Fields[0].Value)
@@ -908,7 +908,7 @@ func TestGetNestedProjection(t *testing.T) {
 	require.True(t, ok)
 
 	sv := v.(gobspect.StructValue)
-	assert.Equal(t, ProjectionTypeName, sv.TypeName)
+	assert.Equal(t, gobspect.ProjectionTypeName, sv.TypeName)
 	require.Len(t, sv.Fields, 2)
 	assert.Equal(t, "Name", sv.Fields[0].Name)
 	assert.Equal(t, makeString("Widget"), sv.Fields[0].Value)
@@ -948,7 +948,7 @@ func TestGetNestedProjectionThreeLevels(t *testing.T) {
 	require.True(t, ok)
 
 	sv := v.(gobspect.StructValue)
-	assert.Equal(t, ProjectionTypeName, sv.TypeName)
+	assert.Equal(t, gobspect.ProjectionTypeName, sv.TypeName)
 	require.Len(t, sv.Fields, 2)
 	assert.Equal(t, "ID", sv.Fields[0].Name)
 	assert.Equal(t, makeInt(99), sv.Fields[0].Value)

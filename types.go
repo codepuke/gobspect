@@ -28,6 +28,13 @@ type StructValue struct {
 	Fields    []Field
 }
 
+// ProjectionTypeName is the TypeName of the synthetic StructValue that a
+// query projection ("A,B") produces. A Go type name cannot contain a colon,
+// so encoding/gob never writes it as a struct name. The tabular printer takes its columns
+// from such a struct's own fields and accepts rows built from different
+// source types, since a projection deliberately unifies them.
+const ProjectionTypeName = "gobspect:projection"
+
 // Field is a single named field within a StructValue.
 type Field struct {
 	Name  string

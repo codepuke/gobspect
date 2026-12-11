@@ -770,7 +770,7 @@ func TestAllProjectionFanOut(t *testing.T) {
 	for i, v := range got {
 		sv, ok := v.(gobspect.StructValue)
 		require.True(t, ok, "result %d should be StructValue", i)
-		assert.Equal(t, ProjectionTypeName, sv.TypeName, "projected struct should have ProjectionTypeName")
+		assert.Equal(t, gobspect.ProjectionTypeName, sv.TypeName, "projected struct should have ProjectionTypeName")
 		require.Len(t, sv.Fields, 2)
 		assert.Equal(t, "SKU", sv.Fields[0].Name)
 		assert.Equal(t, "Price", sv.Fields[1].Name)
@@ -832,7 +832,7 @@ func TestAllNestedProjectionFanOut(t *testing.T) {
 		{"Beta", "10001"},
 	} {
 		sv := got[i].(gobspect.StructValue)
-		assert.Equal(t, ProjectionTypeName, sv.TypeName)
+		assert.Equal(t, gobspect.ProjectionTypeName, sv.TypeName)
 		require.Len(t, sv.Fields, 2)
 		assert.Equal(t, "Name", sv.Fields[0].Name)
 		assert.Equal(t, makeString(want.name), sv.Fields[0].Value)

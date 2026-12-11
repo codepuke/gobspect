@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/codepuke/gobspect"
-	"github.com/codepuke/gobspect/query"
 	"github.com/codepuke/gobspect/tabular"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -528,14 +527,14 @@ func TestPrinter_HeterogeneousStructTypesRejected(t *testing.T) {
 
 func TestPrinter_HeterogeneousTypesAllowedWithProjection(t *testing.T) {
 	sv1 := gobspect.StructValue{
-		TypeName: query.ProjectionTypeName,
+		TypeName: gobspect.ProjectionTypeName,
 		Fields: []gobspect.Field{
 			{Name: "Name", Value: gobspect.StringValue{V: "Alice"}},
 			{Name: "Score", Value: gobspect.IntValue{V: 99}},
 		},
 	}
 	sv2 := gobspect.StructValue{
-		TypeName: query.ProjectionTypeName,
+		TypeName: gobspect.ProjectionTypeName,
 		Fields: []gobspect.Field{
 			{Name: "Name", Value: gobspect.StringValue{V: "Bob"}},
 			{Name: "Score", Value: gobspect.IntValue{V: 42}},
@@ -715,14 +714,14 @@ func TestProjectionBypassesHeteroCheck(t *testing.T) {
 	for _, mm := range modes {
 		t.Run(mm.name, func(t *testing.T) {
 			sv1 := gobspect.StructValue{
-				TypeName: query.ProjectionTypeName,
+				TypeName: gobspect.ProjectionTypeName,
 				Fields: []gobspect.Field{
 					{Name: "Name", Value: gobspect.StringValue{V: "Alice"}},
 					{Name: "Score", Value: gobspect.IntValue{V: 99}},
 				},
 			}
 			sv2 := gobspect.StructValue{
-				TypeName: query.ProjectionTypeName,
+				TypeName: gobspect.ProjectionTypeName,
 				Fields: []gobspect.Field{
 					{Name: "Name", Value: gobspect.StringValue{V: "Bob"}},
 					{Name: "Score", Value: gobspect.IntValue{V: 42}},
