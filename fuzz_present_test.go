@@ -3,6 +3,7 @@ package gobspect_test
 import (
 	"bytes"
 	"encoding/gob"
+	"math"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -11,12 +12,18 @@ import (
 	"github.com/codepuke/gobspect/diff"
 )
 
-// presentNode, presentSecret and presentList are real Go types whose
-// encodings exercised exponential or superlinear rendering: map keys that
-// render on several lines, a redacted field that nests itself, and a deep
+// presentNode, presentTied, presentSecret and presentList are real Go types
+// whose encodings exercised exponential or superlinear rendering: map keys
+// that render on several lines, maps whose NaN keys tie so that their
+// entries sort by value, a redacted field that nests itself, and a deep
 // linked list. They seed FuzzPresent.
 type presentNode struct {
 	M map[*presentNode]int
+	N int
+}
+
+type presentTied struct {
+	M map[float64]*presentTied
 	N int
 }
 
@@ -40,13 +47,22 @@ func presentSeeds(tb testing.TB) [][]byte {
 		node = &presentNode{M: map[*presentNode]int{node: 1}, N: 1}
 		secret = &presentSecret{Secret: secret, Kids: map[string]*presentSecret{"secret": {N: 2}}, N: 1}
 	}
+	// Setting a NaN key twice makes two entries: here the next level and a
+	// leaf, which sort by value.
+	tied := &presentTied{N: 1}
+	for i := range 40 {
+		m := map[float64]*presentTied{}
+		m[math.NaN()] = tied
+		m[math.NaN()] = &presentTied{N: i}
+		tied = &presentTied{M: m, N: 1}
+	}
 	list := &presentList{V: 1}
 	for range 300 {
 		list = &presentList{Next: list, V: 1}
 	}
 
 	var seeds [][]byte
-	for _, v := range []any{node, secret, list} {
+	for _, v := range []any{node, tied, secret, list} {
 		var buf bytes.Buffer
 		if err := gob.NewEncoder(&buf).Encode(v); err != nil {
 			tb.Fatalf("encoding seed: %v", err)
@@ -56,12 +72,22 @@ func presentSeeds(tb testing.TB) [][]byte {
 	return seeds
 }
 
-// presentRenderBudget is the most time rendering may take for one input
-// that produced outputBytes of output in total. Rendering is linear in its
-// output; the budget is far above that even under the race detector, and
-// far below the hours an exponential blowup takes.
-func presentRenderBudget(outputBytes int) time.Duration {
-	return 3*time.Second + time.Duration(outputBytes)*time.Microsecond
+// presentRenderBudget is the most time the presentation layer may take for
+// an input of inputBytes that produced outputBytes of output in total.
+//
+// Rendering takes time linear in its output, about 1 to 6 ns a byte on the
+// seeds (35 to 120 ns under the race detector, where the fixed term covers
+// every seed many times over). 50 ns a byte leaves a factor of ten for a
+// loaded machine running parallel fuzz workers, and still catches a cubic
+// renderer: the 40 MB rendering that took 31 s gets 4 s. Some work follows
+// the size of the value rather than the output: CanonicalKey, diffing,
+// sorting map keys by their first 256 bytes. A value is about as large as
+// its input, and that work costs well under a microsecond per node, so 5 µs
+// an input byte bounds it. The fixed 2 s absorbs start-up, GC pauses and
+// scheduling.
+func presentRenderBudget(inputBytes, outputBytes int) time.Duration {
+	return 2*time.Second + time.Duration(outputBytes)*50*time.Nanosecond +
+		time.Duration(inputBytes)*5*time.Microsecond
 }
 
 // countWriter counts the bytes written to it and keeps the first maxKeep of
@@ -106,8 +132,9 @@ func checkPlainText(t *testing.T, label string, s []byte) {
 // presentation layer: every Format option bundle, FormatScalar, the schema
 // in both renderings, and a diff that prints the value. Decoding a hostile
 // stream is linear, but rendering the result used to be exponential for
-// some shapes (#15, #16, #19), so each input carries a time budget
-// proportional to the output it produced. Plain output is also checked for
+// some shapes (#15, #16, #19), and cubic for nested maps that sort by more
+// than their keys, so each input carries a time budget linear in its input
+// and in the output it produced. Plain output is also checked for
 // raw control characters, which only an unescaped name or string from the
 // stream could have put there.
 func FuzzPresent(f *testing.F) {
@@ -181,7 +208,7 @@ func FuzzPresent(f *testing.F) {
 				_ = gobspect.CanonicalKey(v)
 			}
 		}
-		if elapsed, budget := time.Since(start), presentRenderBudget(out); elapsed > budget {
+		if elapsed, budget := time.Since(start), presentRenderBudget(len(data), out); elapsed > budget {
 			t.Fatalf("rendering %d input bytes into %d output bytes took %v, budget %v", len(data), out, elapsed, budget)
 		}
 	})

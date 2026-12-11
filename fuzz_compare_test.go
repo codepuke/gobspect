@@ -28,6 +28,11 @@ func FuzzCompareDiff(f *testing.F) {
 		f.Add(a, a)
 		f.Add(a, seeds[(i+1)%len(seeds)])
 	}
+	// Deep values whose maps sort by more than their keys, which comparing
+	// used to take time cubic in their depth for.
+	for _, a := range presentSeeds(f) {
+		f.Add(a, a)
+	}
 
 	ins := gobspect.New(gobspect.WithSkipCorruptValues(true), gobspect.WithReadLimit(1<<20))
 
