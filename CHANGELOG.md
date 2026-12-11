@@ -148,6 +148,26 @@ no deprecated aliases.
   underlying types is converted to it, and anything else, such as a map, a
   struct or a `time.Time`, is stored as its `fmt.Sprint` text. *Migration:*
   return a string or a primitive from your decoder.
+- **An interface name that is a built-in's `gob.Register` name selects that
+  built-in alone.** If it rejects the blob, `DecodeErr` says why and nothing
+  is guessed: a `*big.Int` interface holding a time blob used to be shown as
+  `(time.Time?)`. An interface name that is no built-in's no longer stops
+  content sniffing: an unnamed blob in such an interface (`*myapp.ID`) is
+  guessed and marked `Guessed`, exactly as in a pointer field.
+  *Migration:* none unless you relied on either old result.
+- **Decoded text is bounded by the size of the blob.** A shopspring decimal
+  renders in plain notation only while its exponent is within ±(8 × blob
+  length + 64), ±112 for a one-byte coefficient (was a fixed ±1024), and as
+  `coefficient e exponent` past it. A `big.Float` renders with `Text('f',
+  -1)` only while, besides |exp| ≤ 1100 and prec ≤ 4096, f × max(prec, f) ≤
+  77,824 × blob length, where f = prec − exp; past it, as exact hex. Every
+  value of up to 64 bits of precision, so every float64, still renders
+  exactly. *Migration:* none for ordinary values.
+- **`CompareOpaque` orders huge rationals and decimals by magnitude.** A
+  `big.Rat` with a part, or a decimal with a coefficient, of more than 2^15
+  bits sorts after every value of its sign within that budget (before them
+  if negative), and among such values by approximate magnitude, then raw
+  bytes, instead of being multiplied out. It is still a total order.
 
 #### Formatting and schemas
 
@@ -179,6 +199,11 @@ no deprecated aliases.
   only entries whose keys render alike that far (NaN keys, repeated keys,
   keys equal up to the `WithMaxBytes` cut or past 256 bytes) can move.
   *Migration:* regenerate golden files that pin the order of such entries.
+- **JSON marks numeric decoded values.** An opaque whose `Decoded` is a
+  number now carries a `"decodedType"` key naming its Go type (`int64`,
+  `uint8`, `float32`, ...), so a `decoded` without it is never a number and a
+  NaN float no longer reads like the string `"NaN"`. *Migration:* read
+  `decodedType` when you need to tell them apart.
 
 #### Comparison, diff and sorting
 
@@ -404,6 +429,8 @@ no deprecated aliases.
   `time.Time` by instant, then zone offset.
 - **`Stats.GuessedOpaques`** (`guessedOpaques` in JSON): how many decoded
   opaques were recognized by content.
+- **The UUID built-in also answers to `github.com/satori/go.uuid.UUID`**, the
+  `gob.Register` name of satori's UUID, which has the same wire format.
 
 #### Formatting and JSON
 
@@ -535,6 +562,12 @@ no deprecated aliases.
   cells leave the marker out.
 - **`WithTimeFormat`** only sets the layout of the built-in `time.Time`
   decoder; it no longer registers a decoder.
+- **A caller's decoder returning a pointer has it followed**: a `*string` is
+  stored as the string, not as an address that changes from run to run. A
+  panic in the `Error` or `String` method of what a decoder returns is now a
+  decode failure (`DecodeErr`), not fmt's `%!v(PANIC=...)` text. `Format`
+  normalizes a hand-built `Decoded` the same way, and shows the raw bytes
+  when it has no usable text.
 
 #### Formatting and JSON
 
@@ -690,6 +723,28 @@ no deprecated aliases.
   `OpaqueValue.DecodeErr`.
 - **`WithRedactTypes` missed opaque values gob left unnamed**, such as a
   `*time.Time` field; it now also matches `DecodedBy`.
+- **Opaque decoded text could be about 170 times the blob**: a six-byte
+  decimal became 1,025 characters, so a 64 MiB message could keep gigabytes
+  of text, and an 18-byte `big.Float` took 130 µs to render. Both are now
+  bounded per byte of blob.
+- **`CompareOpaque` on two `big.Rat` values with 4 MiB parts took 10 s**; it
+  now takes milliseconds.
+- **`time.Time` blobs with zone offsets of 24 hours or more were rejected**,
+  though `MarshalBinary` writes any offset whose minutes fit an int16. A
+  version-2 seconds byte outside −59..59, which it never writes, is now
+  rejected. A guess still requires an offset under a day.
+- **A caller's decoder could crash `Collect`.** Normalization ran outside the
+  panic recovery, the recovery formatted the panic value with fmt (which
+  panics again on a value whose `Error` panics), and an error whose `Error`
+  panicked escaped too. All are now contained.
+- **Docs claimed about 1 in 128 unnamed UUIDs is guessed to be a `big.Int`**,
+  which cannot happen, since built-ins are tried only for their own encoding.
+  The real collisions are documented and asserted by testdata/gen: a 16-byte
+  `BinaryMarshaler` blob (a zoneless IPv6 `netip.Addr`, a ULID) is guessed to
+  be a UUID, about 1 in 360 positive `big.Rat`s with a 16-byte blob to be a
+  `time.Time`, and a time outside years 1 to 9999 with a sub-minute offset to
+  be a `big.Int`. The name-cache caveat now covers map keys and values, array
+  elements and pointer-slice elements, which gob also sends unnamed.
 
 #### Formatting and JSON
 
@@ -728,6 +783,10 @@ no deprecated aliases.
 - **Inline-fit probes built indentation they never wrote**: a probe that
   stopped at a line break still closed every collection it was in, and grew
   its own indentation cache to the full depth each time.
+- **`ToJSONTo` buffered a deep value's whole opening text**, flushing only
+  when a node closed: a 9 KB stream nesting a slice type 9000 deep took 2.78
+  GB under `gq -format json`. It now flushes at every member and bracket; a
+  4000-deep stream went from 471 MB to 12 MB RSS.
 
 #### Comparison, diff and sorting
 
