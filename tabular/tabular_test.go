@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"encoding/gob"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -28,13 +29,16 @@ func TestCellStringScalars(t *testing.T) {
 		{"negative int", gobspect.IntValue{V: -7}, "-7"},
 		{"uint", gobspect.UintValue{V: 99}, "99"},
 		{"float", gobspect.FloatValue{V: 3.14}, "3.14"},
+		{"integer-valued float", gobspect.FloatValue{V: 2}, "2.0"},
+		{"NaN", gobspect.FloatValue{V: math.NaN()}, "NaN"},
 		{"complex positive imag", gobspect.ComplexValue{Real: 1.5, Imag: 2}, "(1.5+2i)"},
 		{"complex negative imag", gobspect.ComplexValue{Real: 1.5, Imag: -2}, "(1.5-2i)"},
 		{"bool true", gobspect.BoolValue{V: true}, "true"},
 		{"bool false", gobspect.BoolValue{V: false}, "false"},
 		{"nil", gobspect.NilValue{}, ""},
 		{"bytes", gobspect.BytesValue{V: []byte{0xca, 0xfe}}, "cafe"},
-		{"bytes empty", gobspect.BytesValue{V: []byte{}}, ""},
+		{"bytes empty", gobspect.BytesValue{V: []byte{}}, "[]"},
+		{"string kept raw", gobspect.StringValue{V: "a\x1bb"}, "a\x1bb"},
 	}
 
 	for _, tt := range tests {
@@ -54,7 +58,7 @@ func TestCellStringComplexTypes(t *testing.T) {
 		{"slice", gobspect.SliceValue{ElemType: "int"}, "(slice)"},
 		{"array", gobspect.ArrayValue{ElemType: "int"}, "(array)"},
 		{"map", gobspect.MapValue{KeyType: "string", ElemType: "int"}, "(map)"},
-		{"opaque raw", gobspect.OpaqueValue{TypeName: "T", Raw: []byte{1, 2}}, "(opaque)"},
+		{"opaque raw", gobspect.OpaqueValue{TypeName: "T", Raw: []byte{1, 2}}, "(T) 0102"},
 		{"opaque decoded string", gobspect.OpaqueValue{TypeName: "time.Time", Decoded: "2024-01-01T00:00:00Z"}, "2024-01-01T00:00:00Z"},
 		{"opaque decoded int", gobspect.OpaqueValue{TypeName: "big.Int", Decoded: 42}, "42"},
 	}
@@ -178,6 +182,12 @@ func TestPrinterTSVEscaping(t *testing.T) {
 		{name: "carriage return", cell: "a\r\nb", want: `a\r\nb`},
 		{name: "backslash", cell: `C:\dir`, want: `C:\\dir`},
 		{name: "escape sequence text is not double-escaped", cell: `\t`, want: `\\t`},
+		{name: "escape", cell: "a\x1b[2Jb", want: `a\x1b[2Jb`},
+		{name: "bell and NUL", cell: "\x07\x00", want: `\x07\x00`},
+		{name: "DEL", cell: "a\x7f", want: `a\x7f`},
+		{name: "C1 control", cell: "a\u009bb", want: `a\xc2\x9bb`},
+		{name: "invalid UTF-8", cell: "a\x9bb", want: `a\x9bb`},
+		{name: "printable unicode", cell: "Größe ✓", want: "Größe ✓"},
 		{name: "empty", cell: "", want: ""},
 	}
 	for _, tt := range tests {
@@ -190,6 +200,36 @@ func TestPrinterTSVEscaping(t *testing.T) {
 			}}))
 			require.NoError(t, p.Flush())
 			assert.Equal(t, "Key\tVal\nk\t"+tt.want+"\n", buf.String())
+		})
+	}
+}
+
+// TestPrinterEscapesControlCharacters checks that no cell, header or data,
+// carries a terminal escape sequence in either dialect. Field names and
+// strings both come from the untrusted stream.
+func TestPrinterEscapesControlCharacters(t *testing.T) {
+	row := gobspect.StructValue{TypeName: "T", Fields: []gobspect.Field{
+		{Name: "A\x1b]0;pwn\x07", Value: gobspect.StringValue{V: "x\x1b[2Jy"}},
+		{Name: "B", Value: gobspect.OpaqueValue{TypeName: "Txt", Decoded: "p\x9bq"}},
+		{Name: "C", Value: gobspect.StringValue{V: "two\nlines"}},
+	}}
+	tests := []struct {
+		name   string
+		format tabular.Format
+		want   string
+	}{
+		{"csv", tabular.CSV, "A\\x1b]0;pwn\\x07,B,C\nx\\x1b[2Jy,p\\x9bq,\"two\nlines\"\n"},
+		{"tsv", tabular.TSV, "A\\x1b]0;pwn\\x07\tB\tC\nx\\x1b[2Jy\tp\\x9bq\ttwo\\nlines\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			p := tabular.NewPrinter(&buf, tabular.WithFormat(tt.format))
+			require.NoError(t, p.WriteValue(row))
+			require.NoError(t, p.Flush())
+			assert.Equal(t, tt.want, buf.String())
+			assert.NotContains(t, buf.String(), "\x1b")
+			assert.NotContains(t, buf.String(), "\x07")
 		})
 	}
 }

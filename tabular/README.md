@@ -66,7 +66,7 @@ Defaults: CSV with a comma delimiter, headers enabled, `HeterogeneousFirstWins`,
 | carriage return | `\r` |
 | backslash | `\\` |
 
-Every TSV record is therefore exactly one line, and every tab is a column separator, so `cut -f`, `awk -F'\t'` and PostgreSQL's `COPY ... FROM` read it directly. A quote is just a quote: `say "hi"` is written as-is.
+Every other control character, DEL, and each byte of a C1 control or of invalid UTF-8 is written as `\xNN` (see [Escaping](#escaping)). Every TSV record is therefore exactly one line, and every tab is a column separator, so `cut -f`, `awk -F'\t'` and PostgreSQL's `COPY ... FROM` read it directly. A quote is just a quote: `say "hi"` is written as-is.
 
 `CSV` with `WithDelimiter('\t')` is a different dialect: tab-separated, but CSV-quoted. Choose it only for a consumer that expects CSV quoting with tabs.
 
@@ -176,23 +176,32 @@ When a value is a projection struct (produced by a `gobspect/query` projection e
 func CellString(v gobspect.Value) string
 ```
 
-Converts a single `Value` to a flat string for a CSV cell. `BytesValue` is rendered as lowercase hex. Nested composite types (`StructValue`, `SliceValue`, `ArrayValue`, `MapValue`) produce descriptive placeholders: `"(struct)"`, `"(slice)"`, etc.
+Converts a single `Value` to a flat string for a CSV cell. Scalars are rendered by `gobspect.FormatScalar`, so numbers, bytes and opaque values read exactly as they do in `gobspect.Format`; strings and decoded opaque text are written bare, exactly as stored. `BytesValue` is rendered as lowercase hex. Nested composite types (`StructValue`, `SliceValue`, `ArrayValue`, `MapValue`) produce descriptive placeholders: `"(struct)"`, `"(slice)"`, etc.
 
 `CellString` does not respect `WithBytesFormat` or `WithMaxBytes` — it always uses hex. Use `Printer.WriteValue` for format-aware rendering.
+
+The result is raw text from the stream and may hold control characters. A `Printer` escapes every cell, header or data, as it writes it (see [Escaping](#escaping)).
 
 | Type | Output |
 |------|--------|
 | `StringValue` | raw string value |
 | `IntValue` / `UintValue` | decimal |
-| `FloatValue` | `%g` notation |
+| `FloatValue` | shortest decimal, with `.0` when integer-valued (`3.14`, `2.0`, `1e+21`); `NaN`, `+Inf`, `-Inf` |
 | `ComplexValue` | `(real+imagi)` / `(real-imagi)` |
 | `BoolValue` | `"true"` / `"false"` |
 | `NilValue` | `""` (empty) |
-| `BytesValue` | lowercase hex |
-| `OpaqueValue` with decoded string | decoded string |
-| `OpaqueValue` without decoded value | `"(opaque)"` |
-| `InterfaceValue` | unwrapped and converted recursively |
+| `BytesValue` | lowercase hex; `[]` when empty |
+| `OpaqueValue` with decoded value | decoded string, or the decoded number |
+| `OpaqueValue` without decoded value | `(TypeName) ` followed by the raw bytes |
+| `InterfaceValue` | unwrapped and converted recursively; a nil interface is `""` |
 | `StructValue` | `"(struct)"` |
 | `SliceValue` | `"(slice)"` |
 | `ArrayValue` | `"(array)"` |
 | `MapValue` | `"(map)"` |
+
+## Escaping
+
+Field names and cell values come from the stream and can hold any byte. The printer escapes them so that output written to a terminal can never carry an escape sequence:
+
+- **TSV** writes tab, newline, carriage return and backslash as `\t`, `\n`, `\r` and `\\`, and every other control character, DEL, and every byte of a C1 control or of invalid UTF-8 as `\xNN`. This is PostgreSQL's `COPY` text format, which reads every escape back, so TSV output is lossless.
+- **CSV** quotes cells as RFC 4180 requires; newlines inside a quoted cell stay as they are. Every other control character, DEL, C1 control and invalid UTF-8 byte is first written as a Go escape (`\x1b`, `\u009b`). CSV has no escape syntax, and a literal backslash is not escaped, so this change is not reversible: use TSV when the data must round-trip exactly.

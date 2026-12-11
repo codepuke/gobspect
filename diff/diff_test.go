@@ -665,6 +665,31 @@ func TestFormat_Nested_RenderingSnapshot(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+// TestFormat_EscapesWireNames checks that type and field names from the
+// stream cannot inject terminal escape sequences or forged lines, and that
+// leaf values render as gobspect.Format renders them.
+func TestFormat_EscapesWireNames(t *testing.T) {
+	a := structVal("T\x1b[2J", strField("A\x1b]0;pwn\x07\nB", "x  y"))
+	b := structVal("T\x1b[2J", strField("A\x1b]0;pwn\x07\nB", "x   y"))
+	got := diff.Format(diff.Diff(a, b))
+	want := `~ "T\x1b[2J" {` + "\n" +
+		`  "A\x1b]0;pwn\a\nB":` + "\n" +
+		`    - "x  y"` + "\n" +
+		`    + "x   y"` + "\n" +
+		"}\n"
+	assert.Equal(t, want, got, "names escaped; spacing inside strings kept")
+	assert.NotContains(t, got, "\x1b")
+}
+
+// TestFormat_CompositeLeafOnOneLine checks that a composite shown as an
+// added or removed value is written on one line, with the text of its
+// strings intact.
+func TestFormat_CompositeLeafOnOneLine(t *testing.T) {
+	inner := structVal("Item", strField("Note", "a  b\nc"))
+	got := diff.Format(diff.Diff(gobspect.SliceValue{}, gobspect.SliceValue{Elems: []gobspect.Value{inner}}))
+	assert.Contains(t, got, `+ Item{ Note: "a  b\nc" }`)
+}
+
 // TestToJSON_Nested_RoundTripsThroughEncodingJSON verifies the external JSON
 // contract survives a real round-trip through encoding/json.
 func TestToJSON_Nested_RoundTripsThroughEncodingJSON(t *testing.T) {

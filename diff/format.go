@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/codepuke/gobspect"
+	"github.com/codepuke/gobspect/internal/escape"
 )
 
 // FormatOption configures how Format, FormatTo, and FormatStream render a
@@ -36,6 +37,10 @@ func buildConfig(opts []FormatOption) *formatConfig {
 // prefixed with "+", each removed with "-", and each changed leaf shows the
 // before line then the after line. Composite deltas descend into children
 // with indentation. Pass [WithColor] to enable terminal coloring.
+//
+// Type and field names come from the stream; like [gobspect.Format], Format
+// writes them bare when they are printable and Go-quoted otherwise, so they
+// cannot carry terminal escape sequences or forge lines.
 func Format(d Delta, opts ...FormatOption) string {
 	var b strings.Builder
 	writeDelta(&b, d, "", buildConfig(opts))
@@ -86,13 +91,13 @@ func writeDelta(b *strings.Builder, d Delta, indent string, cfg *formatConfig) {
 	case StructDelta:
 		header := "~ struct {"
 		if dd.TypeName != "" {
-			header = "~ " + dd.TypeName + " {"
+			header = "~ " + escape.Name(dd.TypeName) + " {"
 		}
 		b.WriteString(indent)
 		b.WriteString(cfg.color.Header.Apply(header))
 		b.WriteByte('\n')
 		for _, f := range dd.Fields {
-			fmt.Fprintf(b, "%s  %s:\n", indent, f.Name)
+			fmt.Fprintf(b, "%s  %s:\n", indent, escape.Name(f.Name))
 			writeDelta(b, f.Delta, indent+"    ", cfg)
 		}
 		b.WriteString(indent)
@@ -137,14 +142,19 @@ func writeDelta(b *strings.Builder, d Delta, indent string, cfg *formatConfig) {
 }
 
 // oneLine is a compact single-line rendering of v, used when a delta wants to
-// show the value inline rather than nested.
+// show the value inline rather than nested. A scalar renders exactly as in
+// [gobspect.Format]. A composite is formatted without indentation and its
+// line breaks turned into spaces: every newline in Format output is
+// structural, since strings are quoted and names escaped, so the text of
+// string values survives intact.
 func oneLine(v gobspect.Value) string {
 	if v == nil {
 		return "<nil>"
 	}
-	s := gobspect.Format(v)
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.Join(strings.Fields(s), " ")
+	s, ok := gobspect.FormatScalar(v)
+	if !ok {
+		s = strings.ReplaceAll(gobspect.Format(v, gobspect.WithIndent("")), "\n", " ")
+	}
 	if len(s) > 160 {
 		// Back the cut up to a rune boundary: slicing mid-rune would emit
 		// invalid UTF-8.

@@ -4,13 +4,14 @@ package tabular
 import (
 	"bufio"
 	"encoding/csv"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/codepuke/gobspect"
+	"github.com/codepuke/gobspect/internal/escape"
 	"github.com/codepuke/gobspect/query"
 )
 
@@ -65,21 +66,28 @@ const (
 	// cell containing the delimiter, a double quote, CR or LF (or starting
 	// with a space) is wrapped in double quotes, and embedded quotes are
 	// doubled. [WithDelimiter] changes the delimiter.
+	//
+	// Cells come from the untrusted stream, so before quoting, every control
+	// character other than tab, newline and carriage return (including ESC),
+	// DEL, every C1 control and every byte of invalid UTF-8 is written as a
+	// Go-style escape such as \x1b or \u009b. The output therefore never
+	// carries a terminal escape sequence. CSV has no escape convention of
+	// its own and a literal backslash is not escaped, so this one change to
+	// the data is not reversible.
 	CSV Format = iota
 
-	// TSV is tab-separated values with no quoting at all. Inside a cell, a
-	// tab, newline, carriage return or backslash is written as the
-	// two-character escape \t, \n, \r or \\ respectively (the PostgreSQL text
-	// format convention, compatible with the IANA text/tab-separated-values
-	// registration, which forbids tabs and newlines in fields). Every record
-	// is therefore exactly one line, and every tab is a column separator.
-	// [WithDelimiter] does not apply.
+	// TSV is tab-separated values with no quoting at all, in the PostgreSQL
+	// text format convention. Inside a cell, a tab, newline, carriage return
+	// or backslash is written as the two-character escape \t, \n, \r or \\
+	// respectively, and every other control character, DEL, and every byte
+	// of a C1 control or of invalid UTF-8 as \xNN, one escape per byte. The
+	// escapes are lossless: PostgreSQL's COPY reads every one of them back.
+	// Every record is exactly one line, every tab is a column separator
+	// (compatible with the IANA text/tab-separated-values registration, which
+	// forbids tabs and newlines in fields), and no terminal escape sequence
+	// survives. [WithDelimiter] does not apply.
 	TSV
 )
-
-// tsvEscaper applies the TSV cell escapes in a single pass, so the backslash
-// an escape introduces is never itself escaped again.
-var tsvEscaper = strings.NewReplacer(`\`, `\\`, "\t", `\t`, "\n", `\n`, "\r", `\r`)
 
 // Option is a functional option for [NewPrinter].
 type Option func(*Printer)
@@ -196,13 +204,15 @@ func NewPrinter(out io.Writer, opts ...Option) *Printer {
 	} else {
 		cw := csv.NewWriter(out)
 		cw.Comma = p.delimiter
-		p.w = cw
+		p.w = csvWriter{cw}
 	}
 	return p
 }
 
 // writeRow writes one record, applying the formula guard when enabled. The
 // guard rewrites a copy, never the caller's slice: p.headers is reused.
+// Header and data cells alike are raw text from the stream; the dialect's
+// writer escapes them.
 func (p *Printer) writeRow(cells []string) error {
 	if p.formulaGuard {
 		guarded := make([]string, len(cells))
@@ -234,12 +244,26 @@ func isPlainNumber(s string) bool {
 	return err == nil
 }
 
-// rowWriter is the record-level writer behind a Printer; *csv.Writer
-// satisfies it, and tsvWriter implements the TSV dialect.
+// rowWriter is the record-level writer behind a Printer: csvWriter and
+// tsvWriter implement the two dialects.
 type rowWriter interface {
 	Write(record []string) error
 	Flush()
 	Error() error
+}
+
+// csvWriter is a csv.Writer that escapes control characters in every cell
+// first; see [CSV].
+type csvWriter struct {
+	*csv.Writer
+}
+
+func (c csvWriter) Write(record []string) error {
+	escaped := make([]string, len(record))
+	for i, cell := range record {
+		escaped[i] = escape.Cell(cell)
+	}
+	return c.Writer.Write(escaped)
 }
 
 // tsvWriter writes unquoted, backslash-escaped TSV records. Like csv.Writer
@@ -258,10 +282,51 @@ func (t *tsvWriter) Write(record []string) error {
 		if i > 0 {
 			t.w.WriteByte('\t') // bufio errors are sticky; checked below
 		}
-		tsvEscaper.WriteString(t.w, cell)
+		writeTSVCell(t.w, cell)
 	}
 	t.err = t.w.WriteByte('\n')
 	return t.err
+}
+
+// writeTSVCell writes cell with the TSV escapes applied in a single pass,
+// so the backslash an escape introduces is never itself escaped again.
+func writeTSVCell(w *bufio.Writer, cell string) {
+	const hexDigits = "0123456789abcdef"
+	escapeBytes := func(b string) {
+		for i := range len(b) {
+			w.WriteString(`\x`)
+			w.WriteByte(hexDigits[b[i]>>4])
+			w.WriteByte(hexDigits[b[i]&0xf])
+		}
+	}
+	for i := 0; i < len(cell); {
+		c := cell[i]
+		if c < utf8.RuneSelf {
+			switch {
+			case c == '\\':
+				w.WriteString(`\\`)
+			case c == '\t':
+				w.WriteString(`\t`)
+			case c == '\n':
+				w.WriteString(`\n`)
+			case c == '\r':
+				w.WriteString(`\r`)
+			case c < 0x20 || c == 0x7f:
+				escapeBytes(cell[i : i+1])
+			default:
+				w.WriteByte(c)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(cell[i:])
+		if r == utf8.RuneError && size == 1 || r <= 0x9f {
+			escapeBytes(cell[i : i+size]) // invalid UTF-8, or a C1 control
+		} else {
+			w.WriteString(cell[i : i+size])
+		}
+		i += size
+	}
 }
 
 func (t *tsvWriter) Flush() {
@@ -283,11 +348,7 @@ func (p *Printer) HeterogeneousMode() HeterogeneousMode {
 // Interface wrappers are unwrapped through every nested layer, so a []byte
 // behind an `any` field still honors the configured format.
 func (p *Printer) cellString(v gobspect.Value) string {
-	v = gobspect.Unwrap(v)
-	if bv, ok := v.(gobspect.BytesValue); ok {
-		return gobspect.FormatBytes(bv.V, p.bytesFormat, p.maxBytes)
-	}
-	return CellString(v)
+	return cellString(v, gobspect.WithBytesFormat(p.bytesFormat), gobspect.WithMaxBytes(p.maxBytes))
 }
 
 // WriteValue writes a single Value as a tabular row. On the first call it also
@@ -535,46 +596,27 @@ func (p *Printer) cellStrings(fields []gobspect.Field) []string {
 }
 
 // CellString converts a single Value to a flat string suitable for a CSV cell.
-// BytesValue is rendered as lowercase hex. Complex nested types are squashed to
-// descriptive placeholders. Use [Printer.WriteValue] for format-aware rendering
-// of bytes (respecting the configured [BytesFormat] and max-bytes limit).
+// Interface wrappers are unwrapped through every nested layer. A scalar is
+// rendered by [gobspect.FormatScalar], so numbers, bytes and opaque values
+// read exactly as in [gobspect.Format]; the differences are that strings and
+// decoded opaque text are written bare, exactly as stored (the dialect's
+// writer quotes and escapes them), and nil is an empty cell. BytesValue is
+// rendered as lowercase hex with no truncation. Composite values are
+// squashed to the placeholders "(struct)", "(slice)", "(array)" and "(map)".
+// Use [Printer.WriteValue] for format-aware rendering of bytes (respecting
+// the configured [gobspect.BytesFormat] and max-bytes limit).
+//
+// The result is raw: it can hold any byte, including terminal escape
+// sequences. A Printer escapes every cell it writes.
 func CellString(v gobspect.Value) string {
-	switch v := v.(type) {
-	case gobspect.StringValue:
-		return v.V
-	case gobspect.IntValue:
-		return fmt.Sprintf("%d", v.V)
-	case gobspect.UintValue:
-		return fmt.Sprintf("%d", v.V)
-	case gobspect.FloatValue:
-		return fmt.Sprintf("%g", v.V)
-	case gobspect.ComplexValue:
-		// %g already carries a sign for -x and ±Inf; only prefix '+' when
-		// the rendered imaginary part has none (matches gobspect.Format).
-		im := fmt.Sprintf("%g", v.Imag)
-		if im[0] != '+' && im[0] != '-' {
-			im = "+" + im
-		}
-		return fmt.Sprintf("(%g%si)", v.Real, im)
-	case gobspect.BoolValue:
-		if v.V {
-			return "true"
-		}
-		return "false"
-	case gobspect.NilValue:
+	return cellString(v, gobspect.WithBytesFormat(gobspect.BytesHex), gobspect.WithMaxBytes(0))
+}
+
+// cellString implements CellString with the given byte rendering options.
+func cellString(v gobspect.Value, opts ...gobspect.FormatOption) string {
+	switch v := gobspect.Unwrap(v).(type) {
+	case nil, gobspect.NilValue:
 		return ""
-	case gobspect.BytesValue:
-		return hex.EncodeToString(v.V)
-	case gobspect.OpaqueValue:
-		if v.Decoded != nil {
-			if s, ok := v.Decoded.(string); ok {
-				return s
-			}
-			return fmt.Sprint(v.Decoded)
-		}
-		return "(opaque)"
-	case gobspect.InterfaceValue:
-		return CellString(gobspect.Unwrap(v))
 	case gobspect.StructValue:
 		return "(struct)"
 	case gobspect.SliceValue:
@@ -584,6 +626,7 @@ func CellString(v gobspect.Value) string {
 	case gobspect.MapValue:
 		return "(map)"
 	default:
-		return fmt.Sprintf("%v", v)
+		s, _ := gobspect.FormatScalar(v, append(opts, gobspect.WithUnquotedStrings(true))...)
+		return s
 	}
 }
