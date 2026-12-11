@@ -59,7 +59,7 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 | `-schema-format` | `go` | Schema output format: `go` (Go-style declarations) or `json` (machine-readable) |
 | `-types` | false | Print raw type definitions as JSON and exit |
 | `-stats` | false | Print stream-level statistics (message counts, per-type breakdown, field presence) and exit; pairs with `-format json` |
-| `-index N` | -1 | Print only the Nth value (0-based); -1 = all |
+| `-index N` | -1 | Print only the Nth value (0-based); -1 = all; an index past the end of the stream is an error |
 | `-bytes` | `hex` | Byte slice rendering: `hex`, `base64`, or `literal`; `pretty`/`csv`/`tsv` only |
 | `-max-bytes N` | 64 | Truncation limit for byte slices; 0 = no limit; `pretty`/`csv`/`tsv` only |
 | `-color` | auto | Force color on; `pretty` values, `pretty` diffs, and `go` schemas only |

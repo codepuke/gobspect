@@ -77,7 +77,7 @@ Covered on the Selecting, Sorting, and Paging page.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-index N` | -1 | Print only the Nth top-level value (0-based); -1 = all |
+| `-index N` | -1 | Print only the Nth top-level value (0-based); -1 = all; an index past the end of the stream is an error |
 | `-offset N` | 0 | Skip the first N results |
 | `-limit N` | 0 | Stop after N results; 0 = no limit |
 | `-null-on-miss` | false | Print `null` (nothing, in `csv`/`tsv`) instead of exiting 1 when the query matches nothing; requires a query expression |
