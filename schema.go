@@ -1,11 +1,16 @@
 package gobspect
 
 import (
+	"cmp"
 	"encoding/json"
-	"fmt"
 	"io"
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/codepuke/gobspect/internal/escape"
 )
 
 // Schema represents a complete parsed Gob schema comprising multiple type declarations.
@@ -47,43 +52,32 @@ func SchemaWithIndent(indent string) SchemaFormatOption {
 	return func(c *formatConfig) { c.indent = indent }
 }
 
-// FormatSchema converts a []TypeInfo slice into an AST-based *Schema, covering
-// all top-level named types. Named types with mechanically generated names
-// (containing brackets, e.g. "[]int") are safely excluded from the top-level
-// schema output. Anonymous (unnamed) types appear only inline within other
-// declarations.
+// FormatSchema converts a []TypeInfo slice into an AST-based *Schema with one
+// declaration per type a reader of the schema needs to know about.
+//
+// Every type the stream names is declared under its gob name. Reflect-style
+// names of anonymous composites ("[]main.Item", "map[string]*main.Node") and
+// anonymous struct literals are not declared; they are written inline, built
+// from the type graph, so they refer to other types by the names those are
+// declared under ("[]Item", "map[string]Node"; gob flattens the pointer).
+//
+// gob sends some struct and opaque types with no name at all: the key and
+// element types of maps, the element types of arrays, and the element types
+// of slices of pointers, when the type is first reached that way. Each one
+// reachable from a declared type gets a synthetic
+// declaration, named after the type as it appears in its parent's reflect
+// name ("zzKey" from "map[main.zzKey]string") when that name is free, and
+// "typeN", after its type ID, otherwise. An anonymous composite that refers
+// to itself, or whose inline form would be very long, is declared as "typeN"
+// too and referred to by that name.
+//
+// Declarations are sorted by name. Names are stored raw, exactly as they
+// appear in the stream; rendering escapes them (see [Schema.FormatTo]).
 //
 // To control rendering, pass [SchemaFormatOption] values to [Schema.Format] or
 // [Schema.FormatTo] after calling FormatSchema.
 func FormatSchema(types []TypeInfo) *Schema {
-	// Build a lookup map keyed by type ID for resolving references.
-	byID := make(map[int]TypeInfo, len(types))
-	for _, ti := range types {
-		byID[ti.ID] = ti
-	}
-
-	// Collect only named types; anonymous types appear inline only.
-	// We also skip mechanically-generated names: anonymous slices ([]T), arrays
-	// ([N]T), maps (map[K]V), and pointers (*T) all begin with one of those
-	// prefixes. User-defined generic instantiations like "Pair[int,string]" do
-	// NOT start with those prefixes, so they are kept.
-	var named []TypeInfo
-	for _, ti := range types {
-		if ti.Name != "" && !isMechanicalTypeName(ti.Name) {
-			named = append(named, ti)
-		}
-	}
-
-	// Sort alphabetically for deterministic, readable output.
-	slices.SortFunc(named, func(a, b TypeInfo) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-
-	schema := &Schema{Indent: "  "}
-	for _, ti := range named {
-		schema.Types = append(schema.Types, buildTypeDecl(ti, byID))
-	}
-	return schema
+	return newSchemaBuilder(types).build()
 }
 
 // String renders the Schema as a human-readable Go-style type declaration block,
@@ -168,190 +162,375 @@ func (s *Schema) TypeByName(name string) (*TypeDecl, bool) {
 }
 
 // schemaFormatTo writes the Schema to w using the given formatConfig for indent
-// and color options.
+// and color options. Every name and type expression is passed through
+// escape.Name: they come from the stream, and Schema keeps them raw.
 func schemaFormatTo(w io.Writer, s *Schema, cfg *formatConfig) error {
-	indent := cfg.indent
 	clr := cfg.color
-
-	// keyword wraps a keyword token (e.g. "type") in the TypeHeader style.
-	// In the schema, we use TypeHeader for the "type" keyword and for the
-	// type name. We reuse OpaquePrefix (dim) for comments/annotations.
-
+	var b strings.Builder
 	for i, t := range s.Types {
+		b.Reset()
 		if i > 0 {
-			if _, err := io.WriteString(w, "\n\n"); err != nil {
-				return err
-			}
+			b.WriteString("\n\n")
 		}
-
+		name := clr.TypeHeader.Apply(escape.Name(t.Name))
+		keyword := clr.Number.Apply("type") + " "
 		switch t.Kind {
 		case KindStruct:
 			if len(t.Fields) == 0 {
-				_, err := io.WriteString(w,
-					clr.Number.Apply("type")+" "+clr.TypeHeader.Apply(t.Name)+" struct{}")
-				if err != nil {
-					return err
-				}
-				continue
+				b.WriteString(keyword + name + " struct{}")
+				break
 			}
-
-			// Determine max len to align all field types.
-			maxLen := 0
-			for _, f := range t.Fields {
-				if len(f.Name) > maxLen {
-					maxLen = len(f.Name)
-				}
+			// Align the field types in one column.
+			names := make([]string, len(t.Fields))
+			width := 0
+			for i, f := range t.Fields {
+				names[i] = escape.Name(f.Name)
+				width = max(width, utf8.RuneCountInString(names[i]))
 			}
-
-			line := clr.Number.Apply("type") + " " + clr.TypeHeader.Apply(t.Name) + " struct {\n"
-			if _, err := io.WriteString(w, line); err != nil {
-				return err
-			}
-			for _, f := range t.Fields {
-				fieldLine := indent +
-					clr.FieldName.Apply(f.Name) +
-					strings.Repeat(" ", maxLen-len(f.Name)+2) +
-					f.Type
+			b.WriteString(keyword + name + " struct {\n")
+			for i, f := range t.Fields {
+				b.WriteString(cfg.indent)
+				b.WriteString(clr.FieldName.Apply(names[i]))
+				b.WriteString(strings.Repeat(" ", width-utf8.RuneCountInString(names[i])+2))
+				b.WriteString(escape.Name(f.Type))
 				if f.Annotation != "" {
-					fieldLine += "  " + clr.OpaquePrefix.Apply("// "+f.Annotation)
+					b.WriteString("  " + clr.OpaquePrefix.Apply("// "+escape.Name(f.Annotation)))
 				}
-				fieldLine += "\n"
-				if _, err := io.WriteString(w, fieldLine); err != nil {
-					return err
-				}
+				b.WriteString("\n")
 			}
-			if _, err := io.WriteString(w, cfg.color.CloseBrace.Apply("}")); err != nil {
-				return err
-			}
-
+			b.WriteString(clr.CloseBrace.Apply("}"))
 		case KindMap, KindSlice, KindArray:
-			line := clr.Number.Apply("type") + " " + clr.TypeHeader.Apply(t.Name) + " " + t.TargetType
-			if _, err := io.WriteString(w, line); err != nil {
-				return err
-			}
+			b.WriteString(keyword + name + " " + escape.Name(t.TargetType))
 		case KindGobEncoder, KindBinaryMarshaler, KindTextMarshaler:
-			line := clr.Number.Apply("type") + " " + clr.TypeHeader.Apply(t.Name) +
-				" " + clr.OpaquePrefix.Apply("// "+t.Annotation)
-			if _, err := io.WriteString(w, line); err != nil {
-				return err
-			}
+			b.WriteString(keyword + name + " " + clr.OpaquePrefix.Apply("// "+escape.Name(t.Annotation)))
 		default:
-			line := clr.OpaquePrefix.Apply("// type " + t.Name)
-			if _, err := io.WriteString(w, line); err != nil {
-				return err
-			}
+			b.WriteString(clr.OpaquePrefix.Apply("// type " + escape.Name(t.Name)))
+		}
+		if _, err := io.WriteString(w, b.String()); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func buildTypeDecl(ti TypeInfo, byID map[int]TypeInfo) TypeDecl {
-	decl := TypeDecl{
-		Name: ti.Name,
-		Kind: ti.Kind,
+// maxSchemaTypeDepth bounds how deeply inline type expressions nest. A
+// deeper anonymous type is declared as "typeN" and its own expression built
+// afresh from the top, so the builder's recursion stays shallow however long
+// a chain of anonymous types a stream defines.
+const maxSchemaTypeDepth = 100
+
+// maxInlineTypeExpr is the longest inline type expression the builder
+// writes out. Anonymous types that share structure (map[T]T, with T itself
+// map[U]U, and so on) double the expression's length per level; past this
+// length the type is declared as "typeN" instead, which keeps the schema
+// proportional to the type table.
+const maxInlineTypeExpr = 256
+
+// schemaBuilder turns a type table into a Schema. Each type's expression is
+// computed at most once, so building takes time proportional to the table
+// even when anonymous types refer to themselves or to each other.
+type schemaBuilder struct {
+	byID map[int]TypeInfo
+
+	// declName holds the name each declared type is referred to by.
+	declName map[int]string
+	// taken maps every declared name to its type ID.
+	taken map[string]int
+	// hints holds, for a type gob sent without a name, the name it has in
+	// its parent's reflect name ("main.zzKey" in "map[main.zzKey]string").
+	hints map[int]string
+	// expr memoizes the inline expression of anonymous composites.
+	expr map[int]string
+	// onPath marks the anonymous types whose expression is being built; a
+	// reference back to one of them is a cycle.
+	onPath map[int]bool
+	// target holds the expression a synthetic composite declaration stands
+	// for.
+	target map[int]string
+	// queue lists declared types whose declarations are still to be built.
+	queue []int
+}
+
+func newSchemaBuilder(types []TypeInfo) *schemaBuilder {
+	b := &schemaBuilder{
+		byID:     make(map[int]TypeInfo, len(types)),
+		declName: make(map[int]string),
+		taken:    make(map[string]int),
+		hints:    make(map[int]string),
+		expr:     make(map[int]string),
+		onPath:   make(map[int]bool),
+		target:   make(map[int]string),
+	}
+	for _, ti := range types {
+		b.byID[ti.ID] = ti
+	}
+	return b
+}
+
+// build declares every named type, then every type those reach that needs
+// a declaration of its own, and returns them sorted by name.
+func (b *schemaBuilder) build() *Schema {
+	// Named types first, in name order, so their names take precedence over
+	// synthetic ones and the walk below is deterministic.
+	var named []TypeInfo
+	for _, ti := range b.byID {
+		if ti.Name != "" && !isMechanicalTypeName(ti.Name) {
+			named = append(named, ti)
+		}
+	}
+	slices.SortFunc(named, func(a, c TypeInfo) int {
+		return cmp.Or(strings.Compare(a.Name, c.Name), cmp.Compare(a.ID, c.ID))
+	})
+	for _, ti := range named {
+		b.declName[ti.ID] = ti.Name
+		if _, dup := b.taken[ti.Name]; !dup {
+			b.taken[ti.Name] = ti.ID
+		}
+		b.queue = append(b.queue, ti.ID)
 	}
 
+	// Name hints come from the reflect names of anonymous composites.
+	ids := slices.Sorted(maps.Keys(b.byID))
+	for _, id := range ids {
+		if ti := b.byID[id]; isMechanicalTypeName(ti.Name) {
+			b.hintComposite(ti, ti.Name)
+		}
+	}
+
+	schema := &Schema{Indent: "  "}
+	for len(b.queue) > 0 {
+		id := b.queue[0]
+		b.queue = b.queue[1:]
+		schema.Types = append(schema.Types, b.decl(id))
+	}
+	slices.SortStableFunc(schema.Types, func(a, c TypeDecl) int { return strings.Compare(a.Name, c.Name) })
+	return schema
+}
+
+// hintComposite records name hints for the unnamed key and element types of
+// the anonymous composite ti, whose reflect name is name.
+func (b *schemaBuilder) hintComposite(ti TypeInfo, name string) {
+	var keyName, elemName string
+	switch ti.Kind {
+	case KindSlice:
+		elemName, _ = strings.CutPrefix(name, "[]")
+	case KindArray:
+		if i := strings.IndexByte(name, ']'); strings.HasPrefix(name, "[") && i > 0 {
+			elemName = name[i+1:]
+		}
+	case KindMap:
+		rest, ok := strings.CutPrefix(name, "map[")
+		if !ok {
+			return
+		}
+		depth := 1
+		for i := 0; i < len(rest); i++ {
+			switch rest[i] {
+			case '[':
+				depth++
+			case ']':
+				depth--
+			}
+			if depth == 0 {
+				keyName, elemName = rest[:i], rest[i+1:]
+				break
+			}
+		}
+	default:
+		return
+	}
+	if ti.Key != nil && keyName != "" {
+		b.hint(ti.Key.ID, keyName)
+	}
+	if ti.Elem != nil && elemName != "" {
+		b.hint(ti.Elem.ID, elemName)
+	}
+}
+
+// hint records name as the hint for the type id when gob sent it unnamed,
+// and descends into it when it is an unnamed composite.
+func (b *schemaBuilder) hint(id int, name string) {
+	ti, ok := b.byID[id]
+	if !ok || ti.Name != "" {
+		return
+	}
+	name = strings.TrimLeft(name, "*") // gob flattens pointers
+	if _, seen := b.hints[id]; seen {
+		return
+	}
+	b.hints[id] = name
+	b.hintComposite(ti, name)
+}
+
+// decl builds the declaration of the declared type id.
+func (b *schemaBuilder) decl(id int) TypeDecl {
+	ti := b.byID[id]
+	d := TypeDecl{Name: b.declName[id], Kind: ti.Kind}
 	switch ti.Kind {
 	case KindStruct:
 		for _, f := range ti.Fields {
-			expr, annotation := schemaFieldTypeExpr(f.TypeID, byID)
-			decl.Fields = append(decl.Fields, FieldDecl{
+			d.Fields = append(d.Fields, FieldDecl{
 				Name:       f.Name,
-				Type:       expr,
-				Annotation: annotation,
+				Type:       b.ref(f.TypeID, "", 0),
+				Annotation: b.annotation(f.TypeID),
 			})
 		}
-	case KindMap:
-		decl.TargetType = fmt.Sprintf("map[%s]%s", schemaTypeExpr(ti.Key, byID), schemaTypeExpr(ti.Elem, byID))
-	case KindSlice:
-		decl.TargetType = fmt.Sprintf("[]%s", schemaTypeExpr(ti.Elem, byID))
-	case KindArray:
-		decl.TargetType = fmt.Sprintf("[%d]%s", ti.Len, schemaTypeExpr(ti.Elem, byID))
+	case KindMap, KindSlice, KindArray:
+		if t, ok := b.target[id]; ok {
+			d.TargetType = t
+		} else {
+			d.TargetType = b.composite(ti, 0)
+		}
+	default:
+		d.Annotation = b.annotation(id)
+	}
+	return d
+}
+
+// annotation names the encoding interface of an opaque type, or returns ""
+// for every other type.
+func (b *schemaBuilder) annotation(id int) string {
+	switch b.byID[id].Kind {
 	case KindGobEncoder:
-		decl.Annotation = "GobEncoder"
+		return "GobEncoder"
 	case KindBinaryMarshaler:
-		decl.Annotation = "BinaryMarshaler"
+		return "BinaryMarshaler"
 	case KindTextMarshaler:
-		decl.Annotation = "TextMarshaler"
+		return "TextMarshaler"
 	}
-	return decl
+	return ""
 }
 
-// maxSchemaTypeDepth bounds the nesting of inline type expressions. A crafted
-// stream can define an anonymous composite type that references itself (there
-// is no cycle validation on type-ID references), which would otherwise recurse
-// without limit; legitimate anonymous nesting never comes close to this depth.
-const maxSchemaTypeDepth = 100
-
-// schemaTypeExpr returns the Go type expression for the type identified by ref.
-// For named types it returns the name. For anonymous composite types it
-// constructs an inline expression (e.g. "[]string", "map[string]int").
-func schemaTypeExpr(ref *TypeRef, byID map[int]TypeInfo) string {
-	return schemaTypeExprDepth(ref, byID, 0)
-}
-
-func schemaTypeExprDepth(ref *TypeRef, byID map[int]TypeInfo, depth int) string {
-	if ref == nil {
-		return "?"
-	}
-	if depth > maxSchemaTypeDepth {
-		return "…"
-	}
-	if name, ok := builtinTypeName(ref.ID); ok {
+// ref returns the expression that refers to type id: a builtin's name, a
+// declared type's name, or an anonymous composite written inline. A type
+// with no declaration yet gets one when it needs it. fallback names an
+// undefined type; depth counts the anonymous types being expanded around
+// this reference.
+func (b *schemaBuilder) ref(id int, fallback string, depth int) string {
+	if name, ok := builtinTypeName(id); ok {
 		return name
 	}
-	ti, ok := byID[ref.ID]
+	if name, ok := b.declName[id]; ok {
+		return name
+	}
+	ti, ok := b.byID[id]
 	if !ok {
-		if ref.Name != "" {
-			return ref.Name
-		}
-		return "?"
+		return cmp.Or(fallback, "?")
 	}
-	if ti.Name != "" {
-		return ti.Name
+	if !isInlineType(ti, b.hints[id]) {
+		// A struct or opaque type gob sent unnamed, or under a reflect-style
+		// name.
+		return b.declare(id, cmp.Or(b.hints[id], ti.Name))
 	}
-	// Anonymous composite: build inline expression.
-	switch ti.Kind {
-	case KindSlice:
-		return "[]" + schemaTypeExprDepth(ti.Elem, byID, depth+1)
-	case KindArray:
-		return fmt.Sprintf("[%d]%s", ti.Len, schemaTypeExprDepth(ti.Elem, byID, depth+1))
-	case KindMap:
-		return "map[" + schemaTypeExprDepth(ti.Key, byID, depth+1) + "]" + schemaTypeExprDepth(ti.Elem, byID, depth+1)
-	default:
-		if ref.Name != "" {
-			return ref.Name
-		}
-		return "?"
+	if e, ok := b.expr[id]; ok {
+		return e
 	}
+	if b.onPath[id] || depth >= maxSchemaTypeDepth {
+		// A cycle, or a chain too deep to expand here: declare the type and
+		// refer to it by name. A cycle's declaration takes its target from
+		// the expansion in progress; a deep type's is built from the top.
+		return b.declare(id, "")
+	}
+	b.onPath[id] = true
+	e := b.inline(ti, depth)
+	delete(b.onPath, id)
+	if name, ok := b.declName[id]; ok {
+		// A reference inside the expansion closed a cycle back to id.
+		b.target[id] = e
+		return name
+	}
+	if len(e) > maxInlineTypeExpr {
+		b.target[id] = e
+		return b.declare(id, "")
+	}
+	b.expr[id] = e
+	return e
 }
 
-// schemaFieldTypeExpr returns the type expression and optional opaque-kind
-// annotation for a struct field whose type ID is typeID.
-// The annotation is non-empty only for opaque kinds (GobEncoder, BinaryMarshaler,
-// TextMarshaler) and names the encoding interface.
-func schemaFieldTypeExpr(typeID int, byID map[int]TypeInfo) (expr, annotation string) {
-	if name, ok := builtinTypeName(typeID); ok {
-		return name, ""
+// inline returns the inline expression of an anonymous composite or struct
+// literal.
+func (b *schemaBuilder) inline(ti TypeInfo, depth int) string {
+	if ti.Kind != KindStruct {
+		return b.composite(ti, depth)
 	}
-	ti, ok := byID[typeID]
-	if !ok {
-		return "?", ""
+	if len(ti.Fields) == 0 {
+		return "struct {}"
 	}
-	name := ti.Name
-	if name == "" {
-		name = "?"
+	parts := make([]string, len(ti.Fields))
+	for i, f := range ti.Fields {
+		parts[i] = f.Name + " " + b.ref(f.TypeID, "", depth+1)
 	}
+	return "struct { " + strings.Join(parts, "; ") + " }"
+}
+
+// composite returns the expression a map, slice or array type stands for.
+func (b *schemaBuilder) composite(ti TypeInfo, depth int) string {
 	switch ti.Kind {
-	case KindGobEncoder:
-		return name, "GobEncoder"
-	case KindBinaryMarshaler:
-		return name, "BinaryMarshaler"
-	case KindTextMarshaler:
-		return name, "TextMarshaler"
-	default:
-		return schemaTypeExpr(&TypeRef{ID: typeID, Name: ti.Name}, byID), ""
+	case KindMap:
+		return "map[" + b.typeRef(ti.Key, depth+1) + "]" + b.typeRef(ti.Elem, depth+1)
+	case KindSlice:
+		return "[]" + b.typeRef(ti.Elem, depth+1)
+	case KindArray:
+		return "[" + strconv.Itoa(ti.Len) + "]" + b.typeRef(ti.Elem, depth+1)
 	}
+	return "?"
+}
+
+// typeRef is ref for a TypeRef, which may be nil and carries a name to fall
+// back on when its type is not in the table.
+func (b *schemaBuilder) typeRef(r *TypeRef, depth int) string {
+	if r == nil {
+		return "?"
+	}
+	return b.ref(r.ID, r.Name, depth)
+}
+
+// declare gives the type id a synthetic declaration and returns its name:
+// the unqualified hint when that is free, then the qualified hint, then
+// "typeN".
+func (b *schemaBuilder) declare(id int, hint string) string {
+	var candidates []string
+	if hint = strings.TrimLeft(hint, "*"); hint != "" {
+		short, _ := unqualifiedTypeName(hint)
+		candidates = append(candidates, short, hint)
+	}
+	candidates = append(candidates, "type"+strconv.Itoa(id))
+	name := ""
+	for _, c := range candidates {
+		if _, taken := b.taken[c]; !taken {
+			name = c
+			break
+		}
+	}
+	for n := 2; name == ""; n++ {
+		c := "type" + strconv.Itoa(id) + "_" + strconv.Itoa(n)
+		if _, taken := b.taken[c]; !taken {
+			name = c
+		}
+	}
+	b.declName[id] = name
+	b.taken[name] = id
+	b.queue = append(b.queue, id)
+	return name
+}
+
+// isInlineType reports whether references to ti are written inline rather
+// than by a declared name: anonymous maps, slices and arrays, and anonymous
+// struct literals. hint is the name ti has in its parent's reflect name.
+func isInlineType(ti TypeInfo, hint string) bool {
+	switch ti.Kind {
+	case KindMap, KindSlice, KindArray:
+		return true
+	case KindStruct:
+		return isStructLiteral(ti.Name) || ti.Name == "" && isStructLiteral(hint)
+	}
+	return false
+}
+
+// isStructLiteral reports whether name is a reflect-style anonymous struct
+// type such as "struct { X int }".
+func isStructLiteral(name string) bool {
+	return strings.HasPrefix(name, "struct {") || strings.HasPrefix(name, "struct{")
 }
 
 // isMechanicalTypeName reports whether name is an anonymous composite type

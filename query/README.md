@@ -421,7 +421,7 @@ t, err := query.SchemaAt(schema, "Order", p)
 // t == "float"
 ```
 
-It works on schemas read from real streams, where gob names composite types the way `reflect` prints them (`[]main.LineItem`, `map[string]*main.Node`) but declares structs under their bare name (`LineItem`): pointers are dropped, since gob flattens them, and a package-qualified name falls back to the bare one.
+It works on schemas read from real streams. `gobspect.FormatSchema` writes composite field types in terms of the names it declares (`[]LineItem`, `map[string]Node`), so results come back in that form. A `rootTypeExpr` may also be written the way gob names composite types on the wire, as `reflect` prints them (`[]main.LineItem`, `map[string]*main.Node`): pointers are dropped, since gob flattens them, and a package-qualified name falls back to the bare one.
 
 The result follows the runtime:
 

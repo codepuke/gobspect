@@ -238,10 +238,35 @@ func stripANSI(s string) string {
 	return b.String()
 }
 
+// TestFormatSchema_SelfReferentialAnonymousMap covers an anonymous map type
+// whose key and element are itself. Rendering used to recurse into both
+// without memoization, so the depth cap of 100 still allowed 2^100 calls.
+func TestFormatSchema_SelfReferentialAnonymousMap(t *testing.T) {
+	s := New().Stream(bytes.NewReader(schemaSelfMapStream()))
+	_, _ = s.Collect()
+	var out string
+	requireWithin(t, renderBudget, func() { out = FormatSchema(s.Types()).String() })
+	assert.Equal(t, "type S struct {\n  F  type64\n}\n\ntype type64 map[type64]type64", out)
+}
+
+// TestFormatSchema_SharedAnonymousTypesStayLinear covers a chain of distinct
+// anonymous maps that each use the next as both key and element. With no
+// cycle to break, the inline expression doubled in length per level.
+func TestFormatSchema_SharedAnonymousTypesStayLinear(t *testing.T) {
+	s := New().Stream(bytes.NewReader(schemaDAGStream(hostileDepth)))
+	_, err := s.Collect()
+	require.NoError(t, err)
+	var out string
+	requireWithin(t, renderBudget, func() { out = FormatSchema(s.Types()).String() })
+	assert.Less(t, len(out), 64*hostileDepth*hostileDepth, "schema output must stay small")
+	assert.Contains(t, out, "type S struct")
+}
+
 // TestFormat_CraftedNamesCannotInject decodes a stream whose struct type is
 // named "T\x1b[2J" (clear screen) and whose field is named
 // "A\x1b]0;pwn\x07\nB" (set the terminal title, then start a forged line).
-// Format may not emit the raw ESC or BEL, or an extra line.
+// Neither Format nor the schema may emit the raw ESC or BEL, or an extra
+// line.
 func TestFormat_CraftedNamesCannotInject(t *testing.T) {
 	s := New().Stream(bytes.NewReader(escapeNamesStream()))
 	vals, err := s.Collect()
@@ -253,4 +278,6 @@ func TestFormat_CraftedNamesCannotInject(t *testing.T) {
 		assert.Equal(t, `"T\x1b[2J"{`+"\n"+`  "A\x1b]0;pwn\a\nB": 5`+"\n}", out)
 	}
 
+	schema := FormatSchema(s.Types()).String()
+	assert.Equal(t, `type "T\x1b[2J" struct {`+"\n"+`  "A\x1b]0;pwn\a\nB"  int`+"\n}", schema)
 }

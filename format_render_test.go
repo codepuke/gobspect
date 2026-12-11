@@ -249,6 +249,33 @@ func TestFormat_EscapesWireNames(t *testing.T) {
 	}
 }
 
+// TestFormatSchema_EscapesWireNames checks the Go-style schema rendering:
+// names are escaped when written, and the Schema data keeps them raw.
+func TestFormatSchema_EscapesWireNames(t *testing.T) {
+	t.Parallel()
+	types := []gobspect.TypeInfo{
+		{ID: 64, Name: "T\x1b[2J", Kind: gobspect.KindStruct, Fields: []gobspect.FieldInfo{
+			{Name: "A\x1b]0;pwn\x07\nB", TypeID: 2},
+			{Name: "E", TypeID: 65},
+		}},
+		{ID: 65, Name: "Enc\n", Kind: gobspect.KindGobEncoder},
+	}
+	schema := gobspect.FormatSchema(types)
+	got := schema.String()
+	assert.Equal(t,
+		"type \"Enc\\n\" // GobEncoder\n\n"+
+			"type \"T\\x1b[2J\" struct {\n"+
+			"  \"A\\x1b]0;pwn\\a\\nB\"  int\n"+
+			"  E"+strings.Repeat(" ", 19)+"\"Enc\\n\"  // GobEncoder\n"+
+			"}",
+		got)
+	assert.NotContains(t, got, "\x1b")
+
+	decl, ok := schema.TypeByName("T\x1b[2J")
+	require.True(t, ok, "Schema keeps raw names")
+	assert.Equal(t, "A\x1b]0;pwn\x07\nB", decl.Fields[0].Name)
+}
+
 // TestFormat_RedactTypesNames checks that WithRedactTypes bridges the bare
 // name gob gives a directly encoded value and the qualified name of an
 // interface value.

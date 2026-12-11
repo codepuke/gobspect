@@ -298,7 +298,9 @@ func panicMessage(f func()) (msg string) {
 }
 
 // #8: SchemaAt resolves paths through slices and maps of structs on real
-// streams, where composite types carry reflect names ("[]main.LineItem").
+// streams, where composite types carry reflect names ("[]main.LineItem") on
+// the wire. FormatSchema writes them in terms of declared names
+// ("[]LineItem"), and the results use those.
 func TestSweepSchemaAtRealStream(t *testing.T) {
 	t.Parallel()
 
@@ -359,7 +361,7 @@ func TestSweepSchemaAtRealStream(t *testing.T) {
 		{orders, "SweepOrder", "Meta[Price>1]", "interface{}"},
 		{orders, "SweepOrder", "Count.*", "string"},
 		{nodes, "SweepNode", "Kids.0.Name", "string"},
-		{nodes, "SweepNode", "Kids.*.Kids.*.Kids", "[]*query_test.SweepNode"},
+		{nodes, "SweepNode", "Kids.*.Kids.*.Kids", "[]SweepNode"},
 		{nodes, "SweepNode", "..Kids..Name", "string"},
 	}
 	for _, tt := range tests {
