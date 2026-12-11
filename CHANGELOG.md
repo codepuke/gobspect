@@ -8,8 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Documentation and gq usability. The library is unchanged. The gq changes
 are additive: each command line that now behaves differently was a usage
-error before, or, without `-f`, waited on a terminal or read an empty
-`/dev/null`.
+error before, or, without `-f`, waited on a terminal.
 
 ### Changed
 
@@ -28,7 +27,8 @@ error before, or, without `-f`, waited on a terminal or read an empty
   exit 2. `gq -h` prints the full flag list on stdout, as before, and now
   says that flags may follow the query.
 - **No input is an error instead of a hang.** Without `-f`, a stdin that is
-  a terminal (any character device, `/dev/null` included) prints
+  a terminal (a character device other than `/dev/null`, which still reads
+  as an empty stream) prints
   `gq: no input: pass -f FILE or pipe a gob stream` and exits 2, instead
   of waiting for a stream nobody will type.
 

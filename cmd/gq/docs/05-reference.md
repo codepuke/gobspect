@@ -23,7 +23,7 @@ gq -f demo_data.gob .ID -format json
 
 `--` ends the flags: every argument after it is positional, so `gq -f demo_data.gob -- -Name` queries a field named `-Name`. A flag that takes a value takes the next argument whatever it looks like, so `-index -1` works anywhere.
 
-Without `-f`, `gq` reads stdin. A stdin that is a terminal, or any other character device such as `/dev/null`, is a usage error rather than a wait for input nobody will type: `gq: no input: pass -f FILE or pipe a gob stream`, exit 2.
+Without `-f`, `gq` reads stdin. A stdin that is a terminal, or any other character device except `/dev/null` (which reads as an empty stream), is a usage error rather than a wait for input nobody will type: `gq: no input: pass -f FILE or pipe a gob stream`, exit 2.
 
 Query expressions use dot-separated field names in the spirit of jq. A leading `.` is accepted and stripped (`.Field` and `Field` are equivalent), and an empty expression — or none at all — matches the entire value. The full syntax is on the [Query language](01-query-language.md) page. Quote expressions containing `*`, `[`, `!`, or `|` so the shell passes them through untouched.
 

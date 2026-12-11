@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -192,17 +193,15 @@ func TestRun_ExtraArgumentNamesAFile(t *testing.T) {
 }
 
 // TestRun_NoInputOnTerminal verifies that gq refuses to wait on a stdin
-// that is a character device, such as a terminal, when no -f is given.
+// that is a terminal when no -f is given. It replaces waitsForTyping, so it
+// must not run in parallel.
 func TestRun_NoInputOnTerminal(t *testing.T) {
-	t.Parallel()
-	devNull, err := os.Open(os.DevNull)
+	tty, err := os.Open(os.DevNull)
 	require.NoError(t, err)
-	t.Cleanup(func() { devNull.Close() })
-	fi, err := devNull.Stat()
-	require.NoError(t, err)
-	if fi.Mode()&os.ModeCharDevice == 0 {
-		t.Skipf("%s is not a character device here", os.DevNull)
-	}
+	t.Cleanup(func() { tty.Close() })
+	saved := waitsForTyping
+	waitsForTyping = func(r io.Reader) bool { return r == tty }
+	t.Cleanup(func() { waitsForTyping = saved })
 	path := writeTempGob(t, testPerson{Name: "Alice"})
 
 	tests := []struct {
@@ -216,7 +215,7 @@ func TestRun_NoInputOnTerminal(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			exitCode := run(tt.args, devNull, &stdout, &stderr)
+			exitCode := run(tt.args, tty, &stdout, &stderr)
 
 			assert.Equal(t, exitUsage, exitCode)
 			assert.Equal(t, "gq: no input: pass -f FILE or pipe a gob stream\n", stderr.String())
@@ -226,9 +225,51 @@ func TestRun_NoInputOnTerminal(t *testing.T) {
 
 	t.Run("a file with -f", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		exitCode := run([]string{"-r", "-f", path, ".Name"}, devNull, &stdout, &stderr)
+		exitCode := run([]string{"-r", "-f", path, ".Name"}, tty, &stdout, &stderr)
 
 		assert.Equal(t, exitOK, exitCode, "stderr: %s", stderr.String())
 		assert.Equal(t, "Alice\n", stdout.String())
 	})
+}
+
+// TestWaitsForTyping verifies that only a character device other than the
+// null device counts as waiting for typed input.
+func TestWaitsForTyping(t *testing.T) {
+	t.Parallel()
+	devNull, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	t.Cleanup(func() { devNull.Close() })
+	regular, err := os.Open(writeTempGob(t, testPerson{Name: "Alice"}))
+	require.NoError(t, err)
+	t.Cleanup(func() { regular.Close() })
+
+	tests := []struct {
+		name string
+		r    io.Reader
+	}{
+		{name: "null device", r: devNull},
+		{name: "regular file", r: regular},
+		{name: "not a file", r: strings.NewReader("")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.False(t, waitsForTyping(tt.r))
+		})
+	}
+}
+
+// TestRun_NullDeviceIsEmpty verifies that a stdin redirected from the null
+// device reads as an empty stream, not as a terminal.
+func TestRun_NullDeviceIsEmpty(t *testing.T) {
+	t.Parallel()
+	devNull, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	t.Cleanup(func() { devNull.Close() })
+
+	var stdout, stderr bytes.Buffer
+	exitCode := run(nil, devNull, &stdout, &stderr)
+
+	assert.Equal(t, exitOK, exitCode, "stderr: %s", stderr.String())
+	assert.Empty(t, stdout.String())
+	assert.Empty(t, stderr.String())
 }

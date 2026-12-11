@@ -50,7 +50,7 @@ func execute(c *config, stdin io.Reader, out *bufio.Writer, color bool) error {
 func (c *config) open(path string, stdin io.Reader) (io.Reader, func(), error) {
 	opts := zipOptions(c.readLimit)
 	if path == "" {
-		if isCharDevice(stdin) {
+		if waitsForTyping(stdin) {
 			return nil, nil, usageErrorf("no input: pass -f FILE or pipe a gob stream")
 		}
 		r, err := decompress.Reader(stdin, opts...)
@@ -71,15 +71,21 @@ func (c *config) open(path string, stdin io.Reader) (io.Reader, func(), error) {
 	return r, func() { r.Close(); f.Close() }, nil
 }
 
-// isCharDevice reports whether r is a file that is a character device, such
-// as a terminal. /dev/null is one too, and is no more a gob stream.
-func isCharDevice(r io.Reader) bool {
+// waitsForTyping reports whether reading r would wait for someone to type
+// a stream: whether r is a character device, such as a terminal, other than
+// the null device, which reads as an empty stream. It is a variable so that
+// tests can stand in for a terminal.
+var waitsForTyping = func(r io.Reader) bool {
 	f, ok := r.(*os.File)
 	if !ok {
 		return false
 	}
 	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	null, err := os.Stat(os.DevNull)
+	return err != nil || !os.SameFile(fi, null)
 }
 
 // zipSlack is the headroom -read-limit grants a buffered zip archive over
