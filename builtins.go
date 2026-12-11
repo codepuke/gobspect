@@ -276,6 +276,9 @@ type timeBlob struct {
 // The seconds byte is signed: LMT offsets before standard time are often
 // negative. (go1.26's time.Time.UnmarshalBinary reads it unsigned, which is
 // why this parses the bytes itself.)
+//
+// Any int16 of minutes but -1 is an offset the encoder writes, so a zone
+// may be up to about 546 hours from UTC; only a guess insists on less.
 func parseTime(raw []byte) (timeBlob, error) {
 	if len(raw) == 0 {
 		return timeBlob{}, errors.New("empty blob")
@@ -307,23 +310,23 @@ func parseTime(raw []byte) (timeBlob, error) {
 		t.offset = int(offMin) * 60
 	default:
 		// The encoder splits the offset by truncating division, so both
-		// parts share its sign, and it cannot encode a -1 minute part.
+		// parts share its sign and the seconds part is under a minute, and
+		// it cannot encode a -1 minute part.
 		offSec := int8(raw[15])
-		if offMin == -1 || offSec == 0 || (offMin > 0 && offSec < 0) || (offMin < 0 && offSec > 0) {
+		if offMin == -1 || offSec == 0 || offSec <= -60 || offSec >= 60 ||
+			(offMin > 0 && offSec < 0) || (offMin < 0 && offSec > 0) {
 			return timeBlob{}, fmt.Errorf("inconsistent zone offset %d min %d s", offMin, offSec)
 		}
 		t.offset = int(offMin)*60 + int(offSec)
 	}
-	if t.offset <= -86400 || t.offset >= 86400 {
-		return timeBlob{}, fmt.Errorf("zone offset %ds out of range", t.offset)
-	}
 	return t, nil
 }
 
-// plausibleTime limits guesses to years 1 through 9999.
+// plausibleTime limits guesses to years 1 through 9999 and zone offsets
+// under a day.
 func plausibleTime(raw []byte) bool {
 	t, err := parseTime(raw)
-	return err == nil && t.sec >= 0 && t.sec < year10000
+	return err == nil && t.sec >= 0 && t.sec < year10000 && t.offset > -86400 && t.offset < 86400
 }
 
 // renderTime renders a time.Time blob with layout, time.RFC3339Nano if

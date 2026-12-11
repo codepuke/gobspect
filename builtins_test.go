@@ -74,6 +74,13 @@ func TestRenderTime(t *testing.T) {
 		{"year 0", time.Date(0, 3, 1, 0, 0, 0, 0, time.UTC)},
 		{"negative year", time.Date(-1, 12, 31, 23, 59, 59, 0, time.UTC)},
 		{"far future", time.Date(99999, 1, 1, 0, 0, 0, 0, zone("", 14*3600))},
+		// MarshalBinary takes any offset whose minutes fit an int16.
+		{"offset of a day", time.Date(2024, 6, 15, 12, 0, 0, 0, zone("", 86400))},
+		{"offset of minus a day", time.Date(2024, 6, 15, 12, 0, 0, 0, zone("", -86400))},
+		{"largest offset", time.Date(2024, 6, 15, 12, 0, 0, 0, zone("", math.MaxInt16*60+59))},
+		{"smallest offset", time.Date(2024, 6, 15, 12, 0, 0, 0, zone("", math.MinInt16*60-59))},
+		{"largest whole-minute offset", time.Date(2024, 6, 15, 12, 0, 0, 0, zone("", math.MaxInt16*60))},
+		{"smallest whole-minute offset", time.Date(2024, 6, 15, 12, 0, 0, 0, zone("", math.MinInt16*60))},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -120,8 +127,9 @@ func TestParseTime_Rejects(t *testing.T) {
 		{"version 2 with no sub-minute part", timeBlobOf(2, 0, 0, 60, 0), "inconsistent"},
 		{"version 2 with the UTC sentinel", timeBlobOf(2, 0, 0, -1, -5), "inconsistent"},
 		{"version 2 with mixed signs", timeBlobOf(2, 0, 0, 60, -5), "inconsistent"},
-		{"offset of a day", timeBlobOf(1, 0, 0, 24*60, 0), "out of range"},
-		{"offset beyond a day", timeBlobOf(1, 0, 0, math.MinInt16, 0), "out of range"},
+		{"version 2 with a minute of seconds", timeBlobOf(2, 0, 0, 60, 60), "inconsistent"},
+		{"version 2 with minus a minute of seconds", timeBlobOf(2, 0, 0, -60, -60), "inconsistent"},
+		{"version 2 with a seconds byte out of range", timeBlobOf(2, 0, 0, 0, math.MinInt8), "inconsistent"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -139,6 +147,10 @@ func TestPlausibleTime(t *testing.T) {
 	assert.False(t, plausibleTime(mustMarshalTime(t, time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC))))
 	assert.False(t, plausibleTime(mustMarshalTime(t, time.Date(0, 12, 31, 0, 0, 0, 0, time.UTC))))
 	assert.False(t, plausibleTime([]byte{1, 2, 3}))
+	// Offsets of a day or more are valid, but no zone has one.
+	assert.True(t, plausibleTime(mustMarshalTime(t, time.Date(2024, 1, 1, 0, 0, 0, 0, time.FixedZone("", 86399)))))
+	assert.False(t, plausibleTime(mustMarshalTime(t, time.Date(2024, 1, 1, 0, 0, 0, 0, time.FixedZone("", 86400)))))
+	assert.False(t, plausibleTime(mustMarshalTime(t, time.Date(2024, 1, 1, 0, 0, 0, 0, time.FixedZone("", -86400)))))
 }
 
 // — math/big.Int —————————————————————————————————————————————————————————————

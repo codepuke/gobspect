@@ -51,7 +51,7 @@ A built-in is only tried for the encoding its type uses: a UUID decoder never se
 
 Content sniffing exists because pointers, which are common, arrive unnamed. The formats are close to disjoint:
 
-- `time.Time`: exactly 15 bytes (version 1) or 16 (version 2), consistent zone fields, nanoseconds below 10⁹, and, for a guess, a year from 1 to 9999.
+- `time.Time`: exactly 15 bytes (version 1) or 16 (version 2), consistent zone fields, nanoseconds below 10⁹, and, for a guess, a year from 1 to 9999 and a zone offset under 24 hours.
 - `decimal.Decimal`: a 4-byte exponent and a canonical `big.Int`; for a guess, the exponent's first byte must be `0x00` or `0xFF`.
 - `big.Float`: version byte `1`, valid flags, and a normalized mantissa of whole 64-bit words no longer than the precision needs.
 - `big.Int` and `big.Rat`: canonical encodings only (no leading zero bytes, no negative zero, a `big.Rat` in lowest terms with a positive denominator).
@@ -110,7 +110,9 @@ Pass `WithoutBuiltins()` to `New` to turn all of them off.
 | 1 | 8 | Seconds since January 1, year 1, 00:00:00 UTC (not the Unix epoch), big-endian int64 |
 | 9 | 4 | Nanoseconds, big-endian int32, 0 to 999,999,999 |
 | 13 | 2 | Zone offset in minutes east of UTC, big-endian int16. `-1` means UTC, not a −1-minute offset. |
-| 15 | 1 | Version 2 only: the seconds part of the offset, signed, with the same sign as the minutes |
+| 15 | 1 | Version 2 only: the seconds part of the offset, signed, with the same sign as the minutes, from −59 to 59 |
+
+The encoder accepts any offset whose minutes fit an int16, so a `time.FixedZone` may be up to about 546 hours from UTC, and the decoder accepts the same. Only a guess insists on an offset under 24 hours.
 
 The blob carries the offset but not the zone's name, so the decoder renders the instant in an unnamed fixed zone with that offset (or UTC), never in the machine's local zone. It does this through `time.Unix(...).In(zone).Format(layout)`, so the output matches what `Format` gives for the original value, including negative years, offsets with a seconds part (such as Local Mean Time, `-04:56:02`), and instants near the int64 limits. Layouts that print a zone abbreviation (`MST`) print the offset instead.
 

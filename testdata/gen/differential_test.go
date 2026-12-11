@@ -96,25 +96,47 @@ func TestDifferential_Time(t *testing.T) {
 		time.Date(1960, 1, 1, 0, 0, 0, 0, zones[4]), // Monrovia, -0:44:30
 		time.Unix(math.MaxInt64/2, 999999999).UTC(),
 		time.Unix(math.MinInt64/2, 0).In(time.FixedZone("", -30)),
+		// MarshalBinary takes any offset whose minutes fit an int16.
+		time.Unix(0, 0).In(time.FixedZone("", 86400)),
+		time.Unix(0, 0).In(time.FixedZone("", -86400)),
+		time.Unix(0, 0).In(time.FixedZone("", maxOffset)),
+		time.Unix(0, 0).In(time.FixedZone("", minOffset)),
+		time.Unix(math.MaxInt64/2, 0).In(time.FixedZone("", maxOffset)),
 	}
 	const span = 315537897600 // seconds from year 1 to year 10000
 	for range 2000 {
 		tm := time.Unix(rng.Int64N(span)-62135596800, rng.Int64N(1e9))
-		switch rng.IntN(3) {
+		switch rng.IntN(4) {
 		case 0:
 			tm = tm.UTC()
 		case 1:
-			off := rng.IntN(2*86400-1) - 86399
-			if off/60 == -1 {
-				off = -off // MarshalBinary cannot encode offsets in [-119s, -60s]
-			}
-			tm = tm.In(time.FixedZone("", off))
+			tm = tm.In(time.FixedZone("", randOffset(rng, -86399, 86399)))
 		case 2:
 			tm = tm.In(zones[rng.IntN(len(zones))])
+		case 3:
+			tm = tm.In(time.FixedZone("", randOffset(rng, minOffset, maxOffset)))
 		}
 		values = append(values, tm)
 	}
 	checkRendering(t, "time.Time", values, func(tm time.Time) string { return tm.Format(time.RFC3339Nano) })
+}
+
+// The zone offsets, in seconds, that time.Time.MarshalBinary can encode:
+// whole minutes that fit an int16, and a seconds part.
+const (
+	maxOffset = math.MaxInt16*60 + 59
+	minOffset = math.MinInt16*60 - 59
+)
+
+// randOffset returns a random zone offset in [lo, hi] that MarshalBinary can
+// encode: it rejects offsets in [-119s, -60s], whose minutes part would be
+// the -1 that means UTC.
+func randOffset(rng *rand.Rand, lo, hi int) int {
+	off := lo + rng.IntN(hi-lo+1)
+	if off/60 == -1 {
+		off = -off
+	}
+	return off
 }
 
 func TestDifferential_BigInt(t *testing.T) {
