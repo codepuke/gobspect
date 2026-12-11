@@ -243,6 +243,72 @@ func TestPrinterWriteErrors(t *testing.T) {
 	}
 }
 
+// TestPrinterFormulaGuard pins the opt-in CSV-injection neutralizer.
+func TestPrinterFormulaGuard(t *testing.T) {
+	tests := []struct {
+		name string
+		cell string
+		want string
+	}{
+		{name: "equals", cell: "=HYPERLINK(\"http://x\")", want: "'=HYPERLINK(\"http://x\")"},
+		{name: "plus formula", cell: "+1+cmd|' /C calc'!A0", want: "'+1+cmd|' /C calc'!A0"},
+		{name: "minus formula", cell: "-2+3", want: "'-2+3"},
+		{name: "at", cell: "@SUM(A1)", want: "'@SUM(A1)"},
+		{name: "leading tab", cell: "\t=1", want: "'\t=1"},
+		{name: "leading carriage return", cell: "\r=1", want: "'\r=1"},
+		{name: "lone minus", cell: "-", want: "'-"},
+		{name: "negative infinity is not a plain number", cell: "-Inf", want: "'-Inf"},
+		{name: "negative int untouched", cell: "-5", want: "-5"},
+		{name: "signed float untouched", cell: "+1.5e3", want: "+1.5e3"},
+		{name: "negative fraction untouched", cell: "-.25", want: "-.25"},
+		{name: "plain text untouched", cell: "hello", want: "hello"},
+		{name: "inner equals untouched", cell: "a=b", want: "a=b"},
+		{name: "empty untouched", cell: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			p := tabular.NewPrinter(&buf, tabular.WithFormulaGuard(true), tabular.WithNoHeaders(true))
+			require.NoError(t, p.WriteValue(gobspect.StringValue{V: tt.cell}))
+			require.NoError(t, p.Flush())
+
+			rows, err := csv.NewReader(strings.NewReader(buf.String())).ReadAll()
+			require.NoError(t, err)
+			if tt.want == "" {
+				assert.Empty(t, rows)
+				return
+			}
+			require.Len(t, rows, 1)
+			assert.Equal(t, []string{tt.want}, rows[0])
+		})
+	}
+}
+
+// TestPrinterFormulaGuardHeadersAndDefault verifies headers are guarded too
+// (field names come from the untrusted stream), the header slice is not
+// mutated between rows, and the guard is off by default.
+func TestPrinterFormulaGuardHeadersAndDefault(t *testing.T) {
+	row := func(name string) gobspect.StructValue {
+		return gobspect.StructValue{GobTypeID: 65, Fields: []gobspect.Field{
+			{Name: "=evil", Value: gobspect.StringValue{V: name}},
+		}}
+	}
+
+	var guarded bytes.Buffer
+	p := tabular.NewPrinter(&guarded, tabular.WithFormat(tabular.TSV), tabular.WithFormulaGuard(true),
+		tabular.WithHeterogeneousMode(tabular.HeterogeneousUnion))
+	require.NoError(t, p.WriteValue(row("@a")))
+	require.NoError(t, p.WriteValue(row("b")))
+	require.NoError(t, p.Flush())
+	assert.Equal(t, "'=evil\n'@a\nb\n", guarded.String())
+
+	var plain bytes.Buffer
+	p = tabular.NewPrinter(&plain, tabular.WithFormat(tabular.TSV))
+	require.NoError(t, p.WriteValue(row("@a")))
+	require.NoError(t, p.Flush())
+	assert.Equal(t, "=evil\n@a\n", plain.String())
+}
+
 func TestPrinterNoHeaders(t *testing.T) {
 	var buf bytes.Buffer
 	p := tabular.NewPrinter(&buf, tabular.WithDelimiter(','), tabular.WithNoHeaders(true), tabular.WithBytesFormat(gobspect.BytesHex), tabular.WithMaxBytes(64))

@@ -51,6 +51,7 @@ Defaults: CSV with a comma delimiter, headers enabled, `HeterogeneousFirstWins`,
 | `WithBytesFormat(f gobspect.BytesFormat)` | `gobspect.BytesHex` | Rendering format for `BytesValue` cells. |
 | `WithMaxBytes(n int)` | `0` (no limit) | Truncate byte slices to at most n bytes before encoding. |
 | `WithStream(s *gobspect.Stream)` | `nil` | Enables canonical column ordering via `stream.TypeByID`. |
+| `WithFormulaGuard(b bool)` | `false` | Neutralize cells a spreadsheet would run as formulas (see [Formula guard](#formula-guard)). |
 
 ### Dialects
 
@@ -68,6 +69,19 @@ Defaults: CSV with a comma delimiter, headers enabled, `HeterogeneousFirstWins`,
 Every TSV record is therefore exactly one line, and every tab is a column separator, so `cut -f`, `awk -F'\t'` and PostgreSQL's `COPY ... FROM` read it directly. A quote is just a quote: `say "hi"` is written as-is.
 
 `CSV` with `WithDelimiter('\t')` is a different dialect: tab-separated, but CSV-quoted. Choose it only for a consumer that expects CSV quoting with tabs.
+
+### Formula guard
+
+Spreadsheets treat a cell that starts with `=`, `+`, `-` or `@` as a formula, and some also act on a leading tab or carriage return. A crafted gob stream can therefore smuggle `=HYPERLINK(...)` or a DDE payload into an exported sheet ("CSV injection"). `WithFormulaGuard(true)` prefixes such cells with a single quote, which spreadsheets display as text:
+
+| Cell | Written as |
+|------|------------|
+| `=HYPERLINK("http://x")` | `'=HYPERLINK("http://x")` |
+| `@SUM(A1)` | `'@SUM(A1)` |
+| `-2+3` | `'-2+3` |
+| `-5`, `+1.5e3` | unchanged: plain numbers are not formulas |
+
+Header cells are guarded as well, because field names come from the stream. The guard applies to both dialects. It is off by default because it changes the data: turn it on when a person may open the output in a spreadsheet, and leave it off when a program needs the exact cell text.
 
 ### WithStream
 

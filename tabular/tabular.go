@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/codepuke/gobspect"
@@ -96,6 +97,21 @@ func WithDelimiter(r rune) Option {
 	return func(p *Printer) { p.delimiter = r }
 }
 
+// WithFormulaGuard, when b is true, neutralizes cells that a spreadsheet
+// would evaluate as a formula ("CSV injection"): a cell starting with '=',
+// '+', '-', '@', a tab or a carriage return gets a leading single quote, so
+// =HYPERLINK(...) is written as '=HYPERLINK(...). Header cells are guarded
+// too, since field names come from the untrusted stream. Cells that are
+// plain decimal numbers, such as -5 or +1.5e3, are left alone: spreadsheets
+// read them as numbers, not formulas.
+//
+// The guard is off by default because it alters data: enable it when the
+// output may be opened in a spreadsheet, and leave it off when the output
+// feeds a program that needs the exact cell text.
+func WithFormulaGuard(b bool) Option {
+	return func(p *Printer) { p.formulaGuard = b }
+}
+
 // WithNoHeaders suppresses the header row when b is true.
 func WithNoHeaders(b bool) Option {
 	return func(p *Printer) { p.noHeaders = b }
@@ -139,13 +155,14 @@ func WithStream(s *gobspect.Stream) Option {
 // writes them on [Printer.Flush], because the full column set is not known
 // until the last row; the other modes stream row-by-row.
 type Printer struct {
-	w          rowWriter
-	format     Format
-	delimiter  rune
-	stream     *gobspect.Stream
-	noHeaders  bool
-	headerDone bool
-	headers    []string
+	w            rowWriter
+	format       Format
+	delimiter    rune
+	formulaGuard bool
+	stream       *gobspect.Stream
+	noHeaders    bool
+	headerDone   bool
+	headers      []string
 
 	heteroMode   HeterogeneousMode
 	lockedTypeID int
@@ -182,6 +199,39 @@ func NewPrinter(out io.Writer, opts ...Option) *Printer {
 		p.w = cw
 	}
 	return p
+}
+
+// writeRow writes one record, applying the formula guard when enabled. The
+// guard rewrites a copy, never the caller's slice: p.headers is reused.
+func (p *Printer) writeRow(cells []string) error {
+	if p.formulaGuard {
+		guarded := make([]string, len(cells))
+		for i, c := range cells {
+			guarded[i] = guardFormula(c)
+		}
+		cells = guarded
+	}
+	return p.w.Write(cells)
+}
+
+// guardFormula prefixes a single quote to a cell a spreadsheet would
+// evaluate as a formula; see [WithFormulaGuard].
+func guardFormula(cell string) string {
+	if cell == "" || !strings.ContainsRune("=+-@\t\r", rune(cell[0])) || isPlainNumber(cell) {
+		return cell
+	}
+	return "'" + cell
+}
+
+// isPlainNumber reports whether s is a signed decimal number such as -5,
+// +0.25 or -1.5e+06: digits, at most one point and an optional exponent,
+// nothing else. Spreadsheets read these as numbers rather than formulas.
+func isPlainNumber(s string) bool {
+	if strings.Trim(s, "0123456789+-.eE") != "" {
+		return false // letters (Inf, NaN, hex), spaces, operators
+	}
+	_, err := strconv.ParseFloat(s, 64)
+	return err == nil
 }
 
 // rowWriter is the record-level writer behind a Printer; *csv.Writer
@@ -263,12 +313,12 @@ func (p *Printer) writeStructRow(sv gobspect.StructValue) error {
 			p.projMode = true
 			p.headers = fieldNames(sv.Fields)
 			if !p.noHeaders {
-				if err := p.w.Write(p.headers); err != nil {
+				if err := p.writeRow(p.headers); err != nil {
 					return err
 				}
 			}
 		}
-		return p.w.Write(p.cellStrings(sv.Fields))
+		return p.writeRow(p.cellStrings(sv.Fields))
 	}
 
 	if p.heteroMode == HeterogeneousUnion {
@@ -289,11 +339,11 @@ func (p *Printer) writeStructRow(sv gobspect.StructValue) error {
 
 		p.headers = p.canonicalHeaders(sv)
 		if !p.noHeaders {
-			if err := p.w.Write(p.headers); err != nil {
+			if err := p.writeRow(p.headers); err != nil {
 				return err
 			}
 		}
-		return p.w.Write(p.sparseRow(sv))
+		return p.writeRow(p.sparseRow(sv))
 	}
 
 	if p.hasLock && (p.lockedScalar || (sv.GobTypeID != 0 && sv.GobTypeID != p.lockedTypeID)) {
@@ -308,7 +358,7 @@ func (p *Printer) writeStructRow(sv gobspect.StructValue) error {
 
 		case HeterogeneousPartition:
 			// An empty record is a bare newline in both dialects.
-			if err := p.w.Write(nil); err != nil {
+			if err := p.writeRow(nil); err != nil {
 				return err
 			}
 			p.lockedTypeID = sv.GobTypeID
@@ -316,15 +366,15 @@ func (p *Printer) writeStructRow(sv gobspect.StructValue) error {
 			p.lockedScalar = false
 			p.headers = p.canonicalHeaders(sv)
 			if !p.noHeaders {
-				if err := p.w.Write(p.headers); err != nil {
+				if err := p.writeRow(p.headers); err != nil {
 					return err
 				}
 			}
-			return p.w.Write(p.sparseRow(sv))
+			return p.writeRow(p.sparseRow(sv))
 		}
 	}
 
-	return p.w.Write(p.sparseRow(sv))
+	return p.writeRow(p.sparseRow(sv))
 }
 
 // addColumns extends p.headers with any names not already present, in first-
@@ -405,11 +455,11 @@ func (p *Printer) writeScalarRow(v gobspect.Value) error {
 		p.lockedName = "(scalar)"
 		p.headers = []string{"value"}
 		if !p.noHeaders {
-			if err := p.w.Write(p.headers); err != nil {
+			if err := p.writeRow(p.headers); err != nil {
 				return err
 			}
 		}
-		return p.w.Write([]string{p.cellString(v)})
+		return p.writeRow([]string{p.cellString(v)})
 	}
 
 	if p.hasLock && !p.lockedScalar {
@@ -422,7 +472,7 @@ func (p *Printer) writeScalarRow(v gobspect.Value) error {
 				p.rowCount, p.lockedName)
 
 		case HeterogeneousPartition:
-			if err := p.w.Write(nil); err != nil {
+			if err := p.writeRow(nil); err != nil {
 				return err
 			}
 			p.lockedScalar = true
@@ -430,14 +480,14 @@ func (p *Printer) writeScalarRow(v gobspect.Value) error {
 			p.lockedName = "(scalar)"
 			p.headers = []string{"value"}
 			if !p.noHeaders {
-				if err := p.w.Write(p.headers); err != nil {
+				if err := p.writeRow(p.headers); err != nil {
 					return err
 				}
 			}
 		}
 	}
 
-	return p.w.Write([]string{p.cellString(v)})
+	return p.writeRow([]string{p.cellString(v)})
 }
 
 // Flush writes any rows buffered by [HeterogeneousUnion] as one rectangular
@@ -446,7 +496,7 @@ func (p *Printer) Flush() error {
 	if len(p.unionRows) > 0 {
 		if !p.noHeaders && !p.headerDone {
 			p.headerDone = true
-			if err := p.w.Write(p.headers); err != nil {
+			if err := p.writeRow(p.headers); err != nil {
 				return err
 			}
 		}
@@ -455,7 +505,7 @@ func (p *Printer) Flush() error {
 			for i, h := range p.headers {
 				row[i] = cells[h]
 			}
-			if err := p.w.Write(row); err != nil {
+			if err := p.writeRow(row); err != nil {
 				return err
 			}
 		}
