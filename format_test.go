@@ -286,7 +286,7 @@ func init() { gob.Register(mapWithPassword{}) }
 func TestFormat_WithRedactKeys_MapEntry(t *testing.T) {
 	m := mapWithPassword{"username": "alice", "password": "s3cr3t"}
 	got := formatFirst(t, m,
-		gobspect.WithRedactKeys(gobspect.RedactConfig{Keys: []string{`"password"`}}))
+		gobspect.WithRedactKeys(gobspect.RedactConfig{Keys: []string{"password"}}))
 	assert.NotContains(t, got, "s3cr3t")
 	assert.Contains(t, got, "alice")
 }
@@ -471,11 +471,11 @@ type wrapMap struct {
 }
 
 func TestFormat_WithRedactKeys_MapEntry_AtDepth(t *testing.T) {
-	// The map is nested inside a struct, so depth > 0 when fmtMap runs.
-	// The redact-key match must still work using the canonical depth-0 key format.
+	// The map is nested inside a struct, so it renders at depth > 0. The
+	// redact-key match is on the raw key, whatever the depth.
 	m := wrapMap{M: mapWithPassword{"username": "alice", "password": "s3cr3t"}}
 	got := formatFirst(t, m,
-		gobspect.WithRedactKeys(gobspect.RedactConfig{Keys: []string{`"password"`}}))
+		gobspect.WithRedactKeys(gobspect.RedactConfig{Keys: []string{"password"}}))
 	assert.NotContains(t, got, "s3cr3t", "password value should be redacted even at depth > 0")
 	assert.Contains(t, got, "alice", "non-redacted value should appear")
 }

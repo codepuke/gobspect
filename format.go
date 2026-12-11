@@ -1,15 +1,20 @@
 package gobspect
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/codepuke/gobspect/internal/escape"
 )
 
 // FormatOption configures the behavior of [Format].
@@ -19,7 +24,7 @@ type FormatOption func(*formatConfig)
 type MapOrder int
 
 const (
-	MapOrderSorted    MapOrder = iota // default: sort entries by formatted key
+	MapOrderSorted    MapOrder = iota // default: sort entries by rendered key; see WithMapOrder
 	MapOrderInsertion                 // skip sorting; use wire (insertion) order
 )
 
@@ -48,7 +53,8 @@ func ParseBytesFormat(s string) (BytesFormat, bool) {
 	}
 }
 
-// RedactConfig controls value redaction by field or map key name.
+// RedactConfig controls value redaction by field or map key name; see
+// [WithRedactKeys].
 //
 // When TextLength is 0 (the default), the number of fill characters emitted
 // depends on the rendered form of the value being redacted:
@@ -72,11 +78,14 @@ type RedactConfig struct {
 	TextLength int      // number of Char runes to emit; 0 = see type-level doc
 }
 
-// RedactTypesConfig controls value redaction by type name.
+// RedactTypesConfig controls value redaction by type name; see
+// [WithRedactTypes]. Char and TextLength mean the same as in [RedactConfig]:
+// with TextLength 0 the placeholder is as wide as the value's single-line
+// rendering, or "***" when the value spans several lines.
 type RedactTypesConfig struct {
 	Types      []string // type names that trigger redaction
 	Char       rune     // fill character; defaults to '*'
-	TextLength int      // number of Char runes to emit; 0 = preserve original length
+	TextLength int      // number of Char runes to emit; 0 = see RedactConfig
 }
 
 // Style is a prefix/suffix pair used to wrap rendered tokens with markup or
@@ -142,6 +151,7 @@ type formatConfig struct {
 	inlineWidth         int
 	mapOrder            MapOrder
 	hideIfaceTypeName   bool
+	unquotedStrings     bool
 }
 
 // withoutIfaceTypeName suppresses the "(TypeName) " prefix on interface
@@ -175,9 +185,12 @@ func WithRawOpaques(raw bool) FormatOption {
 // whose key matches one of cfg.Keys (case-sensitive exact match). The value is
 // replaced at render time; the AST is never modified.
 //
-// Key matching for struct fields is by field name. For map entries, matching is
-// by the formatted key string (the result of rendering the key through Format).
-// Glob and regex matching are intentionally out of scope.
+// Struct fields match by field name. Map entries with string keys match by
+// the key's raw value, so Keys: []string{"password"} redacts the entry whose
+// key renders as "password" in quotes. Bool and numeric keys match by their
+// rendering ("42", "true"); other keys never match. Interface wrappers around
+// a key are looked through. Glob and regex matching are intentionally out of
+// scope.
 func WithRedactKeys(cfg RedactConfig) FormatOption {
 	return func(c *formatConfig) { c.redactKeys = &cfg }
 }
@@ -187,6 +200,19 @@ func WithRedactKeys(cfg RedactConfig) FormatOption {
 // and [OpaqueValue.TypeName]. May be combined with [WithRedactKeys]; both rules
 // apply. cfg.Char and cfg.TextLength control the fill character and output
 // length, identical to their meaning in [RedactConfig].
+//
+// gob names one type two ways. A value encoded directly carries only its bare
+// type name ("Time", "Secret"); a value stored in an interface also carries
+// the package-qualified name it was registered under ("time.Time",
+// "example.com/m/pkg.Secret"). A configured name matches when it equals
+// either name. A bare configured name such as "Time" also matches a
+// qualified name with that bare form, and a qualified one such as
+// "time.Time" also matches a value whose only name is the bare "Time". So
+// both "time.Time" and "Time" redact every time.Time, however it was
+// encoded, while "time.Time" does not match a "mytime.Time" interface value.
+// A direct value carries no package, so a qualified name does match a direct
+// value of any type with the same bare name. Leading '*'s are ignored, and
+// matching a whole InterfaceValue redacts its "(TypeName)" prefix too.
 func WithRedactTypes(cfg RedactTypesConfig) FormatOption {
 	return func(c *formatConfig) { c.redactTypes = &cfg }
 }
@@ -206,187 +232,746 @@ func WithColor(scheme ColorScheme) FormatOption {
 	return func(c *formatConfig) { c.color = scheme }
 }
 
-// WithInlineWidth sets the maximum character count at which maps, slices, and
-// arrays are rendered inline rather than indented. The plain-text (no-color)
-// length of the full inline form is compared against n. Default: 72. Pass 0 to
-// use the default explicitly.
+// WithInlineWidth sets the maximum width at which maps, slices, and arrays
+// are rendered inline rather than indented. The plain-text (no-color) length
+// of the full inline form, in runes, is compared against n. Default: 72. Pass
+// 0 to use the default explicitly; a negative n keeps every non-empty
+// collection indented.
 func WithInlineWidth(n int) FormatOption {
 	return func(c *formatConfig) { c.inlineWidth = n }
 }
 
 // WithMapOrder sets the ordering of map entries in [Format] output.
-// The default ([MapOrderSorted]) sorts entries by their plain-text formatted
-// key for deterministic output. [MapOrderInsertion] skips sorting and iterates
-// entries in the order they appear in [MapValue.Entries] (wire order).
+// The default ([MapOrderSorted]) sorts entries by their plain-text rendered
+// key. Keys that render alike (NaN keys, keys that differ only past the
+// WithMaxBytes truncation, opaque keys with equal decoded text) are ordered by
+// their [CanonicalKey], and entries whose keys are identical by the
+// CanonicalKey of their values, so the output never depends on wire order.
+// [MapOrderInsertion] skips sorting and iterates entries in the order they
+// appear in [MapValue.Entries] (wire order).
 func WithMapOrder(order MapOrder) FormatOption {
 	return func(c *formatConfig) { c.mapOrder = order }
 }
 
-// redact replaces original with a fill character string. If char is zero, '*'
-// is used. If textLength > 0, exactly that many characters are emitted.
-// When textLength is 0:
-//   - Single-line originals: emit len([]rune(original)) fill chars.
-//   - Multi-line originals (contain '\n'): emit 3 fill chars ("***").
-//     See [RedactConfig] for the rationale.
-func redact(original string, char rune, textLength int) string {
-	ch := char
-	if ch == 0 {
-		ch = '*'
-	}
-	n := textLength
-	if n == 0 {
-		if strings.ContainsRune(original, '\n') {
-			n = 3
-		} else {
-			n = utf8.RuneCountInString(original)
-		}
-	}
-	return strings.Repeat(string(ch), n)
+// WithUnquotedStrings, when b is true, renders [StringValue]s, and the decoded
+// text of [OpaqueValue]s, bare: no quotes and no escaping, exactly as stored.
+// It is meant for writers that apply their own quoting and escaping, such as
+// the tabular package's CSV and TSV writers, which render cells through
+// [FormatScalar] with this option.
+//
+// The text comes from the untrusted stream and can hold any byte, including
+// terminal escape sequences and newlines, so never write it to a terminal
+// without escaping it first. Names (type names in "(TypeName)" prefixes and
+// so on) are still escaped as usual. In a [Format] tree a string with a
+// newline in it makes its enclosing collection render indented.
+func WithUnquotedStrings(b bool) FormatOption {
+	return func(c *formatConfig) { c.unquotedStrings = b }
 }
 
-// redactWithKeyCfg applies redaction using a RedactConfig.
-func redactWithKeyCfg(original string, cfg RedactConfig) string {
-	return redact(original, cfg.Char, cfg.TextLength)
-}
-
-// redactForType returns a redacted placeholder using the redactTypes config.
-func redactForType(cfg *formatConfig) string {
-	if cfg.redactTypes != nil {
-		return redact("[redacted]", cfg.redactTypes.Char, cfg.redactTypes.TextLength)
-	}
-	return redact("[redacted]", 0, 0)
-}
-
-// writeStr writes s to w and returns any error.
-func writeStr(w io.Writer, s string) error {
-	_, err := io.WriteString(w, s)
-	return err
-}
-
-// FormatTo renders v as a human-readable string and writes it to w. Structs are
-// always rendered as indented field trees. Maps, slices, and arrays are rendered
-// inline when their formatted length fits within the inline width (default 72,
-// overridden by [WithInlineWidth]) and none of their elements require multi-line
-// rendering; otherwise they are indented. Map entries are sorted by formatted key
-// for deterministic output. The first write error aborts rendering and is returned.
-func FormatTo(w io.Writer, v Value, opts ...FormatOption) error {
-	cfg := &formatConfig{
-		indent:   "  ",
-		maxBytes: 64,
-	}
+// newFormatConfig returns the configuration for opts over the defaults.
+func newFormatConfig(opts []FormatOption) *formatConfig {
+	cfg := &formatConfig{indent: "  ", maxBytes: 64}
 	for _, o := range opts {
 		o(cfg)
 	}
-	return fmtValueTo(w, v, cfg, 0)
+	return cfg
 }
 
-// Format renders v as a human-readable string. Structs are always rendered as
-// indented field trees. Maps, slices, and arrays are rendered inline when their
-// formatted length fits within the inline width (default 72, overridden by
-// [WithInlineWidth]) and none of their elements require multi-line rendering;
-// otherwise they are indented. Map entries are sorted by formatted key for
-// deterministic output.
+// width returns the inline width in runes; see [WithInlineWidth].
+func (c *formatConfig) width() int {
+	if c.inlineWidth == 0 {
+		return 72
+	}
+	return c.inlineWidth
+}
+
+// colored reports whether a color scheme is in effect.
+func (c *formatConfig) colored() bool { return c.color != (ColorScheme{}) }
+
+// FormatTo renders v as human-readable text and writes it to w. Structs are
+// always rendered as indented field trees. Maps, slices, and arrays are
+// rendered inline when their whole single-line form fits within the inline
+// width (default 72 runes, overridden by [WithInlineWidth]), and indented
+// otherwise. Map entries are sorted for deterministic output; see
+// [WithMapOrder].
+//
+// Output is streamed to w as it is produced, through a buffer unless w is a
+// *bufio.Writer, *bytes.Buffer or *strings.Builder, so rendering takes time
+// and memory proportional to the output. The first write error aborts
+// rendering and is returned.
+//
+// Every name taken from the stream (type and field names, map key and
+// element type labels, interface and opaque type prefixes) and every opaque
+// decoded string is written bare when it is printable, and Go-quoted
+// otherwise, so a crafted stream cannot smuggle terminal escape sequences or
+// forged lines into the output. String values are always Go-quoted.
+func FormatTo(w io.Writer, v Value, opts ...FormatOption) error {
+	var (
+		sw io.StringWriter
+		bw *bufio.Writer
+	)
+	switch w := w.(type) {
+	case *bufio.Writer:
+		sw = w
+	case *bytes.Buffer:
+		sw = w
+	case *strings.Builder:
+		sw = w
+	default:
+		bw = bufio.NewWriter(w)
+		sw = bw
+	}
+	out := &writerSink{w: sw}
+	r := renderer{cfg: newFormatConfig(opts), out: out}
+	r.value(v, 0)
+	if out.err != nil {
+		return out.err
+	}
+	if bw != nil {
+		return bw.Flush()
+	}
+	return nil
+}
+
+// Format renders v as a human-readable string; see [FormatTo] for the
+// layout rules.
 func Format(v Value, opts ...FormatOption) string {
 	var sb strings.Builder
-	_ = FormatTo(&sb, v, opts...)
+	_ = FormatTo(&sb, v, opts...) // a strings.Builder never fails
 	return sb.String()
 }
 
-// fmtValueTo writes the formatted form of v to w.
-func fmtValueTo(w io.Writer, v Value, cfg *formatConfig, depth int) error {
-	// Type-based redaction: check before dispatching to concrete renderer.
-	if cfg.redactTypes != nil {
-		var typeName string
-		switch v := v.(type) {
-		case StructValue:
-			typeName = v.TypeName
-		case InterfaceValue:
-			typeName = v.TypeName
-		case OpaqueValue:
-			typeName = v.TypeName
-		}
-		if typeName != "" && slices.Contains(cfg.redactTypes.Types, typeName) {
-			return writeStr(w, redactForType(cfg))
-		}
+// FormatScalar renders a scalar Value on one line exactly as [Format]
+// renders it, and reports whether v is a scalar: a bool, number, string,
+// []byte, nil or opaque value, or an [InterfaceValue] holding one (rendered
+// with its "(TypeName) " prefix). Composite values, and interfaces holding
+// one, return "", false. A Go nil Value renders as "nil".
+//
+// FormatScalar is the one scalar renderer behind Format, the tabular and diff
+// packages and gq. opts select the same options as for Format; the ones that
+// affect scalars are [WithBytesFormat], [WithMaxBytes], [WithRawOpaques],
+// [WithColor], [WithRedactTypes] and [WithUnquotedStrings].
+func FormatScalar(v Value, opts ...FormatOption) (string, bool) {
+	switch Unwrap(v).(type) {
+	case StructValue, MapValue, SliceValue, ArrayValue:
+		return "", false
 	}
-
-	switch v := v.(type) {
-	case BoolValue:
-		if v.V {
-			return writeStr(w, cfg.color.Bool.Apply("true"))
-		}
-		return writeStr(w, cfg.color.Bool.Apply("false"))
-	case IntValue:
-		return writeStr(w, cfg.color.Number.Apply(fmt.Sprintf("%d", v.V)))
-	case UintValue:
-		return writeStr(w, cfg.color.Number.Apply(fmt.Sprintf("%d", v.V)))
-	case FloatValue:
-		s := strconv.FormatFloat(v.V, 'g', -1, 64)
-		// Ensure integer-valued floats are distinguishable from IntValue:
-		// if the output contains no '.', 'e', or 'E' it looks like a bare
-		// integer, so append ".0". NaN and Inf are never bare integers.
-		if !strings.ContainsAny(s, ".eE") {
-			s += ".0"
-		}
-		return writeStr(w, cfg.color.Number.Apply(s))
-	case ComplexValue:
-		// %g already carries a sign for -x and ±Inf; only prefix '+' when the
-		// rendered imaginary part has none, so +Inf doesn't become "++Inf".
-		im := fmt.Sprintf("%g", v.Imag)
-		if im[0] != '+' && im[0] != '-' {
-			im = "+" + im
-		}
-		s := fmt.Sprintf("(%g%si)", v.Real, im)
-		return writeStr(w, cfg.color.Number.Apply(s))
-	case StringValue:
-		return writeStr(w, cfg.color.String.Apply(fmt.Sprintf("%q", v.V)))
-	case BytesValue:
-		return writeStr(w, cfg.color.Bytes.Apply(fmtBytes(v.V, cfg)))
-	case NilValue:
-		return writeStr(w, cfg.color.Nil.Apply("nil"))
-	case InterfaceValue:
-		return fmtInterfaceTo(w, v, cfg, depth)
-	case OpaqueValue:
-		return writeStr(w, fmtOpaque(v, cfg))
-	case StructValue:
-		return fmtStructTo(w, v, cfg, depth)
-	case MapValue:
-		return fmtMapTo(w, v, cfg, depth)
-	case SliceValue:
-		return fmtSliceTo(w, v, cfg, depth)
-	case ArrayValue:
-		return fmtArrayTo(w, v, cfg, depth)
-	default:
-		return writeStr(w, fmt.Sprintf("?(unknown %T)", v))
-	}
-}
-
-// fmtValue renders v as a string. Used internally for inline-vs-multiline
-// decisions and for cases where a string intermediate is required (e.g. redact
-// length computation, key sorting).
-func fmtValue(v Value, cfg *formatConfig, depth int) string {
 	var sb strings.Builder
-	_ = fmtValueTo(&sb, v, cfg, depth)
-	return sb.String()
+	r := renderer{cfg: newFormatConfig(opts), out: &writerSink{w: &sb}}
+	r.value(v, 0)
+	return sb.String(), true
 }
 
-// plainConfig returns a copy of cfg with color cleared. Used when computing
-// canonical/plain-text keys for sorting, redact matching, and inline-length
-// threshold checks, so that ANSI escape codes do not affect those decisions.
-func plainConfig(cfg *formatConfig) *formatConfig {
-	if cfg.color == (ColorScheme{}) {
-		return cfg // fast path: already no color
+// — Sinks ————————————————————————————————————————————————————————————————————
+
+// sink receives rendered text.
+type sink interface {
+	// text writes s wrapped in the style st.
+	text(st Style, s string)
+	// rendered writes text that a captureSink produced earlier: plain is the
+	// uncolored form and styled the colored one.
+	rendered(plain, styled string)
+	// done reports that the sink wants no more output: a write failed, or a
+	// measurement already has its answer.
+	done() bool
+}
+
+// writerSink writes styled text to w and keeps the first write error.
+type writerSink struct {
+	w   io.StringWriter
+	err error
+}
+
+func (s *writerSink) text(st Style, str string) {
+	s.write(st.Prefix)
+	s.write(str)
+	s.write(st.Suffix)
+}
+
+func (s *writerSink) rendered(_, styled string) { s.write(styled) }
+
+func (s *writerSink) done() bool { return s.err != nil }
+
+func (s *writerSink) write(str string) {
+	if s.err == nil && str != "" {
+		_, s.err = s.w.WriteString(str)
 	}
-	cp := *cfg
-	cp.color = ColorScheme{}
-	return &cp
 }
 
-// fmtPlainValue renders v as a plain (no-color) string regardless of cfg.color.
-// Used for canonical key computation and inline threshold decisions.
-func fmtPlainValue(v Value, cfg *formatConfig, depth int) string {
-	return fmtValue(v, plainConfig(cfg), depth)
+// captureSink records a rendering in plain and, when color is on, styled
+// form. Map keys are captured once and the plain form used to sort them, so
+// a key is never rendered a second time.
+type captureSink struct {
+	plain, styled strings.Builder
+	color         bool
 }
+
+func (s *captureSink) text(st Style, str string) {
+	s.plain.WriteString(str)
+	if s.color {
+		s.styled.WriteString(st.Prefix)
+		s.styled.WriteString(str)
+		s.styled.WriteString(st.Suffix)
+	}
+}
+
+func (s *captureSink) rendered(plain, styled string) {
+	s.plain.WriteString(plain)
+	if s.color {
+		s.styled.WriteString(styled)
+	}
+}
+
+func (s *captureSink) done() bool { return false }
+
+// result returns the captured plain and styled text.
+func (s *captureSink) result() (plain, styled string) {
+	plain = s.plain.String()
+	if !s.color {
+		return plain, plain
+	}
+	return plain, s.styled.String()
+}
+
+// measureSink counts the runes of plain output that fits on one line. It
+// stops at the first newline, and, when bounded, as soon as the count passes
+// limit. Bounding is what keeps the inline-fit probe cheap: it never looks
+// at more than limit runes of a subtree, however large the subtree is.
+type measureSink struct {
+	runes    int
+	limit    int
+	bounded  bool
+	newline  bool
+	overflow bool
+}
+
+func (s *measureSink) text(_ Style, str string) { s.add(str) }
+
+func (s *measureSink) rendered(plain, _ string) { s.add(plain) }
+
+func (s *measureSink) done() bool { return s.newline || s.overflow }
+
+func (s *measureSink) add(str string) {
+	if s.done() {
+		return
+	}
+	if strings.IndexByte(str, '\n') >= 0 {
+		s.newline = true
+		return
+	}
+	s.runes += utf8.RuneCountInString(str)
+	if s.bounded && s.runes > s.limit {
+		s.overflow = true
+	}
+}
+
+// — Renderer —————————————————————————————————————————————————————————————————
+
+// renderer walks a Value tree once, writing to out as it goes.
+//
+// The only decision that needs to look ahead is whether a map, slice or
+// array fits on one line. fits answers it with a probe: the collection's
+// single-line form is rendered into a bounded measureSink, which gives up
+// after the inline width (or at the first newline), so a probe costs at most
+// the inline width however deep the tree is. Once a collection is known to
+// fit, everything inside it fits too, so its children render with inline set
+// and never probe again.
+type renderer struct {
+	cfg *formatConfig
+	out sink
+
+	// inline forces collections onto one line: an enclosing collection has
+	// already been shown to fit, or this renderer is a probe.
+	inline bool
+	// probe marks a fit probe. Map entries are then measured in wire order,
+	// since the order does not change the width.
+	probe bool
+	// pad caches indentation: cfg.indent repeated a power-of-two times.
+	pad string
+	// ifaceName is the TypeName of the interface whose concrete value is
+	// about to be rendered: the package-qualified name WithRedactTypes
+	// matches alongside the value's own wire name.
+	ifaceName string
+}
+
+// value renders v at the given nesting depth.
+func (r *renderer) value(v Value, depth int) {
+	qualified := r.ifaceName
+	r.ifaceName = ""
+	if rt := r.cfg.redactTypes; rt != nil && typeRedacted(rt.Types, v, qualified) {
+		r.fill(v, rt.Char, rt.TextLength, true)
+		return
+	}
+	r.unredacted(v, depth)
+}
+
+// unredacted renders v without checking v's own type against
+// WithRedactTypes.
+func (r *renderer) unredacted(v Value, depth int) {
+	c := &r.cfg.color
+	switch v := v.(type) {
+	case nil:
+		r.out.text(c.Nil, "nil")
+	case NilValue:
+		r.out.text(c.Nil, "nil")
+	case BoolValue:
+		r.out.text(c.Bool, strconv.FormatBool(v.V))
+	case IntValue:
+		r.out.text(c.Number, strconv.FormatInt(v.V, 10))
+	case UintValue:
+		r.out.text(c.Number, strconv.FormatUint(v.V, 10))
+	case FloatValue:
+		r.out.text(c.Number, formatFloat(v.V))
+	case ComplexValue:
+		r.out.text(c.Number, formatComplex(v.Real, v.Imag))
+	case StringValue:
+		if r.cfg.unquotedStrings {
+			r.out.text(c.String, v.V)
+		} else {
+			r.out.text(c.String, strconv.Quote(v.V))
+		}
+	case BytesValue:
+		r.out.text(c.Bytes, fmtBytes(v.V, r.cfg))
+	case OpaqueValue:
+		r.opaque(v)
+	case InterfaceValue:
+		r.iface(v, depth)
+	case StructValue:
+		r.structValue(v, depth)
+	case MapValue:
+		r.mapValue(v, depth)
+	case SliceValue:
+		r.list("[]"+escape.Name(v.ElemType), v.Elems, depth)
+	case ArrayValue:
+		r.list("["+strconv.Itoa(v.Len)+"]"+escape.Name(v.ElemType), v.Elems, depth)
+	}
+}
+
+// formatFloat renders f in the shortest form that round-trips. An
+// integer-valued float gets a ".0" suffix so it cannot be mistaken for an
+// IntValue; NaN and the infinities are left as "NaN", "+Inf" and "-Inf".
+func formatFloat(f float64) string {
+	s := strconv.FormatFloat(f, 'g', -1, 64)
+	if !math.IsNaN(f) && !math.IsInf(f, 0) && !strings.ContainsAny(s, ".e") {
+		s += ".0"
+	}
+	return s
+}
+
+// formatComplex renders a complex number as "(re+imi)". The imaginary part
+// already carries a sign when it is negative or ±Inf, so '+' is only added
+// when it has none ("(1-2i)", "(1+Infi)", not "(1++Infi)").
+func formatComplex(re, im float64) string {
+	ims := strconv.FormatFloat(im, 'g', -1, 64)
+	if ims[0] != '+' && ims[0] != '-' {
+		ims = "+" + ims
+	}
+	return "(" + strconv.FormatFloat(re, 'g', -1, 64) + ims + "i)"
+}
+
+// opaque renders an OpaqueValue: its decoded form when there is one and
+// WithRawOpaques is off, otherwise its raw bytes prefixed with
+// "(TypeName) ".
+func (r *renderer) opaque(v OpaqueValue) {
+	c := &r.cfg.color
+	if v.Decoded != nil && !r.cfg.rawOpaques {
+		s, ok := v.Decoded.(string)
+		if !ok {
+			s = fmt.Sprint(v.Decoded)
+		}
+		switch {
+		case r.cfg.unquotedStrings:
+			// Written as stored; see WithUnquotedStrings.
+		case s == "":
+			// An empty decoded string (a TextMarshaler that emitted no
+			// bytes) would otherwise render as nothing at all.
+			s = `""`
+		default:
+			s = escape.Name(s)
+		}
+		r.out.text(c.OpaqueValue, s)
+		return
+	}
+	if v.TypeName != "" {
+		r.out.text(c.OpaquePrefix, "("+escape.Name(v.TypeName)+")")
+		r.out.text(Style{}, " ")
+	}
+	r.out.text(c.Bytes, fmtBytesWithFormat(v.Raw, r.cfg))
+}
+
+// iface renders an InterfaceValue: "nil" for a nil interface, otherwise the
+// concrete value prefixed with "(TypeName) ". A nil inner Value is a nil
+// interface, as for [Unwrap].
+func (r *renderer) iface(v InterfaceValue, depth int) {
+	c := &r.cfg.color
+	switch v.Value.(type) {
+	case nil, NilValue:
+		r.out.text(c.Nil, "nil")
+		return
+	}
+	if v.TypeName != "" && !r.cfg.hideIfaceTypeName {
+		r.out.text(c.OpaquePrefix, "("+escape.Name(v.TypeName)+")")
+		r.out.text(Style{}, " ")
+	}
+	r.ifaceName = v.TypeName
+	r.value(v.Value, depth)
+}
+
+// structValue renders a StructValue as an indented field tree; a struct
+// with no fields renders as "TypeName{}".
+func (r *renderer) structValue(v StructValue, depth int) {
+	c := &r.cfg.color
+	name := "struct"
+	if v.TypeName != "" {
+		name = escape.Name(v.TypeName)
+	}
+	r.out.text(c.TypeHeader, name)
+	if len(v.Fields) == 0 {
+		r.out.text(c.CloseBrace, "{}")
+		return
+	}
+	r.out.text(c.CloseBrace, "{")
+	r.out.text(Style{}, "\n")
+
+	// A multi-line struct is never part of an inline form: in a probe, the
+	// newline above has already ended the measurement.
+	saved := r.inline
+	r.inline = false
+	for _, f := range v.Fields {
+		if r.out.done() {
+			break
+		}
+		r.indent(depth + 1)
+		r.out.text(c.FieldName, escape.Name(f.Name))
+		r.out.text(Style{}, ": ")
+		if rk := r.cfg.redactKeys; rk != nil && slices.Contains(rk.Keys, f.Name) {
+			r.fill(f.Value, rk.Char, rk.TextLength, false)
+		} else {
+			r.value(f.Value, depth+1)
+		}
+		r.out.text(Style{}, "\n")
+	}
+	r.inline = saved
+	r.indent(depth)
+	r.out.text(c.CloseBrace, "}")
+}
+
+// list renders slice or array elements on one line when the whole
+// single-line form fits the inline width, and indented one per line
+// otherwise.
+func (r *renderer) list(header string, elems []Value, depth int) {
+	c := &r.cfg.color
+	if len(elems) == 0 {
+		r.out.text(c.TypeHeader, header)
+		r.out.text(c.CloseBrace, "{}")
+		return
+	}
+	inline := r.inline || r.fits(func(p *renderer) { p.list(header, elems, depth) })
+	r.out.text(c.TypeHeader, header)
+	r.out.text(c.CloseBrace, "{")
+	if !inline {
+		r.out.text(Style{}, "\n")
+	}
+	saved := r.inline
+	r.inline = inline
+	for i, e := range elems {
+		if r.out.done() {
+			break
+		}
+		if !inline {
+			r.indent(depth + 1)
+		} else if i > 0 {
+			r.out.text(Style{}, ", ")
+		}
+		r.value(e, depth+1)
+		if !inline {
+			r.out.text(Style{}, "\n")
+		}
+	}
+	r.inline = saved
+	if !inline {
+		r.indent(depth)
+	}
+	r.out.text(c.CloseBrace, "}")
+}
+
+// mapValue renders a MapValue like list, with entries sorted (see
+// WithMapOrder) and each value redacted when its key matches
+// WithRedactKeys.
+func (r *renderer) mapValue(v MapValue, depth int) {
+	c := &r.cfg.color
+	header := "map[" + escape.Name(v.KeyType) + "]" + escape.Name(v.ElemType)
+	if len(v.Entries) == 0 {
+		r.out.text(c.TypeHeader, header)
+		r.out.text(c.CloseBrace, "{}")
+		return
+	}
+	if r.probe {
+		// The width of the inline form does not depend on entry order, so a
+		// probe measures the entries as they come.
+		r.out.text(c.TypeHeader, header)
+		r.out.text(c.CloseBrace, "{")
+		for i, e := range v.Entries {
+			if r.out.done() {
+				return
+			}
+			if i > 0 {
+				r.out.text(Style{}, ", ")
+			}
+			r.value(e.Key, depth+1)
+			r.out.text(Style{}, ": ")
+			r.entryValue(e, depth+1)
+		}
+		r.out.text(c.CloseBrace, "}")
+		return
+	}
+
+	inline := r.inline || r.fits(func(p *renderer) { p.mapValue(v, depth) })
+	r.out.text(c.TypeHeader, header)
+	r.out.text(c.CloseBrace, "{")
+	if !inline {
+		r.out.text(Style{}, "\n")
+	}
+	if r.out.done() {
+		// A measurement ended at the newline: skip rendering the keys.
+		return
+	}
+	saved := r.inline
+	r.inline = inline
+	for i, e := range r.sortedEntries(v, depth+1) {
+		if r.out.done() {
+			break
+		}
+		if !inline {
+			r.indent(depth + 1)
+		} else if i > 0 {
+			r.out.text(Style{}, ", ")
+		}
+		r.out.rendered(e.plainKey, e.styledKey)
+		r.out.text(Style{}, ": ")
+		r.entryValue(e.MapEntry, depth+1)
+		if !inline {
+			r.out.text(Style{}, "\n")
+		}
+	}
+	r.inline = saved
+	if !inline {
+		r.indent(depth)
+	}
+	r.out.text(c.CloseBrace, "}")
+}
+
+// entryValue renders a map entry's value, or its redaction placeholder when
+// the key matches WithRedactKeys.
+func (r *renderer) entryValue(e MapEntry, depth int) {
+	if rk := r.cfg.redactKeys; rk != nil {
+		if name, ok := redactKeyName(e.Key); ok && slices.Contains(rk.Keys, name) {
+			r.fill(e.Value, rk.Char, rk.TextLength, false)
+			return
+		}
+	}
+	r.value(e.Value, depth)
+}
+
+// redactKeyName returns the text WithRedactKeys matches a map key against:
+// a string key's raw value, or the rendering of a bool or numeric key.
+// Interface wrappers are looked through. Other keys never match.
+func redactKeyName(k Value) (string, bool) {
+	switch k := Unwrap(k).(type) {
+	case StringValue:
+		return k.V, true
+	case BoolValue:
+		return strconv.FormatBool(k.V), true
+	case IntValue:
+		return strconv.FormatInt(k.V, 10), true
+	case UintValue:
+		return strconv.FormatUint(k.V, 10), true
+	case FloatValue:
+		return formatFloat(k.V), true
+	case ComplexValue:
+		return formatComplex(k.Real, k.Imag), true
+	}
+	return "", false
+}
+
+// renderedEntry is a map entry with its key rendered for display and
+// sorting, and canonical keys computed on demand to break sort ties.
+type renderedEntry struct {
+	MapEntry
+	plainKey, styledKey string
+	keyCanon, valCanon  string
+	haveKeyCanon        bool
+	haveValCanon        bool
+}
+
+func (e *renderedEntry) keyCanonical() string {
+	if !e.haveKeyCanon {
+		e.keyCanon, e.haveKeyCanon = CanonicalKey(e.Key), true
+	}
+	return e.keyCanon
+}
+
+func (e *renderedEntry) valCanonical() string {
+	if !e.haveValCanon {
+		e.valCanon, e.haveValCanon = CanonicalKey(e.Value), true
+	}
+	return e.valCanon
+}
+
+// sortedEntries renders each key of v exactly once, at depth, and returns
+// the entries in display order. Keys inherit r.inline: inside a map that
+// fits on one line they are known to fit too.
+//
+// Unless WithMapOrder asks for wire order, entries sort by their plain
+// rendered key; ties (NaN keys, keys that differ only past a truncation
+// point, opaque keys with equal decoded text) fall back to the key's
+// CanonicalKey and then the value's, so the order never depends on the
+// order of the entries on the wire.
+func (r *renderer) sortedEntries(v MapValue, depth int) []*renderedEntry {
+	entries := make([]*renderedEntry, len(v.Entries))
+	for i, e := range v.Entries {
+		cs := &captureSink{color: r.cfg.colored()}
+		kr := renderer{cfg: r.cfg, out: cs, inline: r.inline}
+		kr.value(e.Key, depth)
+		re := &renderedEntry{MapEntry: e}
+		re.plainKey, re.styledKey = cs.result()
+		entries[i] = re
+	}
+	if r.cfg.mapOrder == MapOrderInsertion {
+		return entries
+	}
+	slices.SortFunc(entries, func(a, b *renderedEntry) int {
+		if c := strings.Compare(a.plainKey, b.plainKey); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.keyCanonical(), b.keyCanonical()); c != 0 {
+			return c
+		}
+		return strings.Compare(a.valCanonical(), b.valCanonical())
+	})
+	return entries
+}
+
+// fits reports whether render, which renders one collection, produces a
+// single line of at most the inline width. render runs against a bounded
+// probe, so this costs at most the inline width.
+func (r *renderer) fits(render func(p *renderer)) bool {
+	m := &measureSink{limit: r.cfg.width(), bounded: true}
+	render(&renderer{cfg: r.cfg, out: m, inline: true, probe: true})
+	return !m.done()
+}
+
+// fill writes the redaction placeholder for v: textLength copies of char
+// ('*' when zero). With textLength 0 the count is the rune width of v's
+// rendering when that is a single line, and 3 when it spans several lines
+// (see [RedactConfig]). typeMatched is set when v itself matched
+// WithRedactTypes, so the width is taken from v's unredacted rendering.
+func (r *renderer) fill(v Value, char rune, textLength int, typeMatched bool) {
+	if char == 0 {
+		char = '*'
+	}
+	n := textLength
+	if n <= 0 {
+		n = r.lineWidth(v, typeMatched)
+	}
+	r.out.text(Style{}, strings.Repeat(string(char), n))
+}
+
+// lineWidth returns the rune width of v's rendering when it fits on one
+// line, or 3 when it does not. Measuring stops at the first newline, so
+// this costs at most the width of one line of v.
+func (r *renderer) lineWidth(v Value, skipTypeCheck bool) int {
+	m := &measureSink{}
+	mr := renderer{cfg: r.cfg, out: m}
+	if skipTypeCheck {
+		mr.unredacted(v, 0)
+	} else {
+		mr.value(v, 0)
+	}
+	if m.newline {
+		return 3
+	}
+	return m.runes
+}
+
+// indent writes depth levels of indentation.
+func (r *renderer) indent(depth int) {
+	n := depth * len(r.cfg.indent)
+	if n == 0 {
+		return
+	}
+	if r.pad == "" {
+		r.pad = r.cfg.indent
+	}
+	for len(r.pad) < n {
+		r.pad += r.pad
+	}
+	r.out.text(Style{}, r.pad[:n])
+}
+
+// typeRedacted reports whether v's type name matches one of names; see
+// [WithRedactTypes]. qualified is the TypeName of the interface v was
+// stored in, or "" when v was not read through an interface.
+func typeRedacted(names []string, v Value, qualified string) bool {
+	var wire string
+	switch v := v.(type) {
+	case StructValue:
+		wire = v.TypeName
+	case InterfaceValue:
+		wire = v.TypeName
+	case OpaqueValue:
+		wire = v.TypeName
+	}
+	if wire == "" && qualified == "" {
+		return false
+	}
+	return slices.ContainsFunc(names, func(n string) bool { return typeNameMatches(n, wire, qualified) })
+}
+
+// typeNameMatches reports whether the configured type name selects a value
+// whose type name in the stream is wire. qualified is the package-qualified
+// name of the interface the value was stored in, if any.
+//
+// gob names a directly encoded value by its bare type name ("Time") and an
+// interface value by the qualified name it was registered under
+// ("time.Time"). An exact match on either name counts. Beyond that, a bare
+// configured name matches the bare form of either name, and a qualified one
+// matches a bare wire name with the same bare form, but only when the value
+// has no qualified name to compare against. Leading '*'s are ignored.
+func typeNameMatches(configured, wire, qualified string) bool {
+	configured = strings.TrimLeft(configured, "*")
+	wire = strings.TrimLeft(wire, "*")
+	qualified = strings.TrimLeft(qualified, "*")
+	if configured == "" {
+		return false
+	}
+	if configured == wire || configured == qualified {
+		return true
+	}
+	short, isQualified := unqualifiedTypeName(configured)
+	wireShort, wireQualified := unqualifiedTypeName(wire)
+	if isQualified {
+		return qualified == "" && !wireQualified && short == wireShort
+	}
+	qualifiedShort, _ := unqualifiedTypeName(qualified)
+	return short == wireShort || qualified != "" && short == qualifiedShort
+}
+
+// unqualifiedTypeName strips the package path from a type name:
+// "example.com/m/pkg.Pair[pkg.X]" becomes "Pair[pkg.X]". It reports whether
+// there was a package path to strip.
+func unqualifiedTypeName(name string) (string, bool) {
+	head := name
+	if i := strings.IndexByte(head, '['); i >= 0 {
+		head = head[:i]
+	}
+	if dot := strings.LastIndexByte(head, '.'); dot >= 0 {
+		return name[dot+1:], true
+	}
+	return name, false
+}
+
+// — Bytes ————————————————————————————————————————————————————————————————————
 
 // fmtBytes renders a []byte value. When no explicit BytesFormat is set,
 // printable UTF-8 slices are rendered as a Go-quoted string. Otherwise, the
@@ -394,7 +979,7 @@ func fmtPlainValue(v Value, cfg *formatConfig, depth int) string {
 func fmtBytes(b []byte, cfg *formatConfig) string {
 	if !cfg.bytesFormatExplicit && isPrintableUTF8(b) {
 		truncated, ellipsis := truncateBytes(b, cfg.maxBytes)
-		s := fmt.Sprintf("%q", truncated)
+		s := strconv.Quote(string(truncated))
 		if ellipsis {
 			s += "…"
 		}
@@ -430,19 +1015,28 @@ func fmtBytesWithFormat(b []byte, cfg *formatConfig) string {
 		return s
 	case BytesLiteral:
 		truncated, ellipsis := truncateBytes(b, cfg.maxBytes)
-		parts := make([]string, len(truncated))
+		var sb strings.Builder
+		sb.Grow(len("[]byte{}…") + 6*len(truncated))
+		sb.WriteString("[]byte{")
 		for i, byt := range truncated {
-			parts[i] = fmt.Sprintf("0x%02x", byt)
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString("0x")
+			sb.WriteByte(hexDigits[byt>>4])
+			sb.WriteByte(hexDigits[byt&0xf])
 		}
-		s := "[]byte{" + strings.Join(parts, ", ") + "}"
+		sb.WriteString("}")
 		if ellipsis {
-			s += "…"
+			sb.WriteString("…")
 		}
-		return s
+		return sb.String()
 	default: // BytesHex
 		return fmtHex(b, cfg.maxBytes)
 	}
 }
+
+const hexDigits = "0123456789abcdef"
 
 // truncateBytes returns b truncated to maxBytes (if maxBytes > 0 and len(b)
 // exceeds it) and a boolean indicating whether truncation occurred.
@@ -478,248 +1072,4 @@ func fmtHex(b []byte, maxBytes int) string {
 		return hex.EncodeToString(b[:maxBytes]) + "…"
 	}
 	return hex.EncodeToString(b)
-}
-
-// fmtOpaque renders an OpaqueValue. When Decoded is non-nil and rawOpaques is
-// false the decoded representation is returned directly: strings as-is,
-// anything else via fmt.Sprint. Otherwise, the raw bytes are rendered using
-// the configured byte format, prefixed with "(TypeName) " when TypeName is non-empty.
-func fmtOpaque(v OpaqueValue, cfg *formatConfig) string {
-	if v.Decoded != nil && !cfg.rawOpaques {
-		if s, ok := v.Decoded.(string); ok {
-			if s == "" {
-				// An empty decoded string (e.g. a TextMarshaler that emitted no
-				// bytes) would otherwise render as nothing at all.
-				return cfg.color.OpaqueValue.Apply(`""`)
-			}
-			return cfg.color.OpaqueValue.Apply(s)
-		}
-		return cfg.color.OpaqueValue.Apply(fmt.Sprint(v.Decoded))
-	}
-	rawStr := cfg.color.Bytes.Apply(fmtBytesWithFormat(v.Raw, cfg))
-	if v.TypeName != "" {
-		return cfg.color.OpaquePrefix.Apply("("+v.TypeName+")") + " " + rawStr
-	}
-	return rawStr
-}
-
-// fmtInterfaceTo renders an InterfaceValue to w. A nil interface renders as
-// "nil". A non-nil interface renders the concrete value, prefixed with
-// "(TypeName) " when TypeName is non-empty.
-func fmtInterfaceTo(w io.Writer, v InterfaceValue, cfg *formatConfig, depth int) error {
-	if _, ok := v.Value.(NilValue); ok {
-		return writeStr(w, cfg.color.Nil.Apply("nil"))
-	}
-	if v.TypeName != "" && !cfg.hideIfaceTypeName {
-		if err := writeStr(w, cfg.color.OpaquePrefix.Apply("("+v.TypeName+")")+" "); err != nil {
-			return err
-		}
-	}
-	return fmtValueTo(w, v.Value, cfg, depth)
-}
-
-// fmtStructTo renders a StructValue as an indented field tree to w. Empty
-// structs render as "TypeName{}".
-func fmtStructTo(w io.Writer, v StructValue, cfg *formatConfig, depth int) error {
-	name := v.TypeName
-	if name == "" {
-		name = "struct"
-	}
-	if len(v.Fields) == 0 {
-		return writeStr(w, cfg.color.TypeHeader.Apply(name)+cfg.color.CloseBrace.Apply("{}"))
-	}
-	prefix := strings.Repeat(cfg.indent, depth)
-	fieldIndent := strings.Repeat(cfg.indent, depth+1)
-	if err := writeStr(w, cfg.color.TypeHeader.Apply(name)+cfg.color.CloseBrace.Apply("{")+"\n"); err != nil {
-		return err
-	}
-	for _, f := range v.Fields {
-		if err := writeStr(w, fieldIndent); err != nil {
-			return err
-		}
-		if err := writeStr(w, cfg.color.FieldName.Apply(f.Name)+": "); err != nil {
-			return err
-		}
-		rendered := fmtValue(f.Value, cfg, depth+1)
-		if cfg.redactKeys != nil && slices.Contains(cfg.redactKeys.Keys, f.Name) {
-			// Measure the plain rendering: ANSI escape sequences in the colored
-			// form would inflate the redaction width.
-			rendered = redactWithKeyCfg(fmtPlainValue(f.Value, cfg, depth+1), *cfg.redactKeys)
-		}
-		if err := writeStr(w, rendered); err != nil {
-			return err
-		}
-		if err := writeStr(w, "\n"); err != nil {
-			return err
-		}
-	}
-	return writeStr(w, prefix+cfg.color.CloseBrace.Apply("}"))
-}
-
-// fmtMapTo renders a MapValue to w. Entries are sorted by their formatted key
-// for deterministic output. Short maps render inline; long maps render indented.
-//
-// Each entry's display key and value are rendered exactly once and the strings
-// reused for both the inline-fit probe and the final output. Re-rendering per
-// decision would make deeply nested values exponentially expensive to format.
-// Single-line renders contain no depth-dependent indentation (depth only
-// affects text following a newline), so strings rendered at depth+1 are valid
-// in the inline form too.
-func fmtMapTo(w io.Writer, v MapValue, cfg *formatConfig, depth int) error {
-	header := "map[" + v.KeyType + "]" + v.ElemType
-	if len(v.Entries) == 0 {
-		return writeStr(w, cfg.color.TypeHeader.Apply(header)+cfg.color.CloseBrace.Apply("{}"))
-	}
-
-	pcfg := plainConfig(cfg)
-	noColor := pcfg == cfg // true when cfg already has no color scheme
-	type keyedEntry struct {
-		canonKey  string // plain depth-0 key: sort order and redact matching
-		dispKey   string // rendered key as displayed
-		dispVal   string // rendered value as displayed (post-redaction)
-		plainLen  int    // plain-text length of "key: value", inline candidates only
-		multiline bool
-	}
-	keyed := make([]keyedEntry, len(v.Entries))
-	for i, e := range v.Entries {
-		ke := keyedEntry{dispKey: fmtValue(e.Key, cfg, depth+1)}
-		keyMultiline := strings.ContainsRune(ke.dispKey, '\n')
-		if noColor && !keyMultiline {
-			ke.canonKey = ke.dispKey
-		} else {
-			ke.canonKey = fmtPlainValue(e.Key, cfg, 0)
-		}
-
-		redacted := cfg.redactKeys != nil && slices.Contains(cfg.redactKeys.Keys, ke.canonKey)
-		ke.dispVal = fmtValue(e.Value, cfg, depth+1)
-		plainVal := ke.dispVal
-		if !noColor {
-			plainVal = fmtValue(e.Value, pcfg, depth+1)
-		}
-		if redacted {
-			// Measure the plain rendering: ANSI escape sequences would
-			// inflate the redaction width.
-			ke.dispVal = redactWithKeyCfg(plainVal, *cfg.redactKeys)
-			plainVal = ke.dispVal
-		}
-		ke.multiline = keyMultiline || strings.ContainsRune(plainVal, '\n')
-		if !ke.multiline {
-			ke.plainLen = len(ke.canonKey) + len(": ") + len(plainVal)
-		}
-		keyed[i] = ke
-	}
-	if cfg.mapOrder != MapOrderInsertion {
-		slices.SortFunc(keyed, func(a, b keyedEntry) int {
-			return strings.Compare(a.canonKey, b.canonKey)
-		})
-	}
-
-	// Inline when every entry is single-line and the plain-text total fits.
-	canInline := true
-	plainLen := len(header) + len("{}") + 2*(len(keyed)-1) // braces + ", " separators
-	for _, ke := range keyed {
-		if ke.multiline {
-			canInline = false
-			break
-		}
-		plainLen += ke.plainLen
-	}
-	if canInline {
-		width := cfg.inlineWidth
-		if width == 0 {
-			width = 72
-		}
-		if plainLen <= width {
-			parts := make([]string, len(keyed))
-			for i, ke := range keyed {
-				parts[i] = ke.dispKey + ": " + ke.dispVal
-			}
-			return writeStr(w, cfg.color.TypeHeader.Apply(header)+
-				cfg.color.CloseBrace.Apply("{")+
-				strings.Join(parts, ", ")+
-				cfg.color.CloseBrace.Apply("}"))
-		}
-	}
-
-	// Indented rendering.
-	prefix := strings.Repeat(cfg.indent, depth)
-	fieldIndent := strings.Repeat(cfg.indent, depth+1)
-	if err := writeStr(w, cfg.color.TypeHeader.Apply(header)+cfg.color.CloseBrace.Apply("{")+"\n"); err != nil {
-		return err
-	}
-	for _, ke := range keyed {
-		if err := writeStr(w, fieldIndent+ke.dispKey+": "+ke.dispVal+"\n"); err != nil {
-			return err
-		}
-	}
-	return writeStr(w, prefix+cfg.color.CloseBrace.Apply("}"))
-}
-
-// fmtSliceTo renders a SliceValue to w inline when short, indented when long.
-func fmtSliceTo(w io.Writer, v SliceValue, cfg *formatConfig, depth int) error {
-	return fmtListTo(w, "[]"+v.ElemType, v.Elems, cfg, depth)
-}
-
-// fmtArrayTo renders an ArrayValue to w inline when short, indented when long.
-func fmtArrayTo(w io.Writer, v ArrayValue, cfg *formatConfig, depth int) error {
-	return fmtListTo(w, fmt.Sprintf("[%d]%s", v.Len, v.ElemType), v.Elems, cfg, depth)
-}
-
-// fmtListTo renders slice/array elements inline when every element is
-// single-line and the plain-text total fits the inline width, indented
-// otherwise.
-//
-// Each element is rendered exactly once and the string reused for both the
-// inline-fit probe and the final output. Re-rendering per decision would make
-// deeply nested values exponentially expensive to format. Single-line renders
-// contain no depth-dependent indentation (depth only affects text following a
-// newline), so strings rendered at depth+1 are valid in the inline form too.
-func fmtListTo(w io.Writer, header string, elems []Value, cfg *formatConfig, depth int) error {
-	if len(elems) == 0 {
-		return writeStr(w, cfg.color.TypeHeader.Apply(header)+cfg.color.CloseBrace.Apply("{}"))
-	}
-
-	pcfg := plainConfig(cfg)
-	noColor := pcfg == cfg
-	parts := make([]string, len(elems))
-	canInline := true
-	plainLen := len(header) + len("{}") + 2*(len(elems)-1) // braces + ", " separators
-	for i, e := range elems {
-		parts[i] = fmtValue(e, cfg, depth+1)
-		if canInline {
-			// ANSI escapes contain no newline, so the display string is
-			// multi-line exactly when the plain one is.
-			if strings.ContainsRune(parts[i], '\n') {
-				canInline = false
-			} else if noColor {
-				plainLen += len(parts[i])
-			} else {
-				plainLen += len(fmtValue(e, pcfg, depth+1))
-			}
-		}
-	}
-	if canInline {
-		width := cfg.inlineWidth
-		if width == 0 {
-			width = 72
-		}
-		if plainLen <= width {
-			return writeStr(w, cfg.color.TypeHeader.Apply(header)+
-				cfg.color.CloseBrace.Apply("{")+
-				strings.Join(parts, ", ")+
-				cfg.color.CloseBrace.Apply("}"))
-		}
-	}
-
-	prefix := strings.Repeat(cfg.indent, depth)
-	fieldIndent := strings.Repeat(cfg.indent, depth+1)
-	if err := writeStr(w, cfg.color.TypeHeader.Apply(header)+cfg.color.CloseBrace.Apply("{")+"\n"); err != nil {
-		return err
-	}
-	for _, part := range parts {
-		if err := writeStr(w, fieldIndent+part+"\n"); err != nil {
-			return err
-		}
-	}
-	return writeStr(w, prefix+cfg.color.CloseBrace.Apply("}"))
 }
