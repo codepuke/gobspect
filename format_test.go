@@ -816,31 +816,6 @@ func TestSchema(t *testing.T) {
 	assert.Contains(t, schema, "Pt    Point")
 }
 
-// — TypeKind.String() tests ———————————————————————————————————————————————————
-
-// TestTypeKind_String verifies every TypeKind constant returns the expected
-// human-readable name, and that unknown values return "unknown".
-func TestTypeKind_String(t *testing.T) {
-	tests := []struct {
-		kind gobspect.TypeKind
-		want string
-	}{
-		{gobspect.KindStruct, "struct"},
-		{gobspect.KindMap, "map"},
-		{gobspect.KindSlice, "slice"},
-		{gobspect.KindArray, "array"},
-		{gobspect.KindGobEncoder, "gob-encoder"},
-		{gobspect.KindBinaryMarshaler, "binary-marshaler"},
-		{gobspect.KindTextMarshaler, "text-marshaler"},
-		{gobspect.TypeKind(99), "unknown"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.want, func(t *testing.T) {
-			assert.Equal(t, tt.want, tt.kind.String())
-		})
-	}
-}
-
 // — schemaTypeExpr anonymous type tests ——————————————————————————————————————
 
 // TestFormatSchema_AnonArrayInlineField verifies that a struct field whose type

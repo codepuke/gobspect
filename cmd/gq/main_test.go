@@ -301,6 +301,23 @@ func TestRun_StatsJSON(t *testing.T) {
 	assert.Contains(t, out, `"FieldPresence"`)
 }
 
+// TestRun_TypesJSON verifies -types prints each definition with lowercase
+// keys and its kind as a string, like -schema -schema-format json.
+func TestRun_TypesJSON(t *testing.T) {
+	r := gobEncodeValues(t, testPerson{Name: "Alice"})
+
+	var stdout, stderr bytes.Buffer
+	exitCode := run([]string{"-types"}, r, &stdout, &stderr)
+	require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
+
+	var types []map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &types), "output: %s", stdout.String())
+	require.Len(t, types, 1)
+	assert.Equal(t, "testPerson", types[0]["name"])
+	assert.Equal(t, "struct", types[0]["kind"])
+	assert.Equal(t, []any{map[string]any{"name": "Name", "typeId": float64(6)}}, types[0]["fields"])
+}
+
 // TestRun_Diff verifies that -diff reports changes between two gob files and
 // exits with code 1 when differences exist.
 func TestRun_Diff(t *testing.T) {

@@ -1,5 +1,11 @@
 package gobspect
 
+import (
+	"fmt"
+	"slices"
+	"strconv"
+)
+
 // Value is the sealed interface implemented by all AST node types.
 // Use a type switch to dispatch on the concrete type.
 type Value interface {
@@ -189,61 +195,94 @@ func ValueKind(v Value) string {
 
 // — Type metadata ——————————————————————————————————————————————————————————
 
-// TypeKind classifies a type definition found in a gob stream.
+// TypeKind classifies a type definition found in a gob stream. Its zero
+// value, KindInvalid, is not a kind any type has: it marks a TypeKind that
+// was never set.
+//
+// A TypeKind marshals to and from text as its String form, so JSON output
+// shows "struct" rather than a number.
 type TypeKind int
 
+// The kinds of type a gob stream can define, plus KindBuiltin.
 const (
-	KindStruct TypeKind = iota
+	KindInvalid TypeKind = iota
+	KindStruct
 	KindMap
 	KindSlice
 	KindArray
 	KindGobEncoder
 	KindBinaryMarshaler
 	KindTextMarshaler
+	// KindBuiltin is a type gob predefines rather than sends: bool, int,
+	// uint, float, []byte, string, complex or interface{}. No TypeInfo has
+	// it, since a stream never defines those types; [TypeStats] uses it for
+	// top-level values of them.
+	KindBuiltin
 )
 
+// kindNames holds the String form of each TypeKind, indexed by kind.
+var kindNames = [...]string{
+	KindInvalid:         "invalid",
+	KindStruct:          "struct",
+	KindMap:             "map",
+	KindSlice:           "slice",
+	KindArray:           "array",
+	KindGobEncoder:      "gob-encoder",
+	KindBinaryMarshaler: "binary-marshaler",
+	KindTextMarshaler:   "text-marshaler",
+	KindBuiltin:         "builtin",
+}
+
+// String returns the kind's lowercase name, such as "struct" or
+// "gob-encoder", or "TypeKind(n)" for a value outside the defined kinds.
 func (k TypeKind) String() string {
-	switch k {
-	case KindStruct:
-		return "struct"
-	case KindMap:
-		return "map"
-	case KindSlice:
-		return "slice"
-	case KindArray:
-		return "array"
-	case KindGobEncoder:
-		return "gob-encoder"
-	case KindBinaryMarshaler:
-		return "binary-marshaler"
-	case KindTextMarshaler:
-		return "text-marshaler"
-	default:
-		return "unknown"
+	if k >= 0 && int(k) < len(kindNames) {
+		return kindNames[k]
 	}
+	return "TypeKind(" + strconv.Itoa(int(k)) + ")"
+}
+
+// MarshalText implements [encoding.TextMarshaler]. It returns the String
+// form, and an error for a value outside the defined kinds.
+func (k TypeKind) MarshalText() ([]byte, error) {
+	if k < 0 || int(k) >= len(kindNames) {
+		return nil, fmt.Errorf("marshaling %v: not a defined kind", k)
+	}
+	return []byte(kindNames[k]), nil
+}
+
+// UnmarshalText implements [encoding.TextUnmarshaler]. It accepts the String
+// form of every defined kind.
+func (k *TypeKind) UnmarshalText(text []byte) error {
+	i := slices.Index(kindNames[:], string(text))
+	if i < 0 {
+		return fmt.Errorf("unmarshaling type kind %q: unknown kind", text)
+	}
+	*k = TypeKind(i)
+	return nil
 }
 
 // TypeInfo describes a single type definition encountered in a gob stream.
 type TypeInfo struct {
-	ID     int
-	Name   string
-	Kind   TypeKind
-	Fields []FieldInfo // non-nil only for KindStruct
-	Key    *TypeRef    // non-nil only for KindMap
-	Elem   *TypeRef    // non-nil for KindMap, KindSlice, KindArray
-	Len    int         // non-zero only for KindArray
+	ID     int         `json:"id"`
+	Name   string      `json:"name"`
+	Kind   TypeKind    `json:"kind"`
+	Fields []FieldInfo `json:"fields,omitempty"` // non-nil only for KindStruct
+	Key    *TypeRef    `json:"key,omitempty"`    // non-nil only for KindMap
+	Elem   *TypeRef    `json:"elem,omitempty"`   // non-nil for KindMap, KindSlice, KindArray
+	Len    int         `json:"len,omitempty"`    // non-zero only for KindArray
 }
 
 // FieldInfo describes one field of a struct type.
 type FieldInfo struct {
-	Name   string
-	TypeID int
+	Name   string `json:"name"`
+	TypeID int    `json:"typeId"`
 }
 
 // TypeRef is a reference to another type by its stream-scoped ID.
 type TypeRef struct {
-	ID   int
-	Name string // resolved name if available in the registry
+	ID   int    `json:"id"`
+	Name string `json:"name"` // resolved name if available in the registry
 }
 
 // MessageInfo describes a single length-prefixed message as it appears on the
