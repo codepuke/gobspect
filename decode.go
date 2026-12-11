@@ -142,6 +142,9 @@ type decoder struct {
 	// message of each record and every continuation message an interface
 	// value pulls in.
 	onMessage func(MessageInfo)
+	// onOpaque, when set, is called for every opaque value decoded, once
+	// its decoders have run, including those of values that later fail.
+	onOpaque func(*OpaqueValue)
 
 	framesOnly  bool // read message frames without decoding them
 	skipCorrupt bool // skip value messages that fail to decode

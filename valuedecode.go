@@ -316,6 +316,9 @@ func (d *decoder) decodeOpaqueValue(typeID int, typeName, encoding, iface string
 		Raw:       raw,
 	}
 	d.ins.decodeOpaque(&ov, iface)
+	if d.onOpaque != nil {
+		d.onOpaque(&ov)
+	}
 	return ov, nil
 }
 

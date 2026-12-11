@@ -7,6 +7,8 @@ import (
 	"io"
 	"slices"
 	"strings"
+
+	"github.com/codepuke/gobspect/internal/escape"
 )
 
 // Stats is a population-level summary of a gob stream: message counts, byte
@@ -48,6 +50,9 @@ type Stats struct {
 	// DecodedOpaques is the number of opaque values (anywhere in the tree)
 	// whose registered decoder returned a non-nil Decoded value.
 	DecodedOpaques int `json:"decodedOpaques"`
+	// GuessedOpaques is how many of the DecodedOpaques were decoded by a
+	// built-in chosen by the blob's content alone ([OpaqueValue.Guessed]).
+	GuessedOpaques int `json:"guessedOpaques"`
 	// UndecodedOpaques is the number of opaque values (anywhere in the tree)
 	// for which no decoder matched — their Decoded field is nil.
 	UndecodedOpaques int `json:"undecodedOpaques"`
@@ -75,7 +80,9 @@ type TypeStats struct {
 	BodyBytes int64 `json:"bodyBytes"`
 	// FieldPresence counts the number of values of this type in which each
 	// struct field was present (gob omits zero-valued fields). Keyed by
-	// field name; non-struct types leave it nil.
+	// field name. For a top-level interface value it counts the fields of
+	// the struct inside, through every interface layer, whatever that
+	// struct's type. Types whose values hold no struct leave it nil.
 	FieldPresence map[string]int `json:"fieldPresence,omitempty"`
 }
 
@@ -95,10 +102,25 @@ func (s *Stream) Stats() (*Stats, error) {
 
 	out := &Stats{}
 	byID := make(map[int]*TypeStats)
+	var fp fieldPresence
 	// The value messages read since the last record: the messages of the
 	// value next returns, if it decodes.
 	var valueMsgs int
 	var valueBytes int64
+	// The opaque values decoded since the last record, counted as the
+	// decoder produces them, so no value is walked a second time.
+	var opaques struct{ decoded, guessed, undecoded int }
+	s.d.onOpaque = func(ov *OpaqueValue) {
+		switch {
+		case ov.Decoded == nil:
+			opaques.undecoded++
+		case ov.Guessed:
+			opaques.guessed++
+			fallthrough
+		default:
+			opaques.decoded++
+		}
+	}
 	s.d.onMessage = func(m MessageInfo) {
 		out.TotalMessages++
 		out.TotalBodyBytes += int64(m.BodyLen)
@@ -109,7 +131,7 @@ func (s *Stream) Stats() (*Stats, error) {
 		valueMsgs++
 		valueBytes += int64(m.BodyLen)
 	}
-	defer func() { s.d.onMessage = nil }()
+	defer func() { s.d.onMessage, s.d.onOpaque = nil, nil }()
 
 	for rec, err := range s.records() {
 		if err != nil {
@@ -124,10 +146,13 @@ func (s *Stream) Stats() (*Stats, error) {
 			out.ValueMessages += valueMsgs
 			ts.ValueCount++
 			ts.BodyBytes += valueBytes
-			accumulateFieldPresence(ts, rec.value)
-			accumulateOpaques(out, rec.value)
+			s.countFields(&fp, ts, rec.value)
+			out.DecodedOpaques += opaques.decoded
+			out.GuessedOpaques += opaques.guessed
+			out.UndecodedOpaques += opaques.undecoded
 		}
 		valueMsgs, valueBytes = 0, 0
+		opaques.decoded, opaques.guessed, opaques.undecoded = 0, 0, 0
 	}
 
 	out.ByType = make([]TypeStats, 0, len(byID))
@@ -157,58 +182,73 @@ func (s *Stream) newTypeStats(id int) *TypeStats {
 	return ts
 }
 
-// accumulateFieldPresence credits each present field of a top-level struct
-// value to the corresponding TypeStats counter.
-func accumulateFieldPresence(ts *TypeStats, v Value) {
-	sv, ok := v.(StructValue)
+// fieldPresence is the scratch state for counting field presence, reused
+// across the values of one Stats pass so that counting allocates nothing
+// per value.
+type fieldPresence struct {
+	// repeats caches, per struct type ID, whether the type's definition
+	// lists some field name more than once.
+	repeats map[int]bool
+	// seen and gen dedupe the field names of one value of such a type: a
+	// name was already counted for the current value when seen[name] ==
+	// gen.
+	seen map[string]uint64
+	gen  uint64
+}
+
+// countFields credits each field present in the struct inside the
+// top-level value v, through any interface layers, to ts.FieldPresence.
+func (s *Stream) countFields(fp *fieldPresence, ts *TypeStats, v Value) {
+	sv, ok := Unwrap(v).(StructValue)
 	if !ok {
 		return
 	}
 	if ts.FieldPresence == nil {
 		ts.FieldPresence = map[string]int{}
 	}
-	// Count each field name at most once per value: a hostile type definition
-	// can list the same name repeatedly, which would push presence above 100%.
-	seen := make(map[string]bool, len(sv.Fields))
+	if !s.repeatsFieldNames(fp, sv.GobTypeID) {
+		for _, f := range sv.Fields {
+			ts.FieldPresence[f.Name]++
+		}
+		return
+	}
+	// A hostile type definition can list the same name repeatedly, which
+	// would push presence above 100%: count each name once per value.
+	if fp.seen == nil {
+		fp.seen = make(map[string]uint64)
+	}
+	fp.gen++
 	for _, f := range sv.Fields {
-		if seen[f.Name] {
+		if fp.seen[f.Name] == fp.gen {
 			continue
 		}
-		seen[f.Name] = true
+		fp.seen[f.Name] = fp.gen
 		ts.FieldPresence[f.Name]++
 	}
 }
 
-// accumulateOpaques walks v recursively and updates DecodedOpaques /
-// UndecodedOpaques counters.
-func accumulateOpaques(out *Stats, v Value) {
-	switch n := v.(type) {
-	case OpaqueValue:
-		if n.Decoded != nil {
-			out.DecodedOpaques++
-		} else {
-			out.UndecodedOpaques++
-		}
-	case InterfaceValue:
-		accumulateOpaques(out, n.Value)
-	case StructValue:
-		for _, f := range n.Fields {
-			accumulateOpaques(out, f.Value)
-		}
-	case MapValue:
-		for _, e := range n.Entries {
-			accumulateOpaques(out, e.Key)
-			accumulateOpaques(out, e.Value)
-		}
-	case SliceValue:
-		for _, el := range n.Elems {
-			accumulateOpaques(out, el)
-		}
-	case ArrayValue:
-		for _, el := range n.Elems {
-			accumulateOpaques(out, el)
-		}
+// repeatsFieldNames reports whether the struct type id may list a field
+// name more than once: its definition does, or the stream has no definition
+// for it. A value's fields follow its type's definition, so only such a type
+// can repeat a name within one value.
+func (s *Stream) repeatsFieldNames(fp *fieldPresence, id int) bool {
+	if r, ok := fp.repeats[id]; ok {
+		return r
 	}
+	repeats := true
+	if idx, ok := s.d.byID[id]; ok {
+		fields := s.d.types[idx].Fields
+		names := make(map[string]struct{}, len(fields))
+		for _, f := range fields {
+			names[f.Name] = struct{}{}
+		}
+		repeats = len(names) < len(fields)
+	}
+	if fp.repeats == nil {
+		fp.repeats = make(map[int]bool)
+	}
+	fp.repeats[id] = repeats
+	return repeats
 }
 
 // Format writes a human-readable summary of s to w. The output is a small
@@ -222,14 +262,18 @@ func (s *Stats) Format(w io.Writer) error {
 	if s.Skipped > 0 {
 		fmt.Fprintf(&b, "skipped corrupt values: %d\n", s.Skipped)
 	}
-	fmt.Fprintf(&b, "opaque values: %d decoded, %d undecoded\n", s.DecodedOpaques, s.UndecodedOpaques)
+	fmt.Fprintf(&b, "opaque values: %d decoded", s.DecodedOpaques)
+	if s.GuessedOpaques > 0 {
+		fmt.Fprintf(&b, " (%d guessed)", s.GuessedOpaques)
+	}
+	fmt.Fprintf(&b, ", %d undecoded\n", s.UndecodedOpaques)
 
 	if len(s.ByType) > 0 {
 		fmt.Fprintln(&b)
 		fmt.Fprintln(&b, "by type:")
 		for _, ts := range s.ByType {
-			name := ts.Name
-			if name == "" {
+			name := escape.Name(ts.Name)
+			if ts.Name == "" {
 				name = fmt.Sprintf("type%d", ts.TypeID)
 			}
 			fmt.Fprintf(&b, "  %-24s  %6d values  %10d bytes  (%s)\n",
@@ -246,7 +290,7 @@ func (s *Stats) Format(w io.Writer) error {
 					if ts.ValueCount > 0 {
 						pct = 100.0 * float64(count) / float64(ts.ValueCount)
 					}
-					fmt.Fprintf(&b, "    %-22s  %6d (%5.1f%%)\n", n, count, pct)
+					fmt.Fprintf(&b, "    %-22s  %6d (%5.1f%%)\n", escape.Name(n), count, pct)
 				}
 			}
 		}

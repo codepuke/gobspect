@@ -3,8 +3,10 @@ package gobspect_test
 import (
 	"bytes"
 	"encoding/gob"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/codepuke/gobspect"
 	"github.com/stretchr/testify/assert"
@@ -208,4 +210,84 @@ func TestStats_JSON(t *testing.T) {
 	} {
 		assert.Contains(t, string(got), key)
 	}
+}
+
+// statsStamped holds an opaque pointer field. gob sends a pointer field's
+// type without a name, so its decoding is always a guess.
+type statsStamped struct {
+	Ptr *time.Time
+	N   int
+}
+
+// TestStats_FieldPresenceThroughInterfaces checks that field presence is
+// counted for top-level interface values, through to the struct inside.
+// Stats used to count fields only for top-level struct values.
+func TestStats_FieldPresenceThroughInterfaces(t *testing.T) {
+	t.Parallel()
+	gob.Register(streamPoint{})
+	var buf bytes.Buffer
+	enc := gob.NewEncoder(&buf)
+	for _, p := range []any{streamPoint{X: 1}, streamPoint{X: 2, Y: 3}} {
+		require.NoError(t, enc.Encode(&p))
+	}
+	st, err := gobspect.New().Stream(&buf).Stats()
+	require.NoError(t, err)
+	require.Len(t, st.ByType, 1)
+	assert.Equal(t, "interface{}", st.ByType[0].Name)
+	assert.Equal(t, map[string]int{"X": 2, "Y": 1}, st.ByType[0].FieldPresence)
+}
+
+// TestStats_OpaqueCounts checks the opaque counters, Guessed included, and
+// that the opaques of a skipped value are not counted.
+func TestStats_OpaqueCounts(t *testing.T) {
+	t.Parallel()
+	ts := time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC)
+	data := encodeStream(t,
+		statsStamped{Ptr: &ts, N: 1},
+		statsStamped{Ptr: &ts, N: 2},
+		statsStamped{N: 3},
+	).Bytes()
+
+	st, err := gobspect.New().Stream(bytes.NewReader(data)).Stats()
+	require.NoError(t, err)
+	assert.Equal(t, 2, st.DecodedOpaques)
+	assert.Equal(t, 2, st.GuessedOpaques)
+	assert.Equal(t, 0, st.UndecodedOpaques)
+	var sb strings.Builder
+	require.NoError(t, st.Format(&sb))
+	assert.Contains(t, sb.String(), "opaque values: 2 decoded (2 guessed), 0 undecoded\n")
+
+	st, err = gobspect.New(gobspect.WithoutBuiltins()).Stream(bytes.NewReader(data)).Stats()
+	require.NoError(t, err)
+	assert.Equal(t, 0, st.DecodedOpaques)
+	assert.Equal(t, 2, st.UndecodedOpaques)
+
+	// Break the first value after its opaques: its last byte is the struct
+	// terminator, and an out-of-range field delta there fails the value.
+	msgs := splitGobMessages(t, data)
+	first := slices.IndexFunc(msgs, func(m []byte) bool { return !isTypeDefMessage(m) })
+	require.GreaterOrEqual(t, first, 0)
+	msgs[first] = bytes.Clone(msgs[first])
+	msgs[first][len(msgs[first])-1] = 0x7F
+	st, err = gobspect.New(gobspect.WithSkipCorruptValues(true)).Stream(bytes.NewReader(reassembleStream(msgs))).Stats()
+	require.NoError(t, err)
+	assert.Equal(t, 1, st.Skipped)
+	assert.Equal(t, 1, st.DecodedOpaques, "the skipped value's opaque does not count")
+	assert.Equal(t, 1, st.GuessedOpaques)
+}
+
+// isTypeDefMessage reports whether a message body (without its length
+// prefix) starts with a negative type ID.
+func isTypeDefMessage(body []byte) bool {
+	// A gob int is negative when the low bit of its unsigned encoding is
+	// set; a single-byte uint is the byte itself, a longer one is a
+	// negated byte count followed by big-endian bytes.
+	if len(body) == 0 {
+		return false
+	}
+	if body[0] <= 0x7F {
+		return body[0]&1 == 1
+	}
+	n := int(-int8(body[0]))
+	return n < len(body) && body[n]&1 == 1
 }

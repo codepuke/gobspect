@@ -281,3 +281,54 @@ func TestFormat_CraftedNamesCannotInject(t *testing.T) {
 	schema := FormatSchema(s.Types()).String()
 	assert.Equal(t, `type "T\x1b[2J" struct {`+"\n"+`  "A\x1b]0;pwn\a\nB"  int`+"\n}", schema)
 }
+
+// TestStats_FormatEscapesNames checks that Stats.Format escapes the type and
+// field names it takes from the stream, as Format does.
+func TestStats_FormatEscapesNames(t *testing.T) {
+	st, err := New().Stream(bytes.NewReader(escapeNamesStream())).Stats()
+	require.NoError(t, err)
+	var sb strings.Builder
+	require.NoError(t, st.Format(&sb))
+	out := sb.String()
+	assert.NotContains(t, out, "\x1b")
+	assert.NotContains(t, out, "\a")
+	assert.Contains(t, out, `  "T\x1b[2J"  `)
+	assert.Contains(t, out, `    "A\x1b]0;pwn\a\nB"  `)
+	assert.Equal(t, 7, strings.Count(out, "\n"), "no forged lines:\n%s", out)
+}
+
+// repeatedFieldStream defines a struct type "R" whose fields are named A,
+// A and B, then the values {A: 1, A: 2} and {B: 3}.
+func repeatedFieldStream() []byte {
+	field := func(name string) []byte {
+		return structBody(fieldEntry(1, gobStr(name)), fieldEntry(2, gobInt(2)))
+	}
+	fields := append(gobUint(3), field("A")...)
+	fields = append(fields, field("A")...)
+	fields = append(fields, field("B")...)
+	def := structBody(
+		fieldEntry(1, structBody(fieldEntry(1, gobStr("R")), fieldEntry(2, gobInt(64)))),
+		fieldEntry(2, fields),
+	)
+	v1 := append(gobInt(64), structBody(fieldEntry(1, gobInt(1)), fieldEntry(2, gobInt(2)))...)
+	v2 := append(gobInt(64), structBody(fieldEntry(3, gobInt(3)))...)
+	out := frame(append(gobInt(-64), structBody(fieldEntry(3, def))...))
+	out = append(out, frame(v1)...)
+	return append(out, frame(v2)...)
+}
+
+// TestStats_RepeatedFieldNames checks that a field name a crafted type
+// lists twice counts once per value, so presence never exceeds the value
+// count.
+func TestStats_RepeatedFieldNames(t *testing.T) {
+	data := repeatedFieldStream()
+	vals, err := New().Stream(bytes.NewReader(data)).Collect()
+	require.NoError(t, err)
+	require.Len(t, vals, 2)
+	require.Len(t, vals[0].(StructValue).Fields, 2, "both A fields decode")
+
+	st, err := New().Stream(bytes.NewReader(data)).Stats()
+	require.NoError(t, err)
+	require.Len(t, st.ByType, 1)
+	assert.Equal(t, map[string]int{"A": 1, "B": 1}, st.ByType[0].FieldPresence)
+}

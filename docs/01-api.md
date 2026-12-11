@@ -413,11 +413,11 @@ func CanonicalKey(v Value) string
 func (s *Stream) Stats() (*Stats, error)
 ```
 
-`Stats` reports total message and body-byte counts, the split between type-definition and value messages, opaque decoder coverage (`DecodedOpaques` / `UndecodedOpaques`), and the count of values skipped under `WithSkipCorruptValues`. Its `ByType` slice of `TypeStats` breaks values down by top-level wire type — value count, total body bytes, and per-field presence rates (`FieldPresence`), which reveal how often gob omitted each zero-valued struct field.
+`Stats` reports total message and body-byte counts, the split between type-definition and value messages, opaque decoder coverage (`DecodedOpaques` / `UndecodedOpaques`, and `GuessedOpaques`, the decoded ones a built-in identified by content alone), and the count of values skipped under `WithSkipCorruptValues`. Its `ByType` slice of `TypeStats` breaks values down by top-level wire type — value count, total body bytes, and per-field presence rates (`FieldPresence`), which reveal how often gob omitted each zero-valued struct field. For top-level interface values, presence counts the fields of the struct inside, through every interface layer.
 
 The counts cover every message, including the continuation messages an interface value pulls in: each one counts once, as a type-definition message or as one of its value's messages, so `TotalMessages` equals `TypeDefMessages + ValueMessages` unless values were skipped. Top-level scalars are grouped by their builtin wire type (`int`, `string`, ...) with `Kind` `TypeBuiltin`. `ByType` is sorted by value count, then name, then type ID, so the order is deterministic.
 
-A `Stats` always describes a completely drained stream; on error, `Stats` returns `(nil, err)` rather than a partial pass. It discards each value once counted, so memory stays flat on large streams. Render with `Stats.Format(w)` for a human-readable table, or `Stats.JSON()` / `Stats.JSONIndent` for aggregation across many files. The JSON uses lowercase keys like the rest of the library's JSON (`totalMessages`, `byType`, `typeId`, `valueCount`, `fieldPresence`, ...), and kinds are strings.
+A `Stats` always describes a completely drained stream; on error, `Stats` returns `(nil, err)` rather than a partial pass. It discards each value once counted, so memory stays flat on large streams. Render with `Stats.Format(w)` for a human-readable table, which escapes type and field names as `Format` does, or `Stats.JSON()` / `Stats.JSONIndent` for aggregation across many files. The JSON uses lowercase keys like the rest of the library's JSON (`totalMessages`, `byType`, `typeId`, `valueCount`, `fieldPresence`, ...), and kinds are strings.
 
 ## Comparing values
 
