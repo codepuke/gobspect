@@ -147,7 +147,7 @@ Keeps elements where `Field` is a string matching the glob `pattern`. Patterns a
 | `"v[0-9]*"` | `v` followed by a digit, then anything (`[^0-9]` negates a class) |
 | `"\*"` | a literal `*`: `\` makes the next character literal |
 
-`?` matches one character (one rune, so `é` counts once). Inside a class, escape a literal `-` or `]` with `\`. A malformed pattern — an unclosed or empty class, a reversed range like `[z-a]`, a trailing `\` — is a **parse error**, not a pattern that silently never matches. Because an unquoted pattern ends at the first `]`, a pattern with a class must be quoted.
+`?` matches one character (one rune, so `é` counts once). Matching is byte-exact: in a string that is not valid UTF-8 each invalid byte is one character, which matches `?`, `*`, a negated class, or the same byte in the pattern, and never U+FFFD (`\uFFFD` is a valid character of its own). Inside a class, escape a literal `-` or `]` with `\`. A malformed pattern — an unclosed or empty class, a reversed range like `[z-a]`, a trailing `\` — is a **parse error**, not a pattern that silently never matches. Because an unquoted pattern ends at the first `]`, a pattern with a class must be quoted.
 
 Globs test strings only. A field holding a number, a bool, a `time.Time`, a UUID, or any other opaque value fails **both** `[Field=pattern]` and `[Field!=pattern]`, as does an absent field; compare numbers with `==` and friends instead.
 

@@ -3,7 +3,6 @@ package query
 import (
 	"errors"
 	"slices"
-	"strings"
 	"unicode/utf8"
 )
 
@@ -13,11 +12,18 @@ import (
 //
 //   - "*" matches any run of characters, including none and including "/".
 //   - "?" matches exactly one character (one rune).
-//   - "[abc]", "[a-z]" and "[^a-z]" match one rune from (or, with "^", not
-//     from) a character class. Inside a class, "\" escapes the next rune, and
+//   - "[abc]", "[a-z]" and "[^a-z]" match one character from (or, with "^",
+//     not from) a character class. Inside a class, "\" escapes the next rune, and
 //     a literal "-" or "]" must be escaped.
 //   - "\x" matches the rune x literally, so "\*" matches a star.
 //   - Every other rune matches itself.
+//
+// Matching is byte-exact. A character is a valid UTF-8 rune or a single
+// byte of invalid UTF-8, in the pattern and in the string alike, and an
+// invalid byte matches only the same byte: never U+FFFD, which is a valid
+// rune of its own, and never a different invalid byte. A literal pattern
+// therefore matches exactly the strings with its bytes, and "?" matches one
+// invalid byte.
 //
 // Unlike path.Match, "*" and "?" are not stopped by "/", because the strings
 // being matched are field values, not file paths. A malformed pattern (an
@@ -27,9 +33,32 @@ import (
 type glob struct {
 	src  string    // the pattern as written (after quoted-string unescaping)
 	lit  string    // the literal to compare against when isLit
-	toks []globTok // compiled tokens when !isLit
+	toks []globTok // compiled tokens; match uses them when !isLit
 
 	isLit bool // the pattern has no metacharacters: plain string equality
+}
+
+// invalidByte is the character value of the first invalid UTF-8 byte; byte
+// b is invalidByte+b. Every such value is above utf8.MaxRune, so an invalid
+// byte equals only itself, and in a class range it sorts after every rune.
+const invalidByte = utf8.MaxRune + 1
+
+// decodeChar decodes the character at the start of s, which must not be
+// empty: a valid rune, or a single invalid byte as invalidByte+b.
+func decodeChar(s string) (rune, int) {
+	r, w := utf8.DecodeRuneInString(s)
+	if r == utf8.RuneError && w == 1 {
+		return invalidByte + rune(s[0]), 1
+	}
+	return r, w
+}
+
+// appendChar appends the bytes of the character c, as decodeChar returns it.
+func appendChar(b []byte, c rune) []byte {
+	if c >= invalidByte {
+		return append(b, byte(c-invalidByte))
+	}
+	return utf8.AppendRune(b, c)
 }
 
 type globTokKind uint8
@@ -43,7 +72,7 @@ const (
 
 type globTok struct {
 	kind   globTokKind
-	r      rune        // globLit
+	r      rune        // globLit: a character, as decodeChar returns it
 	negate bool        // globClass: [^...]
 	ranges []runeRange // globClass
 }
@@ -54,14 +83,9 @@ type runeRange struct{ lo, hi rune }
 // it is malformed.
 func compileGlob(pattern string) (glob, error) {
 	g := glob{src: pattern}
-	if !strings.ContainsAny(pattern, `*?[\`) {
-		g.lit, g.isLit = pattern, true
-		return g, nil
-	}
-
 	var toks []globTok
 	for i := 0; i < len(pattern); {
-		r, w := utf8.DecodeRuneInString(pattern[i:])
+		r, w := decodeChar(pattern[i:])
 		switch r {
 		case '*':
 			i += w
@@ -83,7 +107,7 @@ func compileGlob(pattern string) (glob, error) {
 			if i+w >= len(pattern) {
 				return glob{}, errors.New(`trailing "\" escapes nothing`)
 			}
-			lit, lw := utf8.DecodeRuneInString(pattern[i+w:])
+			lit, lw := decodeChar(pattern[i+w:])
 			toks = append(toks, globTok{kind: globLit, r: lit})
 			i += w + lw
 		default:
@@ -92,16 +116,17 @@ func compileGlob(pattern string) (glob, error) {
 		}
 	}
 
-	// A pattern whose only metacharacters were escapes is still a literal.
-	if !slices.ContainsFunc(toks, func(t globTok) bool { return t.kind != globLit }) {
-		var b strings.Builder
-		for _, t := range toks {
-			b.WriteRune(t.r)
-		}
-		g.lit, g.isLit = b.String(), true
-		return g, nil
-	}
 	g.toks = toks
+	// A pattern of literals only, escaped or not, is plain string equality.
+	// Its literal is the bytes the tokens match, so it matches exactly
+	// what the tokens would.
+	if !slices.ContainsFunc(toks, func(t globTok) bool { return t.kind != globLit }) {
+		b := make([]byte, 0, len(pattern))
+		for _, t := range toks {
+			b = appendChar(b, t.r)
+		}
+		g.lit, g.isLit = string(b), true
+	}
 	return g, nil
 }
 
@@ -157,10 +182,10 @@ func classRune(s string) (rune, int, error) {
 		if len(s) < 2 {
 			return 0, 0, errors.New(`unclosed "[" character class`)
 		}
-		r, w := utf8.DecodeRuneInString(s[1:])
+		r, w := decodeChar(s[1:])
 		return r, 1 + w, nil
 	}
-	r, w := utf8.DecodeRuneInString(s)
+	r, w := decodeChar(s)
 	return r, w, nil
 }
 
@@ -170,7 +195,7 @@ func (g glob) match(s string) bool {
 		return s == g.lit
 	}
 	// Classic wildcard matching: every non-star token consumes exactly one
-	// rune, so remembering only the most recent star is enough to backtrack
+	// character, so remembering only the most recent star is enough to backtrack
 	// correctly, and the worst case is O(len(s) * len(toks)).
 	ti, si := 0, 0
 	starTi, starSi := -1, 0
@@ -181,7 +206,7 @@ func (g glob) match(s string) bool {
 			continue
 		}
 		if ti < len(g.toks) && si < len(s) {
-			r, w := utf8.DecodeRuneInString(s[si:])
+			r, w := decodeChar(s[si:])
 			if g.toks[ti].matchRune(r) {
 				ti++
 				si += w
@@ -191,11 +216,11 @@ func (g glob) match(s string) bool {
 			return true
 		}
 		// Mismatch, or one side ran out: let the last star absorb one more
-		// rune and retry from just after it.
+		// character and retry from just after it.
 		if starTi < 0 || starSi >= len(s) {
 			return false
 		}
-		_, w := utf8.DecodeRuneInString(s[starSi:])
+		_, w := decodeChar(s[starSi:])
 		starSi += w
 		ti, si = starTi+1, starSi
 	}

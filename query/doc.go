@@ -101,7 +101,9 @@
 // "=", "!=", "~" and "!~" take glob patterns, compiled when the path is
 // parsed. "*" matches any run of characters, including none and including "/";
 // "?" matches exactly one character; "[a-z]" and "[^a-z]" match one character
-// from (or not from) a class; "\" makes the next character literal. Use
+// from (or not from) a class; "\" makes the next character literal. Matching
+// is byte-exact: each byte of invalid UTF-8 is one character, matching only
+// the same byte, never U+FFFD. Use
 // "[Field=?*]" to require a non-empty string. A malformed pattern, such as an
 // unclosed class, is a parse error. A pattern containing "]" must be quoted:
 // [Note="x]y"].
