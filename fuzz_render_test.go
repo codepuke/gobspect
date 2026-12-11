@@ -62,17 +62,17 @@ func FuzzRender(f *testing.F) {
 		vals, _ := ins.Stream(bytes.NewReader(data)).Collect()
 
 		for _, v := range vals {
-			_ = gobspect.ValueKind(v)
+			_ = v.Kind()
 
 			// Reflexivity: a value must equal, and compare equal to, itself.
 			if !gobspect.Equal(v, v) {
-				t.Fatalf("Equal(v, v) = false for %s", gobspect.ValueKind(v))
+				t.Fatalf("Equal(v, v) = false for %s", v.Kind())
 			}
 			if c := gobspect.CompareValues(v, v); c != 0 {
-				t.Fatalf("CompareValues(v, v) = %d, want 0 for %s", c, gobspect.ValueKind(v))
+				t.Fatalf("CompareValues(v, v) = %d, want 0 for %s", c, v.Kind())
 			}
 			if c := (gobspect.Comparer{Fold: true}).Compare(v, v); c != 0 {
-				t.Fatalf("Comparer{Fold: true}.Compare(v, v) = %d, want 0 for %s", c, gobspect.ValueKind(v))
+				t.Fatalf("Comparer{Fold: true}.Compare(v, v) = %d, want 0 for %s", c, v.Kind())
 			}
 
 			for _, rc := range cases {

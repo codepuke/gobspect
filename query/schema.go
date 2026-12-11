@@ -144,10 +144,10 @@ func (r *resolver) shapeOf(expr string) shape {
 			return s
 		}
 		switch d.Kind {
-		case gobspect.KindStruct:
+		case gobspect.TypeStruct:
 			s.kind, s.fields = shapeStruct, d.Fields
 			return s
-		case gobspect.KindSlice, gobspect.KindArray, gobspect.KindMap:
+		case gobspect.TypeSlice, gobspect.TypeArray, gobspect.TypeMap:
 			target = d.TargetType
 		default:
 			return s

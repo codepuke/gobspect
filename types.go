@@ -7,9 +7,13 @@ import (
 )
 
 // Value is the sealed interface implemented by all AST node types.
-// Use a type switch to dispatch on the concrete type.
+// Dispatch on the concrete type with a type switch, or on [Value.Kind] when
+// only the node kind matters; [Children] and [Walk] traverse a tree without
+// either.
 type Value interface {
 	gobValue()
+	// Kind reports which of the 14 node types the value is.
+	Kind() Kind
 	// TypeID returns the stream-scoped type ID for composite and opaque values
 	// (StructValue, MapValue, SliceValue, ArrayValue, OpaqueValue).
 	// Pure scalar values (IntValue, UintValue, FloatValue, ComplexValue,
@@ -176,111 +180,175 @@ func (NilValue) TypeID() int       { return 0 }
 func (InterfaceValue) TypeID() int { return 0 }
 func (v OpaqueValue) TypeID() int  { return v.GobTypeID }
 
-// ValueKind returns a short lowercase string identifying the concrete type of v:
-// "struct", "map", "slice", "array", "int", "uint", "float", "complex",
-// "bool", "string", "bytes", "nil", "interface", "opaque", or "unknown".
-func ValueKind(v Value) string {
-	switch v.(type) {
-	case StructValue:
-		return "struct"
-	case MapValue:
-		return "map"
-	case SliceValue:
-		return "slice"
-	case ArrayValue:
-		return "array"
-	case IntValue:
-		return "int"
-	case UintValue:
-		return "uint"
-	case FloatValue:
-		return "float"
-	case ComplexValue:
-		return "complex"
-	case BoolValue:
-		return "bool"
-	case StringValue:
-		return "string"
-	case BytesValue:
-		return "bytes"
-	case NilValue:
-		return "nil"
-	case InterfaceValue:
-		return "interface"
-	case OpaqueValue:
-		return "opaque"
-	default:
-		return "unknown"
+func (StructValue) Kind() Kind    { return KindStruct }
+func (MapValue) Kind() Kind       { return KindMap }
+func (SliceValue) Kind() Kind     { return KindSlice }
+func (ArrayValue) Kind() Kind     { return KindArray }
+func (IntValue) Kind() Kind       { return KindInt }
+func (UintValue) Kind() Kind      { return KindUint }
+func (FloatValue) Kind() Kind     { return KindFloat }
+func (ComplexValue) Kind() Kind   { return KindComplex }
+func (BoolValue) Kind() Kind      { return KindBool }
+func (StringValue) Kind() Kind    { return KindString }
+func (BytesValue) Kind() Kind     { return KindBytes }
+func (NilValue) Kind() Kind       { return KindNil }
+func (InterfaceValue) Kind() Kind { return KindInterface }
+func (OpaqueValue) Kind() Kind    { return KindOpaque }
+
+// Kind identifies the node type of a [Value], as returned by [Value.Kind].
+// Its zero value, KindInvalid, is not the kind of any Value: it marks a Kind
+// that was never set.
+//
+// A Kind marshals to and from text as its String form, so JSON output shows
+// "struct" rather than a number. The names are the "kind" values of
+// [ToJSON].
+type Kind uint8
+
+// The kinds of Value, one per node type.
+const (
+	KindInvalid   Kind = iota
+	KindStruct         // StructValue
+	KindMap            // MapValue
+	KindSlice          // SliceValue
+	KindArray          // ArrayValue
+	KindInt            // IntValue
+	KindUint           // UintValue
+	KindFloat          // FloatValue
+	KindComplex        // ComplexValue
+	KindBool           // BoolValue
+	KindString         // StringValue
+	KindBytes          // BytesValue
+	KindNil            // NilValue
+	KindInterface      // InterfaceValue
+	KindOpaque         // OpaqueValue
+)
+
+// valueKindNames holds the String form of each Kind, indexed by kind.
+var valueKindNames = [...]string{
+	KindInvalid:   "invalid",
+	KindStruct:    "struct",
+	KindMap:       "map",
+	KindSlice:     "slice",
+	KindArray:     "array",
+	KindInt:       "int",
+	KindUint:      "uint",
+	KindFloat:     "float",
+	KindComplex:   "complex",
+	KindBool:      "bool",
+	KindString:    "string",
+	KindBytes:     "bytes",
+	KindNil:       "nil",
+	KindInterface: "interface",
+	KindOpaque:    "opaque",
+}
+
+// String returns the kind's lowercase name, such as "struct" or "opaque", or
+// "Kind(n)" for a value outside the defined kinds.
+func (k Kind) String() string { return enumString(valueKindNames[:], k, "Kind") }
+
+// MarshalText implements [encoding.TextMarshaler]. It returns the String
+// form, and an error for a value outside the defined kinds.
+func (k Kind) MarshalText() ([]byte, error) { return enumMarshal(valueKindNames[:], k) }
+
+// UnmarshalText implements [encoding.TextUnmarshaler]. It accepts the String
+// form of every defined kind.
+func (k *Kind) UnmarshalText(text []byte) error {
+	return enumUnmarshal(valueKindNames[:], k, text, "value kind")
+}
+
+// IsComposite reports whether k is the kind of a struct, map, slice or
+// array: a node whose children are other values. An interface also has a
+// child, its concrete value, but is not counted as composite.
+func (k Kind) IsComposite() bool {
+	return k == KindStruct || k == KindMap || k == KindSlice || k == KindArray
+}
+
+// enumString returns names[k], or "typ(k)" when k is out of range.
+func enumString[K ~uint8 | ~int](names []string, k K, typ string) string {
+	if k >= 0 && int(k) < len(names) {
+		return names[k]
 	}
+	return typ + "(" + strconv.Itoa(int(k)) + ")"
+}
+
+// enumMarshal returns names[k] as text, or an error when k is out of range.
+func enumMarshal[K interface {
+	~uint8 | ~int
+	fmt.Stringer
+}](names []string, k K) ([]byte, error) {
+	if k < 0 || int(k) >= len(names) {
+		return nil, fmt.Errorf("marshaling %v: not a defined kind", k)
+	}
+	return []byte(names[k]), nil
+}
+
+// enumUnmarshal sets *k to the index of text in names.
+func enumUnmarshal[K ~uint8 | ~int](names []string, k *K, text []byte, what string) error {
+	i := slices.Index(names, string(text))
+	if i < 0 {
+		return fmt.Errorf("unmarshaling %s %q: unknown kind", what, text)
+	}
+	*k = K(i)
+	return nil
 }
 
 // — Type metadata ——————————————————————————————————————————————————————————
 
 // TypeKind classifies a type definition found in a gob stream. Its zero
-// value, KindInvalid, is not a kind any type has: it marks a TypeKind that
+// value, TypeInvalid, is not a kind any type has: it marks a TypeKind that
 // was never set.
 //
 // A TypeKind marshals to and from text as its String form, so JSON output
 // shows "struct" rather than a number.
+//
+// TypeKind describes types; [Kind] describes decoded values. A struct type
+// (TypeStruct) decodes to a StructValue (KindStruct), but the opaque type
+// kinds all decode to an OpaqueValue (KindOpaque), and the builtin types to
+// scalar values.
 type TypeKind int
 
-// The kinds of type a gob stream can define, plus KindBuiltin.
+// The kinds of type a gob stream can define, plus TypeBuiltin.
 const (
-	KindInvalid TypeKind = iota
-	KindStruct
-	KindMap
-	KindSlice
-	KindArray
-	KindGobEncoder
-	KindBinaryMarshaler
-	KindTextMarshaler
-	// KindBuiltin is a type gob predefines rather than sends: bool, int,
+	TypeInvalid TypeKind = iota
+	TypeStruct
+	TypeMap
+	TypeSlice
+	TypeArray
+	TypeGobEncoder
+	TypeBinaryMarshaler
+	TypeTextMarshaler
+	// TypeBuiltin is a type gob predefines rather than sends: bool, int,
 	// uint, float, []byte, string, complex or interface{}. No TypeInfo has
 	// it, since a stream never defines those types; [TypeStats] uses it for
 	// top-level values of them.
-	KindBuiltin
+	TypeBuiltin
 )
 
-// kindNames holds the String form of each TypeKind, indexed by kind.
-var kindNames = [...]string{
-	KindInvalid:         "invalid",
-	KindStruct:          "struct",
-	KindMap:             "map",
-	KindSlice:           "slice",
-	KindArray:           "array",
-	KindGobEncoder:      "gob-encoder",
-	KindBinaryMarshaler: "binary-marshaler",
-	KindTextMarshaler:   "text-marshaler",
-	KindBuiltin:         "builtin",
+// typeKindNames holds the String form of each TypeKind, indexed by kind.
+var typeKindNames = [...]string{
+	TypeInvalid:         "invalid",
+	TypeStruct:          "struct",
+	TypeMap:             "map",
+	TypeSlice:           "slice",
+	TypeArray:           "array",
+	TypeGobEncoder:      "gob-encoder",
+	TypeBinaryMarshaler: "binary-marshaler",
+	TypeTextMarshaler:   "text-marshaler",
+	TypeBuiltin:         "builtin",
 }
 
 // String returns the kind's lowercase name, such as "struct" or
 // "gob-encoder", or "TypeKind(n)" for a value outside the defined kinds.
-func (k TypeKind) String() string {
-	if k >= 0 && int(k) < len(kindNames) {
-		return kindNames[k]
-	}
-	return "TypeKind(" + strconv.Itoa(int(k)) + ")"
-}
+func (k TypeKind) String() string { return enumString(typeKindNames[:], k, "TypeKind") }
 
 // MarshalText implements [encoding.TextMarshaler]. It returns the String
 // form, and an error for a value outside the defined kinds.
-func (k TypeKind) MarshalText() ([]byte, error) {
-	if k < 0 || int(k) >= len(kindNames) {
-		return nil, fmt.Errorf("marshaling %v: not a defined kind", k)
-	}
-	return []byte(kindNames[k]), nil
-}
+func (k TypeKind) MarshalText() ([]byte, error) { return enumMarshal(typeKindNames[:], k) }
 
 // UnmarshalText implements [encoding.TextUnmarshaler]. It accepts the String
 // form of every defined kind.
 func (k *TypeKind) UnmarshalText(text []byte) error {
-	i := slices.Index(kindNames[:], string(text))
-	if i < 0 {
-		return fmt.Errorf("unmarshaling type kind %q: unknown kind", text)
-	}
-	*k = TypeKind(i)
-	return nil
+	return enumUnmarshal(typeKindNames[:], k, text, "type kind")
 }
 
 // TypeInfo describes a single type definition encountered in a gob stream.
@@ -288,10 +356,10 @@ type TypeInfo struct {
 	ID     int         `json:"id"`
 	Name   string      `json:"name"`
 	Kind   TypeKind    `json:"kind"`
-	Fields []FieldInfo `json:"fields,omitempty"` // non-nil only for KindStruct
-	Key    *TypeRef    `json:"key,omitempty"`    // non-nil only for KindMap
-	Elem   *TypeRef    `json:"elem,omitempty"`   // non-nil for KindMap, KindSlice, KindArray
-	Len    int         `json:"len,omitempty"`    // non-zero only for KindArray
+	Fields []FieldInfo `json:"fields,omitempty"` // non-nil only for TypeStruct
+	Key    *TypeRef    `json:"key,omitempty"`    // non-nil only for TypeMap
+	Elem   *TypeRef    `json:"elem,omitempty"`   // non-nil for TypeMap, TypeSlice, TypeArray
+	Len    int         `json:"len,omitempty"`    // non-zero only for TypeArray
 }
 
 // FieldInfo describes one field of a struct type.

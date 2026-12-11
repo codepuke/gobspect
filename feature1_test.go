@@ -67,33 +67,3 @@ func TestValueTypeID_FromRealDecode(t *testing.T) {
 	assert.NotZero(t, sv.TypeID(), "TypeID should be non-zero after real decode")
 	assert.Equal(t, sv.GobTypeID, sv.TypeID())
 }
-
-// ————————————————————————————————————————————————————————————————————————————
-// ValueKind() tests
-
-func TestValueKind(t *testing.T) {
-	cases := []struct {
-		v    gobspect.Value
-		want string
-	}{
-		{gobspect.StructValue{}, "struct"},
-		{gobspect.MapValue{}, "map"},
-		{gobspect.SliceValue{}, "slice"},
-		{gobspect.ArrayValue{}, "array"},
-		{gobspect.IntValue{}, "int"},
-		{gobspect.UintValue{}, "uint"},
-		{gobspect.FloatValue{}, "float"},
-		{gobspect.ComplexValue{}, "complex"},
-		{gobspect.BoolValue{}, "bool"},
-		{gobspect.StringValue{}, "string"},
-		{gobspect.BytesValue{}, "bytes"},
-		{gobspect.NilValue{}, "nil"},
-		{gobspect.InterfaceValue{}, "interface"},
-		{gobspect.OpaqueValue{}, "opaque"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.want, func(t *testing.T) {
-			assert.Equal(t, tc.want, gobspect.ValueKind(tc.v))
-		})
-	}
-}

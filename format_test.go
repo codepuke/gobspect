@@ -598,18 +598,18 @@ func TestFormatSchema_Empty(t *testing.T) {
 func TestSchemaJSON(t *testing.T) {
 	schema := gobspect.FormatSchema([]gobspect.TypeInfo{
 		{
-			ID: 65, Name: "Point", Kind: gobspect.KindStruct,
+			ID: 65, Name: "Point", Kind: gobspect.TypeStruct,
 			Fields: []gobspect.FieldInfo{
 				{Name: "X", TypeID: 2},
 				{Name: "Y", TypeID: 2},
 			},
 		},
 		{
-			ID: 66, Name: "Names", Kind: gobspect.KindSlice,
+			ID: 66, Name: "Names", Kind: gobspect.TypeSlice,
 			Elem: &gobspect.TypeRef{ID: 6, Name: "string"},
 		},
 		{
-			ID: 67, Name: "UserID", Kind: gobspect.KindGobEncoder,
+			ID: 67, Name: "UserID", Kind: gobspect.TypeGobEncoder,
 		},
 	})
 
@@ -827,14 +827,14 @@ func TestFormatSchema_AnonArrayInlineField(t *testing.T) {
 	anonArray := gobspect.TypeInfo{
 		ID:   200,
 		Name: "", // anonymous — no top-level declaration
-		Kind: gobspect.KindArray,
+		Kind: gobspect.TypeArray,
 		Len:  3,
 		Elem: &gobspect.TypeRef{ID: 2, Name: "int"}, // builtin int
 	}
 	holder := gobspect.TypeInfo{
 		ID:     201,
 		Name:   "Holder",
-		Kind:   gobspect.KindStruct,
+		Kind:   gobspect.TypeStruct,
 		Fields: []gobspect.FieldInfo{{Name: "Grid", TypeID: 200}},
 	}
 	got := gobspect.FormatSchema([]gobspect.TypeInfo{anonArray, holder}).String()
@@ -849,14 +849,14 @@ func TestFormatSchema_AnonMapInlineField(t *testing.T) {
 	anonMap := gobspect.TypeInfo{
 		ID:   300,
 		Name: "", // anonymous
-		Kind: gobspect.KindMap,
+		Kind: gobspect.TypeMap,
 		Key:  &gobspect.TypeRef{ID: 6, Name: "string"}, // builtin string
 		Elem: &gobspect.TypeRef{ID: 2, Name: "int"},    // builtin int
 	}
 	holder := gobspect.TypeInfo{
 		ID:     301,
 		Name:   "Config",
-		Kind:   gobspect.KindStruct,
+		Kind:   gobspect.TypeStruct,
 		Fields: []gobspect.FieldInfo{{Name: "Tags", TypeID: 300}},
 	}
 	got := gobspect.FormatSchema([]gobspect.TypeInfo{anonMap, holder}).String()
@@ -869,13 +869,13 @@ func TestFormatSchema_AnonSliceInlineField(t *testing.T) {
 	anonSlice := gobspect.TypeInfo{
 		ID:   400,
 		Name: "", // anonymous
-		Kind: gobspect.KindSlice,
+		Kind: gobspect.TypeSlice,
 		Elem: &gobspect.TypeRef{ID: 6, Name: "string"}, // builtin string
 	}
 	holder := gobspect.TypeInfo{
 		ID:     401,
 		Name:   "Container",
-		Kind:   gobspect.KindStruct,
+		Kind:   gobspect.TypeStruct,
 		Fields: []gobspect.FieldInfo{{Name: "Names", TypeID: 400}},
 	}
 	got := gobspect.FormatSchema([]gobspect.TypeInfo{anonSlice, holder}).String()
@@ -889,7 +889,7 @@ func TestFormatSchema_UnknownTypeRef(t *testing.T) {
 	holder := gobspect.TypeInfo{
 		ID:     500,
 		Name:   "Mystery",
-		Kind:   gobspect.KindStruct,
+		Kind:   gobspect.TypeStruct,
 		Fields: []gobspect.FieldInfo{{Name: "Thing", TypeID: 999}},
 	}
 	got := gobspect.FormatSchema([]gobspect.TypeInfo{holder}).String()
@@ -903,7 +903,7 @@ func TestFormatSchema_NilTypeRef(t *testing.T) {
 	badMap := gobspect.TypeInfo{
 		ID:   600,
 		Name: "BadMap",
-		Kind: gobspect.KindMap,
+		Kind: gobspect.TypeMap,
 		Key:  nil,
 		Elem: nil,
 	}
@@ -917,7 +917,7 @@ func TestFormatSchema_UnknownElemRef(t *testing.T) {
 	holder := gobspect.TypeInfo{
 		ID:   700,
 		Name: "UnknownHolder",
-		Kind: gobspect.KindSlice,
+		Kind: gobspect.TypeSlice,
 		Elem: &gobspect.TypeRef{ID: 9999, Name: ""},
 	}
 	got := gobspect.FormatSchema([]gobspect.TypeInfo{holder}).String()
@@ -931,7 +931,7 @@ func TestFormatSchema_UnknownElemRefWithName(t *testing.T) {
 	holder := gobspect.TypeInfo{
 		ID:   701,
 		Name: "NamedHolder",
-		Kind: gobspect.KindSlice,
+		Kind: gobspect.TypeSlice,
 		Elem: &gobspect.TypeRef{ID: 9999, Name: "ExternalType"},
 	}
 	got := gobspect.FormatSchema([]gobspect.TypeInfo{holder}).String()
@@ -957,7 +957,7 @@ func TestFormatSchema_GenericTypeNotDropped(t *testing.T) {
 			ti := gobspect.TypeInfo{
 				ID:   100,
 				Name: tt.typeName,
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldInfo{
 					{Name: "Value", TypeID: 5}, // string builtin
 				},
@@ -990,7 +990,7 @@ func TestFormatSchema_MechanicalNamesStillDropped(t *testing.T) {
 			ti := gobspect.TypeInfo{
 				ID:   200,
 				Name: tt.typeName,
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 			}
 			got := gobspect.FormatSchema([]gobspect.TypeInfo{ti}).String()
 			assert.NotContains(t, got, tt.typeName,

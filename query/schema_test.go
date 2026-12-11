@@ -14,7 +14,7 @@ func TestSchemaAt(t *testing.T) {
 		Types: []gobspect.TypeDecl{
 			{
 				Name: "Order",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "ID", Type: "int"},
 					{Name: "Items", Type: "[]LineItem"},
@@ -23,7 +23,7 @@ func TestSchemaAt(t *testing.T) {
 			},
 			{
 				Name: "LineItem",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "Price", Type: "float"},
 					{Name: "SKU", Type: "string"},
@@ -77,7 +77,7 @@ func TestSchemaAt_Descent(t *testing.T) {
 		Types: []gobspect.TypeDecl{
 			{
 				Name: "Order",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "ID", Type: "int"},
 					{Name: "Customer", Type: "Person"},
@@ -86,7 +86,7 @@ func TestSchemaAt_Descent(t *testing.T) {
 			},
 			{
 				Name: "Person",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "Name", Type: "string"},
 					{Name: "Address", Type: "Address"},
@@ -94,7 +94,7 @@ func TestSchemaAt_Descent(t *testing.T) {
 			},
 			{
 				Name: "Address",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "Street", Type: "string"},
 					{Name: "City", Type: "string"},
@@ -102,7 +102,7 @@ func TestSchemaAt_Descent(t *testing.T) {
 			},
 			{
 				Name: "LineItem",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "SKU", Type: "string"},
 					{Name: "Price", Type: "float"},
@@ -164,7 +164,7 @@ func TestSchemaAt_DescentUnion(t *testing.T) {
 		Types: []gobspect.TypeDecl{
 			{
 				Name: "Root",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "A", Type: "Alpha"},
 					{Name: "B", Type: "Beta"},
@@ -172,14 +172,14 @@ func TestSchemaAt_DescentUnion(t *testing.T) {
 			},
 			{
 				Name: "Alpha",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "Value", Type: "string"},
 				},
 			},
 			{
 				Name: "Beta",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "Value", Type: "int"},
 				},
@@ -200,7 +200,7 @@ func TestSchemaAt_DescentUnreachable(t *testing.T) {
 		Types: []gobspect.TypeDecl{
 			{
 				Name: "Root",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "A", Type: "int"},
 				},
@@ -222,17 +222,17 @@ func TestSchemaAt_CompositeMapKeys(t *testing.T) {
 		Types: []gobspect.TypeDecl{
 			{
 				Name:       "ByteIndex",
-				Kind:       gobspect.KindMap,
+				Kind:       gobspect.TypeMap,
 				TargetType: "map[[4]byte]string",
 			},
 			{
 				Name:       "NestedIndex",
-				Kind:       gobspect.KindMap,
+				Kind:       gobspect.TypeMap,
 				TargetType: "map[map[string]int]Foo",
 			},
 			{
 				Name: "Foo",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "X", Type: "int"},
 				},
@@ -280,19 +280,19 @@ func TestSchemaAt_NonStringMapKeyRejectsField(t *testing.T) {
 		Types: []gobspect.TypeDecl{
 			{
 				Name:       "IntMap",
-				Kind:       gobspect.KindMap,
+				Kind:       gobspect.TypeMap,
 				TargetType: "map[int]Foo",
 			},
 			{
 				Name: "Foo",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "X", Type: "int"},
 				},
 			},
 			{
 				Name: "Wrapper",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "Data", Type: "map[int]string"},
 					{Name: "Items", Type: "[]int"},
@@ -300,7 +300,7 @@ func TestSchemaAt_NonStringMapKeyRejectsField(t *testing.T) {
 			},
 			{
 				Name:       "NamedSlice",
-				Kind:       gobspect.KindSlice,
+				Kind:       gobspect.TypeSlice,
 				TargetType: "[]int",
 			},
 		},
@@ -357,27 +357,27 @@ func TestSchemaAt_MapProjection(t *testing.T) {
 		Types: []gobspect.TypeDecl{
 			{
 				Name:       "ArrayKeyMap",
-				Kind:       gobspect.KindMap,
+				Kind:       gobspect.TypeMap,
 				TargetType: "map[[4]byte]Item",
 			},
 			{
 				Name:       "NestedKeyMap",
-				Kind:       gobspect.KindMap,
+				Kind:       gobspect.TypeMap,
 				TargetType: "map[map[string]int]Item",
 			},
 			{
 				Name:       "StringKeyMap",
-				Kind:       gobspect.KindMap,
+				Kind:       gobspect.TypeMap,
 				TargetType: "map[string]Item",
 			},
 			{
 				Name:       "IntKeyMap",
-				Kind:       gobspect.KindMap,
+				Kind:       gobspect.TypeMap,
 				TargetType: "map[int]Item",
 			},
 			{
 				Name: "Item",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "Name", Type: "string"},
 					{Name: "Qty", Type: "int"},
@@ -436,14 +436,14 @@ func TestSchemaAt_WildcardDescent(t *testing.T) {
 		Types: []gobspect.TypeDecl{
 			{
 				Name: "Root",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "Resources", Type: "[]Resource"},
 				},
 			},
 			{
 				Name: "Resource",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "Status", Type: "string"},
 					{Name: "Tags", Type: "[]string"},
@@ -490,7 +490,7 @@ func TestSchemaAt_WildcardDescentMapCandidate(t *testing.T) {
 		Types: []gobspect.TypeDecl{
 			{
 				Name: "Root",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "Meta", Type: "map[string]string"},
 					{Name: "Counts", Type: "map[int]int"},
@@ -513,7 +513,7 @@ func TestSchemaAt_FilterAsPredicate(t *testing.T) {
 		Types: []gobspect.TypeDecl{
 			{
 				Name: "Order",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "ID", Type: "int"},
 				},

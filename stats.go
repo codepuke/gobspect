@@ -65,7 +65,7 @@ type TypeStats struct {
 	// Name is the type's name; for a builtin type, its gob name, such as
 	// "int" or "[]byte".
 	Name string `json:"name"`
-	// Kind is the type's kind; KindBuiltin for a builtin type.
+	// Kind is the type's kind; TypeBuiltin for a builtin type.
 	Kind       TypeKind `json:"kind"`
 	ValueCount int      `json:"valueCount"`
 	// BodyBytes is the total body-byte count of the value messages of this
@@ -152,7 +152,7 @@ func (s *Stream) newTypeStats(id int) *TypeStats {
 	if ti, ok := s.TypeByID(id); ok {
 		ts.Name, ts.Kind = ti.Name, ti.Kind
 	} else if name, ok := builtinTypeName(id); ok {
-		ts.Name, ts.Kind = name, KindBuiltin
+		ts.Name, ts.Kind = name, TypeBuiltin
 	}
 	return ts
 }

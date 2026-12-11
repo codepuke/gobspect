@@ -54,7 +54,7 @@ func TestREADME_DecodeTypes(t *testing.T) {
 	require.Len(t, types, 1)
 
 	ti := types[0]
-	assert.Equal(t, gobspect.KindStruct, ti.Kind)
+	assert.Equal(t, gobspect.TypeStruct, ti.Kind)
 	assert.Equal(t, "readmePoint", ti.Name)
 	require.Len(t, ti.Fields, 2)
 	assert.Equal(t, "X", ti.Fields[0].Name)

@@ -446,7 +446,7 @@ func (d *decoder) wireTypeToTypeInfo(id int, def wireTypeDef) (TypeInfo, error) 
 		return TypeInfo{
 			ID:   id,
 			Name: t.Common.Name,
-			Kind: KindArray,
+			Kind: TypeArray,
 			Elem: d.resolveRef(t.Elem),
 			Len:  t.Len,
 		}, nil
@@ -456,7 +456,7 @@ func (d *decoder) wireTypeToTypeInfo(id int, def wireTypeDef) (TypeInfo, error) 
 		return TypeInfo{
 			ID:   id,
 			Name: t.Common.Name,
-			Kind: KindSlice,
+			Kind: TypeSlice,
 			Elem: d.resolveRef(t.Elem),
 		}, nil
 
@@ -465,7 +465,7 @@ func (d *decoder) wireTypeToTypeInfo(id int, def wireTypeDef) (TypeInfo, error) 
 		return TypeInfo{
 			ID:   id,
 			Name: t.Common.Name,
-			Kind: KindMap,
+			Kind: TypeMap,
 			Key:  d.resolveRef(t.Key),
 			Elem: d.resolveRef(t.Elem),
 		}, nil
@@ -479,7 +479,7 @@ func (d *decoder) wireTypeToTypeInfo(id int, def wireTypeDef) (TypeInfo, error) 
 		return TypeInfo{
 			ID:     id,
 			Name:   t.Common.Name,
-			Kind:   KindStruct,
+			Kind:   TypeStruct,
 			Fields: fi,
 		}, nil
 
@@ -487,21 +487,21 @@ func (d *decoder) wireTypeToTypeInfo(id int, def wireTypeDef) (TypeInfo, error) 
 		return TypeInfo{
 			ID:   id,
 			Name: def.GobEncoderT.Common.Name,
-			Kind: KindGobEncoder,
+			Kind: TypeGobEncoder,
 		}, nil
 
 	case def.BinaryMarshalerT != nil:
 		return TypeInfo{
 			ID:   id,
 			Name: def.BinaryMarshalerT.Common.Name,
-			Kind: KindBinaryMarshaler,
+			Kind: TypeBinaryMarshaler,
 		}, nil
 
 	case def.TextMarshalerT != nil:
 		return TypeInfo{
 			ID:   id,
 			Name: def.TextMarshalerT.Common.Name,
-			Kind: KindTextMarshaler,
+			Kind: TypeTextMarshaler,
 		}, nil
 
 	default:

@@ -71,7 +71,7 @@ func namesSink(t *testing.T, out *[]string) gq.Sink {
 				}
 			}
 		}
-		*out = append(*out, gobspect.ValueKind(v))
+		*out = append(*out, v.Kind().String())
 		return nil
 	}
 }

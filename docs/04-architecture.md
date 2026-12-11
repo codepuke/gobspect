@@ -20,10 +20,12 @@ The core output of decoding is a tree of `Value` nodes. This layer preserves eve
 ```go
 type Value interface {
     gobValue()
+    Kind() Kind
+    TypeID() int
 }
 ```
 
-Concrete node types: `StructValue`, `MapValue`, `SliceValue`, `ArrayValue`, `IntValue`, `UintValue`, `FloatValue`, `ComplexValue`, `BoolValue`, `StringValue`, `BytesValue`, `NilValue`, `OpaqueValue`, `InterfaceValue`. Dispatch on them with a type switch. See the API Guide page for the full type definitions.
+Concrete node types: `StructValue`, `MapValue`, `SliceValue`, `ArrayValue`, `IntValue`, `UintValue`, `FloatValue`, `ComplexValue`, `BoolValue`, `StringValue`, `BytesValue`, `NilValue`, `OpaqueValue`, `InterfaceValue`. Dispatch on them with a type switch, or on `Kind()`, which reports the node type as a small enum. See the API Guide page for the full type definitions.
 
 ### Layer 2: presentation
 

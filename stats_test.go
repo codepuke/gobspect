@@ -76,7 +76,7 @@ func TestStats_MatchesMessages(t *testing.T) {
 			for _, ts := range st.ByType {
 				count += ts.ValueCount
 				valueBytes += ts.BodyBytes
-				assert.NotEqual(t, gobspect.KindInvalid, ts.Kind, "type %d", ts.TypeID)
+				assert.NotEqual(t, gobspect.TypeInvalid, ts.Kind, "type %d", ts.TypeID)
 			}
 			assert.Equal(t, len(vals), count, "values across ByType")
 			assert.Equal(t, ft.valueBytes, valueBytes, "BodyBytes across ByType")
@@ -135,12 +135,12 @@ func TestStats_ScalarsByWireType(t *testing.T) {
 		got = append(got, entry{ts.TypeID, ts.Name, ts.Kind, ts.ValueCount})
 	}
 	assert.Equal(t, []entry{
-		{2, "int", gobspect.KindBuiltin, 2},
-		{6, "string", gobspect.KindBuiltin, 2},
-		{5, "[]byte", gobspect.KindBuiltin, 1},
-		{1, "bool", gobspect.KindBuiltin, 1},
-		{4, "float", gobspect.KindBuiltin, 1},
-		{st.ByType[5].TypeID, "streamPoint", gobspect.KindStruct, 1},
+		{2, "int", gobspect.TypeBuiltin, 2},
+		{6, "string", gobspect.TypeBuiltin, 2},
+		{5, "[]byte", gobspect.TypeBuiltin, 1},
+		{1, "bool", gobspect.TypeBuiltin, 1},
+		{4, "float", gobspect.TypeBuiltin, 1},
+		{st.ByType[5].TypeID, "streamPoint", gobspect.TypeStruct, 1},
 	}, got)
 
 	var sb strings.Builder

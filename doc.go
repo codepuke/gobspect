@@ -24,7 +24,8 @@
 // # Value AST
 //
 // [Stream.Values] returns an iterator over [Value] nodes. Each [Value] is one
-// of the concrete node types listed below; use a type switch to dispatch on them:
+// of the concrete node types listed below; use a type switch to dispatch on them,
+// or [Value.Kind] when only the node kind matters:
 //
 //   - [StructValue] — a gob struct with named [Field] entries
 //   - [MapValue] — a gob map with [MapEntry] key/value pairs

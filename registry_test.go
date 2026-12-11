@@ -445,7 +445,7 @@ func TestTextMarshalerWire(t *testing.T) {
 			assert.Equal(t, "encoding.TextMarshaler", ov.DecodedBy)
 			ti, ok := s.TypeByID(65)
 			require.True(t, ok)
-			assert.Equal(t, KindTextMarshaler, ti.Kind)
+			assert.Equal(t, TypeTextMarshaler, ti.Kind)
 		})
 	}
 }

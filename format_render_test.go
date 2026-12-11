@@ -254,11 +254,11 @@ func TestFormat_EscapesWireNames(t *testing.T) {
 func TestFormatSchema_EscapesWireNames(t *testing.T) {
 	t.Parallel()
 	types := []gobspect.TypeInfo{
-		{ID: 64, Name: "T\x1b[2J", Kind: gobspect.KindStruct, Fields: []gobspect.FieldInfo{
+		{ID: 64, Name: "T\x1b[2J", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{
 			{Name: "A\x1b]0;pwn\x07\nB", TypeID: 2},
 			{Name: "E", TypeID: 65},
 		}},
-		{ID: 65, Name: "Enc\n", Kind: gobspect.KindGobEncoder},
+		{ID: 65, Name: "Enc\n", Kind: gobspect.TypeGobEncoder},
 	}
 	schema := gobspect.FormatSchema(types)
 	got := schema.String()

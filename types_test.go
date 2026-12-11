@@ -17,15 +17,15 @@ func TestTypeKind_Text(t *testing.T) {
 		kind gobspect.TypeKind
 		want string
 	}{
-		{gobspect.KindInvalid, "invalid"},
-		{gobspect.KindStruct, "struct"},
-		{gobspect.KindMap, "map"},
-		{gobspect.KindSlice, "slice"},
-		{gobspect.KindArray, "array"},
-		{gobspect.KindGobEncoder, "gob-encoder"},
-		{gobspect.KindBinaryMarshaler, "binary-marshaler"},
-		{gobspect.KindTextMarshaler, "text-marshaler"},
-		{gobspect.KindBuiltin, "builtin"},
+		{gobspect.TypeInvalid, "invalid"},
+		{gobspect.TypeStruct, "struct"},
+		{gobspect.TypeMap, "map"},
+		{gobspect.TypeSlice, "slice"},
+		{gobspect.TypeArray, "array"},
+		{gobspect.TypeGobEncoder, "gob-encoder"},
+		{gobspect.TypeBinaryMarshaler, "binary-marshaler"},
+		{gobspect.TypeTextMarshaler, "text-marshaler"},
+		{gobspect.TypeBuiltin, "builtin"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.want, func(t *testing.T) {
@@ -46,7 +46,7 @@ func TestTypeKind_Text(t *testing.T) {
 func TestTypeKind_ZeroIsInvalid(t *testing.T) {
 	t.Parallel()
 	var k gobspect.TypeKind
-	assert.Equal(t, gobspect.KindInvalid, k)
+	assert.Equal(t, gobspect.TypeInvalid, k)
 	assert.Equal(t, "invalid", gobspect.TypeInfo{}.Kind.String())
 }
 
@@ -65,17 +65,79 @@ func TestTypeKind_TextErrors(t *testing.T) {
 	}
 }
 
+// TestValue_Kind checks that every node type reports its own kind, with a
+// String form that round-trips through MarshalText and UnmarshalText.
+func TestValue_Kind(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		v    gobspect.Value
+		kind gobspect.Kind
+		want string
+	}{
+		{gobspect.StructValue{}, gobspect.KindStruct, "struct"},
+		{gobspect.MapValue{}, gobspect.KindMap, "map"},
+		{gobspect.SliceValue{}, gobspect.KindSlice, "slice"},
+		{gobspect.ArrayValue{}, gobspect.KindArray, "array"},
+		{gobspect.IntValue{}, gobspect.KindInt, "int"},
+		{gobspect.UintValue{}, gobspect.KindUint, "uint"},
+		{gobspect.FloatValue{}, gobspect.KindFloat, "float"},
+		{gobspect.ComplexValue{}, gobspect.KindComplex, "complex"},
+		{gobspect.BoolValue{}, gobspect.KindBool, "bool"},
+		{gobspect.StringValue{}, gobspect.KindString, "string"},
+		{gobspect.BytesValue{}, gobspect.KindBytes, "bytes"},
+		{gobspect.NilValue{}, gobspect.KindNil, "nil"},
+		{gobspect.InterfaceValue{}, gobspect.KindInterface, "interface"},
+		{gobspect.OpaqueValue{}, gobspect.KindOpaque, "opaque"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.kind, tt.v.Kind())
+			assert.Equal(t, tt.want, tt.kind.String())
+			text, err := tt.kind.MarshalText()
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, string(text))
+			var back gobspect.Kind
+			require.NoError(t, back.UnmarshalText(text))
+			assert.Equal(t, tt.kind, back)
+			composite := tt.kind == gobspect.KindStruct || tt.kind == gobspect.KindMap ||
+				tt.kind == gobspect.KindSlice || tt.kind == gobspect.KindArray
+			assert.Equal(t, composite, tt.kind.IsComposite())
+		})
+	}
+}
+
+// TestKind_InvalidAndJSON covers the zero Kind, values outside the defined
+// kinds, and the JSON form.
+func TestKind_InvalidAndJSON(t *testing.T) {
+	t.Parallel()
+	var zero gobspect.Kind
+	assert.Equal(t, gobspect.KindInvalid, zero)
+	assert.Equal(t, "invalid", zero.String())
+	assert.Equal(t, "Kind(200)", gobspect.Kind(200).String())
+	_, err := gobspect.Kind(200).MarshalText()
+	assert.Error(t, err)
+	var k gobspect.Kind
+	for _, text := range []string{"", "Struct", "unknown", "3"} {
+		assert.Error(t, k.UnmarshalText([]byte(text)), "text %q", text)
+	}
+
+	out, err := json.Marshal(map[string]gobspect.Kind{"k": gobspect.KindOpaque})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"k":"opaque"}`, string(out))
+}
+
 // TestTypeInfo_JSON checks the JSON shape of TypeInfo: lowercase keys like
 // Schema.JSON's, the kind as a string, and kind-specific keys omitted where
 // they do not apply.
 func TestTypeInfo_JSON(t *testing.T) {
 	t.Parallel()
 	types := []gobspect.TypeInfo{
-		{ID: 65, Name: "Point", Kind: gobspect.KindStruct, Fields: []gobspect.FieldInfo{{Name: "X", TypeID: 2}}},
-		{ID: 66, Name: "map[string]int", Kind: gobspect.KindMap,
+		{ID: 65, Name: "Point", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "X", TypeID: 2}}},
+		{ID: 66, Name: "map[string]int", Kind: gobspect.TypeMap,
 			Key: &gobspect.TypeRef{ID: 6, Name: "string"}, Elem: &gobspect.TypeRef{ID: 2, Name: "int"}},
-		{ID: 67, Name: "[2]Point", Kind: gobspect.KindArray, Elem: &gobspect.TypeRef{ID: 65, Name: "Point"}, Len: 2},
-		{ID: 68, Name: "Time", Kind: gobspect.KindGobEncoder},
+		{ID: 67, Name: "[2]Point", Kind: gobspect.TypeArray, Elem: &gobspect.TypeRef{ID: 65, Name: "Point"}, Len: 2},
+		{ID: 68, Name: "Time", Kind: gobspect.TypeGobEncoder},
 	}
 	got, err := json.Marshal(types)
 	require.NoError(t, err)

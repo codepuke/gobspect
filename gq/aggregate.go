@@ -164,7 +164,7 @@ func Aggregate(results iter.Seq2[gobspect.Value, error], op AggregateOp, value q
 		}
 		i, f, isInt, ok := toNumeric(target)
 		if !ok {
-			return AggregateResult{}, fmt.Errorf("%w: %s", ErrNonNumeric, gobspect.ValueKind(target))
+			return AggregateResult{}, fmt.Errorf("%w: %s", ErrNonNumeric, kindOf(target))
 		}
 		if isInt {
 			acc.pushInt(i)
@@ -333,6 +333,15 @@ func toNumeric(v gobspect.Value) (i int128, f float64, isInt, ok bool) {
 		return int128{}, n.V, false, true
 	}
 	return int128{}, 0, false, false
+}
+
+// kindOf names the kind of v's concrete value, inside any interface layers,
+// for an error message. A Go nil Value is "nil".
+func kindOf(v gobspect.Value) gobspect.Kind {
+	if v = gobspect.Unwrap(v); v == nil {
+		return gobspect.KindNil
+	}
+	return v.Kind()
 }
 
 // formatFloat renders a numeric accumulator compactly. Integer-valued floats

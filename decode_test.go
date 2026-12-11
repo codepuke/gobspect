@@ -72,7 +72,7 @@ func TestDecodeTypes_SimpleStruct(t *testing.T) {
 	require.Len(t, types, 1)
 	ti := types[0]
 	assert.Equal(t, "Point", ti.Name)
-	assert.Equal(t, gobspect.KindStruct, ti.Kind)
+	assert.Equal(t, gobspect.TypeStruct, ti.Kind)
 	require.Len(t, ti.Fields, 2)
 	assert.Equal(t, "X", ti.Fields[0].Name)
 	assert.Equal(t, "Y", ti.Fields[1].Name)
@@ -98,12 +98,12 @@ func TestDecodeTypes_NestedStruct(t *testing.T) {
 
 	pt, ok := byName["Point"]
 	require.True(t, ok, "expected TypeInfo for Point")
-	assert.Equal(t, gobspect.KindStruct, pt.Kind)
+	assert.Equal(t, gobspect.TypeStruct, pt.Kind)
 	require.Len(t, pt.Fields, 2)
 
 	np, ok := byName["NamedPoint"]
 	require.True(t, ok, "expected TypeInfo for NamedPoint")
-	assert.Equal(t, gobspect.KindStruct, np.Kind)
+	assert.Equal(t, gobspect.TypeStruct, np.Kind)
 	require.Len(t, np.Fields, 2)
 	assert.Equal(t, "Name", np.Fields[0].Name)
 	assert.Equal(t, "Pt", np.Fields[1].Name)
@@ -120,7 +120,7 @@ func TestDecodeTypes_Slice(t *testing.T) {
 
 	require.Len(t, types, 1)
 	ti := types[0]
-	assert.Equal(t, gobspect.KindSlice, ti.Kind)
+	assert.Equal(t, gobspect.TypeSlice, ti.Kind)
 	require.NotNil(t, ti.Elem)
 	assert.Equal(t, 2, ti.Elem.ID) // int type ID
 	assert.Equal(t, "int", ti.Elem.Name)
@@ -135,7 +135,7 @@ func TestDecodeTypes_Map(t *testing.T) {
 
 	require.Len(t, types, 1)
 	ti := types[0]
-	assert.Equal(t, gobspect.KindMap, ti.Kind)
+	assert.Equal(t, gobspect.TypeMap, ti.Kind)
 	require.NotNil(t, ti.Key)
 	require.NotNil(t, ti.Elem)
 	assert.Equal(t, 6, ti.Key.ID) // string type ID
@@ -153,7 +153,7 @@ func TestDecodeTypes_Array(t *testing.T) {
 
 	require.Len(t, types, 1)
 	ti := types[0]
-	assert.Equal(t, gobspect.KindArray, ti.Kind)
+	assert.Equal(t, gobspect.TypeArray, ti.Kind)
 	assert.Equal(t, 4, ti.Len)
 	require.NotNil(t, ti.Elem)
 	assert.Equal(t, 2, ti.Elem.ID) // int type ID
@@ -378,7 +378,7 @@ func TestDecodeTypes_ElemRefResolved(t *testing.T) {
 
 	tags, ok := byName["Tags"]
 	require.True(t, ok)
-	assert.Equal(t, gobspect.KindSlice, tags.Kind)
+	assert.Equal(t, gobspect.TypeSlice, tags.Kind)
 	require.NotNil(t, tags.Elem)
 
 	// Elem ID should match Point's ID, and name should be resolved.

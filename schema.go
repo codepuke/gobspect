@@ -23,7 +23,7 @@ type Schema struct {
 type TypeDecl struct {
 	Name       string
 	Kind       TypeKind
-	Fields     []FieldDecl // Populated if Kind is KindStruct
+	Fields     []FieldDecl // Populated if Kind is TypeStruct
 	TargetType string      // Target expression for slices, maps, arrays
 	Annotation string      // Opaque type annotations (GobEncoder, etc.)
 }
@@ -131,7 +131,7 @@ func schemaJSONPayload(s *Schema) []map[string]any {
 			"kind": t.Kind.String(),
 		}
 		switch t.Kind {
-		case KindStruct:
+		case TypeStruct:
 			fields := make([]map[string]any, 0, len(t.Fields))
 			for _, f := range t.Fields {
 				m := map[string]any{"name": f.Name, "type": f.Type}
@@ -141,9 +141,9 @@ func schemaJSONPayload(s *Schema) []map[string]any {
 				fields = append(fields, m)
 			}
 			entry["fields"] = fields
-		case KindSlice, KindArray, KindMap:
+		case TypeSlice, TypeArray, TypeMap:
 			entry["target"] = t.TargetType
-		case KindGobEncoder, KindBinaryMarshaler, KindTextMarshaler:
+		case TypeGobEncoder, TypeBinaryMarshaler, TypeTextMarshaler:
 			entry["annotation"] = t.Annotation
 		}
 		out = append(out, entry)
@@ -175,7 +175,7 @@ func schemaFormatTo(w io.Writer, s *Schema, cfg *formatConfig) error {
 		name := clr.TypeHeader.Apply(escape.Name(t.Name))
 		keyword := clr.Number.Apply("type") + " "
 		switch t.Kind {
-		case KindStruct:
+		case TypeStruct:
 			if len(t.Fields) == 0 {
 				b.WriteString(keyword + name + " struct{}")
 				break
@@ -199,9 +199,9 @@ func schemaFormatTo(w io.Writer, s *Schema, cfg *formatConfig) error {
 				b.WriteString("\n")
 			}
 			b.WriteString(clr.CloseBrace.Apply("}"))
-		case KindMap, KindSlice, KindArray:
+		case TypeMap, TypeSlice, TypeArray:
 			b.WriteString(keyword + name + " " + escape.Name(t.TargetType))
-		case KindGobEncoder, KindBinaryMarshaler, KindTextMarshaler:
+		case TypeGobEncoder, TypeBinaryMarshaler, TypeTextMarshaler:
 			b.WriteString(keyword + name + " " + clr.OpaquePrefix.Apply("// "+escape.Name(t.Annotation)))
 		default:
 			b.WriteString(clr.OpaquePrefix.Apply("// type " + escape.Name(t.Name)))
@@ -312,13 +312,13 @@ func (b *schemaBuilder) build() *Schema {
 func (b *schemaBuilder) hintComposite(ti TypeInfo, name string) {
 	var keyName, elemName string
 	switch ti.Kind {
-	case KindSlice:
+	case TypeSlice:
 		elemName, _ = strings.CutPrefix(name, "[]")
-	case KindArray:
+	case TypeArray:
 		if i := strings.IndexByte(name, ']'); strings.HasPrefix(name, "[") && i > 0 {
 			elemName = name[i+1:]
 		}
-	case KindMap:
+	case TypeMap:
 		rest, ok := strings.CutPrefix(name, "map[")
 		if !ok {
 			return
@@ -367,7 +367,7 @@ func (b *schemaBuilder) decl(id int) TypeDecl {
 	ti := b.byID[id]
 	d := TypeDecl{Name: b.declName[id], Kind: ti.Kind}
 	switch ti.Kind {
-	case KindStruct:
+	case TypeStruct:
 		for _, f := range ti.Fields {
 			d.Fields = append(d.Fields, FieldDecl{
 				Name:       f.Name,
@@ -375,7 +375,7 @@ func (b *schemaBuilder) decl(id int) TypeDecl {
 				Annotation: b.annotation(f.TypeID),
 			})
 		}
-	case KindMap, KindSlice, KindArray:
+	case TypeMap, TypeSlice, TypeArray:
 		if t, ok := b.target[id]; ok {
 			d.TargetType = t
 		} else {
@@ -391,11 +391,11 @@ func (b *schemaBuilder) decl(id int) TypeDecl {
 // for every other type.
 func (b *schemaBuilder) annotation(id int) string {
 	switch b.byID[id].Kind {
-	case KindGobEncoder:
+	case TypeGobEncoder:
 		return "GobEncoder"
-	case KindBinaryMarshaler:
+	case TypeBinaryMarshaler:
 		return "BinaryMarshaler"
-	case KindTextMarshaler:
+	case TypeTextMarshaler:
 		return "TextMarshaler"
 	}
 	return ""
@@ -450,7 +450,7 @@ func (b *schemaBuilder) ref(id int, fallback string, depth int) string {
 // inline returns the inline expression of an anonymous composite or struct
 // literal.
 func (b *schemaBuilder) inline(ti TypeInfo, depth int) string {
-	if ti.Kind != KindStruct {
+	if ti.Kind != TypeStruct {
 		return b.composite(ti, depth)
 	}
 	if len(ti.Fields) == 0 {
@@ -466,11 +466,11 @@ func (b *schemaBuilder) inline(ti TypeInfo, depth int) string {
 // composite returns the expression a map, slice or array type stands for.
 func (b *schemaBuilder) composite(ti TypeInfo, depth int) string {
 	switch ti.Kind {
-	case KindMap:
+	case TypeMap:
 		return "map[" + b.typeRef(ti.Key, depth+1) + "]" + b.typeRef(ti.Elem, depth+1)
-	case KindSlice:
+	case TypeSlice:
 		return "[]" + b.typeRef(ti.Elem, depth+1)
-	case KindArray:
+	case TypeArray:
 		return "[" + strconv.Itoa(ti.Len) + "]" + b.typeRef(ti.Elem, depth+1)
 	}
 	return "?"
@@ -519,9 +519,9 @@ func (b *schemaBuilder) declare(id int, hint string) string {
 // struct literals. hint is the name ti has in its parent's reflect name.
 func isInlineType(ti TypeInfo, hint string) bool {
 	switch ti.Kind {
-	case KindMap, KindSlice, KindArray:
+	case TypeMap, TypeSlice, TypeArray:
 		return true
-	case KindStruct:
+	case TypeStruct:
 		return isStructLiteral(ti.Name) || ti.Name == "" && isStructLiteral(hint)
 	}
 	return false

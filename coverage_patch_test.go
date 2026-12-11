@@ -42,8 +42,8 @@ func TestParseBytesFormat(t *testing.T) {
 // TestSchemaTypeByName exercises the lookup method.
 func TestSchemaTypeByName(t *testing.T) {
 	schema := gobspect.FormatSchema([]gobspect.TypeInfo{
-		{ID: 65, Name: "Alpha", Kind: gobspect.KindStruct, Fields: []gobspect.FieldInfo{{Name: "X", TypeID: 2}}},
-		{ID: 66, Name: "Beta", Kind: gobspect.KindSlice, Elem: &gobspect.TypeRef{ID: 6, Name: "string"}},
+		{ID: 65, Name: "Alpha", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "X", TypeID: 2}}},
+		{ID: 66, Name: "Beta", Kind: gobspect.TypeSlice, Elem: &gobspect.TypeRef{ID: 6, Name: "string"}},
 	})
 	alpha, ok := schema.TypeByName("Alpha")
 	require.True(t, ok)

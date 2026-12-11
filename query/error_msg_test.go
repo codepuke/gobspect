@@ -14,7 +14,7 @@ func TestSchemaAt_MisleadingErrors(t *testing.T) {
 		Types: []gobspect.TypeDecl{
 			{
 				Name: "Order",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "ID", Type: "int"},
 					{Name: "Items", Type: "[]LineItem"},
@@ -23,14 +23,14 @@ func TestSchemaAt_MisleadingErrors(t *testing.T) {
 			},
 			{
 				Name: "LineItem",
-				Kind: gobspect.KindStruct,
+				Kind: gobspect.TypeStruct,
 				Fields: []gobspect.FieldDecl{
 					{Name: "Price", Type: "float"},
 				},
 			},
 			{
 				Name:       "NamedSlice",
-				Kind:       gobspect.KindSlice,
+				Kind:       gobspect.TypeSlice,
 				TargetType: "[]int",
 			},
 		},

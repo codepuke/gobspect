@@ -32,21 +32,21 @@ import (
 func holderTypes() []gobspect.TypeInfo {
 	ref := func(id int) *gobspect.TypeRef { return &gobspect.TypeRef{ID: id} }
 	return []gobspect.TypeInfo{
-		{ID: 64, Name: "Holder", Kind: gobspect.KindStruct, Fields: []gobspect.FieldInfo{
+		{ID: 64, Name: "Holder", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{
 			{Name: "M", TypeID: 66}, {Name: "Items", TypeID: 68}, {Name: "Arr", TypeID: 71},
 			{Name: "Anon", TypeID: 72}, {Name: "PT", TypeID: 74}, {Name: "MS", TypeID: 77},
 		}},
-		{ID: 66, Name: "map[main.zzKey]string", Kind: gobspect.KindMap, Key: ref(65), Elem: ref(6)},
-		{ID: 65, Kind: gobspect.KindStruct, Fields: []gobspect.FieldInfo{{Name: "A", TypeID: 2}, {Name: "B", TypeID: 2}}},
-		{ID: 68, Name: "[]main.Item", Kind: gobspect.KindSlice, Elem: ref(67)},
-		{ID: 67, Name: "Item", Kind: gobspect.KindStruct, Fields: []gobspect.FieldInfo{{Name: "N", TypeID: 6}}},
-		{ID: 71, Name: "[2]main.Inner", Kind: gobspect.KindArray, Elem: ref(70), Len: 2},
-		{ID: 70, Kind: gobspect.KindStruct, Fields: []gobspect.FieldInfo{{Name: "Q", TypeID: 2}}},
-		{ID: 72, Name: "struct { X int }", Kind: gobspect.KindStruct, Fields: []gobspect.FieldInfo{{Name: "X", TypeID: 2}}},
-		{ID: 74, Kind: gobspect.KindGobEncoder},
-		{ID: 77, Name: "map[struct { K int }][]main.Inner", Kind: gobspect.KindMap, Key: ref(75), Elem: ref(76)},
-		{ID: 75, Kind: gobspect.KindStruct, Fields: []gobspect.FieldInfo{{Name: "K", TypeID: 2}}},
-		{ID: 76, Kind: gobspect.KindSlice, Elem: ref(70)},
+		{ID: 66, Name: "map[main.zzKey]string", Kind: gobspect.TypeMap, Key: ref(65), Elem: ref(6)},
+		{ID: 65, Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "A", TypeID: 2}, {Name: "B", TypeID: 2}}},
+		{ID: 68, Name: "[]main.Item", Kind: gobspect.TypeSlice, Elem: ref(67)},
+		{ID: 67, Name: "Item", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "N", TypeID: 6}}},
+		{ID: 71, Name: "[2]main.Inner", Kind: gobspect.TypeArray, Elem: ref(70), Len: 2},
+		{ID: 70, Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "Q", TypeID: 2}}},
+		{ID: 72, Name: "struct { X int }", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "X", TypeID: 2}}},
+		{ID: 74, Kind: gobspect.TypeGobEncoder},
+		{ID: 77, Name: "map[struct { K int }][]main.Inner", Kind: gobspect.TypeMap, Key: ref(75), Elem: ref(76)},
+		{ID: 75, Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "K", TypeID: 2}}},
+		{ID: 76, Kind: gobspect.TypeSlice, Elem: ref(70)},
 	}
 }
 
@@ -90,15 +90,15 @@ func TestFormatSchema_SyntheticNameCollisions(t *testing.T) {
 	t.Parallel()
 	ref := func(id int) *gobspect.TypeRef { return &gobspect.TypeRef{ID: id} }
 	types := []gobspect.TypeInfo{
-		{ID: 64, Name: "Root", Kind: gobspect.KindStruct, Fields: []gobspect.FieldInfo{
+		{ID: 64, Name: "Root", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{
 			{Name: "A", TypeID: 66}, {Name: "B", TypeID: 68},
 		}},
-		{ID: 70, Name: "Key", Kind: gobspect.KindStruct},
-		{ID: 71, Name: "b.Key", Kind: gobspect.KindStruct},
-		{ID: 66, Name: "map[a.Key]int", Kind: gobspect.KindMap, Key: ref(65), Elem: ref(2)},
-		{ID: 65, Kind: gobspect.KindStruct},
-		{ID: 68, Name: "map[b.Key]int", Kind: gobspect.KindMap, Key: ref(67), Elem: ref(2)},
-		{ID: 67, Kind: gobspect.KindStruct},
+		{ID: 70, Name: "Key", Kind: gobspect.TypeStruct},
+		{ID: 71, Name: "b.Key", Kind: gobspect.TypeStruct},
+		{ID: 66, Name: "map[a.Key]int", Kind: gobspect.TypeMap, Key: ref(65), Elem: ref(2)},
+		{ID: 65, Kind: gobspect.TypeStruct},
+		{ID: 68, Name: "map[b.Key]int", Kind: gobspect.TypeMap, Key: ref(67), Elem: ref(2)},
+		{ID: 67, Kind: gobspect.TypeStruct},
 	}
 	schema := gobspect.FormatSchema(types)
 	root, ok := schema.TypeByName("Root")
@@ -118,12 +118,12 @@ func TestFormatSchema_AnonymousCycles(t *testing.T) {
 	t.Parallel()
 	ref := func(id int) *gobspect.TypeRef { return &gobspect.TypeRef{ID: id} }
 	types := []gobspect.TypeInfo{
-		{ID: 64, Name: "Root", Kind: gobspect.KindStruct, Fields: []gobspect.FieldInfo{
+		{ID: 64, Name: "Root", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{
 			{Name: "Self", TypeID: 65}, {Name: "Pair", TypeID: 66}, {Name: "Other", TypeID: 67},
 		}},
-		{ID: 65, Kind: gobspect.KindSlice, Elem: ref(65)},
-		{ID: 66, Kind: gobspect.KindSlice, Elem: ref(67)},
-		{ID: 67, Kind: gobspect.KindMap, Key: ref(6), Elem: ref(66)},
+		{ID: 65, Kind: gobspect.TypeSlice, Elem: ref(65)},
+		{ID: 66, Kind: gobspect.TypeSlice, Elem: ref(67)},
+		{ID: 67, Kind: gobspect.TypeMap, Key: ref(6), Elem: ref(66)},
 	}
 	got := gobspect.FormatSchema(types).String()
 	assert.Equal(t, strings.Join([]string{
@@ -146,14 +146,14 @@ func TestFormatSchema_LongAnonymousChain(t *testing.T) {
 	t.Parallel()
 	const n = 500
 	types := []gobspect.TypeInfo{
-		{ID: 64, Name: "Root", Kind: gobspect.KindStruct, Fields: []gobspect.FieldInfo{{Name: "F", TypeID: 65}}},
+		{ID: 64, Name: "Root", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "F", TypeID: 65}}},
 	}
 	for i := range n {
 		elem := 66 + i
 		if i == n-1 {
 			elem = 2
 		}
-		types = append(types, gobspect.TypeInfo{ID: 65 + i, Kind: gobspect.KindSlice, Elem: &gobspect.TypeRef{ID: elem}})
+		types = append(types, gobspect.TypeInfo{ID: 65 + i, Kind: gobspect.TypeSlice, Elem: &gobspect.TypeRef{ID: elem}})
 	}
 	schema := gobspect.FormatSchema(types)
 	out := schema.String()
