@@ -65,7 +65,7 @@ Segments are separated by `.`.
 
 An empty path (`""`) resolves to the root value itself.
 
-`InterfaceValue` nodes are unwrapped transparently: you do not need to add extra segments to step through an interface wrapper. This applies during navigation, to map keys (a `map[any]T` whose keys are strings navigates like `map[string]T`), and to returned values — results are the inner concrete values.
+`InterfaceValue` nodes are unwrapped transparently, however deeply they nest (an `any` holding an `any`): you do not need to add extra segments to step through an interface wrapper. This applies during navigation, in filters and projections, to map keys (a `map[any]T` whose keys are strings navigates like `map[string]T`), and to returned values — results are the inner concrete values. A nil interface behaves as `NilValue`.
 
 `Get` returns the **first match of `All`** in document order, evaluated lazily: a fan-out segment (`*`, a filter, or `..`) tries later elements when the rest of the path fails on earlier ones.
 

@@ -62,7 +62,7 @@ func MustAll(root gobspect.Value, expr string) []gobspect.Value {
 // matching value and returns false as soon as yield returns false (early
 // termination). Returns false if the caller requested an early stop.
 func allWalkSeq(cur gobspect.Value, segs []segment, yield func(gobspect.Value) bool) bool {
-	cur = unwrapInterface(cur)
+	cur = gobspect.Unwrap(cur)
 	if cur == nil {
 		return true
 	}
@@ -158,7 +158,7 @@ func applyFiltersToNodeSeq(v gobspect.Value, segs []segment, yield func(gobspect
 	}
 	i := 0
 	for i < len(segs) && segs[i].kind == segFilter {
-		if !matchesFilter(unwrapInterface(v), segs[i]) {
+		if !matchesFilter(gobspect.Unwrap(v), segs[i]) {
 			return true
 		}
 		i++
@@ -169,7 +169,7 @@ func applyFiltersToNodeSeq(v gobspect.Value, segs []segment, yield func(gobspect
 // allWalk recursively evaluates segs against cur, collecting all matching
 // values. Wildcards and filters fan out; other segments narrow to one branch.
 func allWalk(cur gobspect.Value, segs []segment) []gobspect.Value {
-	cur = unwrapInterface(cur)
+	cur = gobspect.Unwrap(cur)
 	if cur == nil {
 		return nil
 	}
@@ -272,7 +272,7 @@ func applyFiltersToNode(v gobspect.Value, segs []segment) []gobspect.Value {
 	// Walk through consecutive leading filter segments.
 	i := 0
 	for i < len(segs) && segs[i].kind == segFilter {
-		if !matchesFilter(unwrapInterface(v), segs[i]) {
+		if !matchesFilter(gobspect.Unwrap(v), segs[i]) {
 			return nil
 		}
 		i++
@@ -288,7 +288,7 @@ func applyFiltersToNode(v gobspect.Value, segs []segment) []gobspect.Value {
 // MapValue → entry values. InterfaceValue is unwrapped before dispatch.
 // Returns nil for scalars, OpaqueValue, NilValue, and nil input.
 func descendAll(v gobspect.Value) []gobspect.Value {
-	v = unwrapInterface(v)
+	v = gobspect.Unwrap(v)
 	if v == nil {
 		return nil
 	}

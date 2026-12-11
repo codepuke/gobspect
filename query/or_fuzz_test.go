@@ -107,7 +107,7 @@ func exerciseMatching(t *testing.T, p Path, rng *rand.Rand) {
 	}
 
 	for _, v := range randomValues {
-		v = unwrapInterface(v)
+		v = gobspect.Unwrap(v)
 		for _, seg := range p.segs {
 			if seg.kind != segFilter || len(seg.orAlts) == 0 {
 				continue

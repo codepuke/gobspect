@@ -58,7 +58,7 @@ func MustGet(root gobspect.Value, expr string) gobspect.Value {
 func walkGetPath(root gobspect.Value, segs []segment) (gobspect.Value, bool, int) {
 	cur := root
 	for i, seg := range segs {
-		cur = unwrapInterface(cur)
+		cur = gobspect.Unwrap(cur)
 		if cur == nil {
 			return nil, false, i
 		}
@@ -138,20 +138,11 @@ func segString(s segment) string {
 	}
 }
 
-// unwrapInterface peels off a single InterfaceValue wrapper, returning the
-// inner value. Returns v unchanged for any other type.
-func unwrapInterface(v gobspect.Value) gobspect.Value {
-	if iv, ok := v.(gobspect.InterfaceValue); ok {
-		return iv.Value
-	}
-	return v
-}
-
-// keyString extracts the string form of a map key, unwrapping a single
-// InterfaceValue wrapper first (interface-keyed maps such as map[any]T
+// keyString extracts the string form of a map key, unwrapping any
+// InterfaceValue wrappers first (interface-keyed maps such as map[any]T
 // deliver their keys wrapped). Returns ("", false) for non-string keys.
 func keyString(k gobspect.Value) (string, bool) {
-	if sv, ok := unwrapInterface(k).(gobspect.StringValue); ok {
+	if sv, ok := gobspect.Unwrap(k).(gobspect.StringValue); ok {
 		return sv.V, true
 	}
 	return "", false
@@ -247,14 +238,14 @@ func collectFiltered(v gobspect.Value, seg segment) ([]gobspect.Value, bool) {
 	case gobspect.SliceValue, gobspect.ArrayValue, gobspect.MapValue:
 		var out []gobspect.Value
 		for _, elem := range collectAll(v) {
-			if matchesFilter(unwrapInterface(elem), seg) {
+			if matchesFilter(gobspect.Unwrap(elem), seg) {
 				out = append(out, elem)
 			}
 		}
 		return out, true
 	}
 	// Not a collection — apply the filter to v itself as a predicate.
-	if matchesFilter(unwrapInterface(v), seg) {
+	if matchesFilter(gobspect.Unwrap(v), seg) {
 		return []gobspect.Value{v}, true
 	}
 	return nil, true

@@ -42,16 +42,18 @@ func buildProjection(v gobspect.Value, fields []string) gobspect.Value {
 
 // resolveProjectionField looks up a single projection field name, which may
 // contain "/" separators for nested navigation. Returns the column name (last
-// component) and the resolved value (NilValue if any step misses).
+// component) and the resolved value (NilValue if any step misses). Interface
+// wrappers are unwrapped before every step and on the resolved value, exactly
+// as in ordinary navigation.
 func resolveProjectionField(v gobspect.Value, name string) (string, gobspect.Value) {
 	components := strings.Split(name, "/")
 	cur := v
 	for _, c := range components {
-		next, ok := stepField(cur, c)
+		next, ok := stepField(gobspect.Unwrap(cur), c)
 		if !ok {
 			return components[len(components)-1], gobspect.NilValue{}
 		}
 		cur = next
 	}
-	return components[len(components)-1], cur
+	return components[len(components)-1], gobspect.Unwrap(cur)
 }

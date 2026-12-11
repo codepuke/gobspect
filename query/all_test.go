@@ -680,7 +680,7 @@ func TestAllWalkStepIndexFails(t *testing.T) {
 // TestAllWalkNilInterfaceInner verifies allWalk returns nil when it encounters
 // an InterfaceValue whose inner Value is nil, rather than panicking.
 func TestAllWalkNilInterfaceInner(t *testing.T) {
-	// An InterfaceValue wrapping nil; unwrapInterface returns nil.
+	// An InterfaceValue wrapping nil unwraps to NilValue, which has no fields.
 	nilWrapped := gobspect.InterfaceValue{TypeName: "T", Value: nil}
 	root := makeStruct("Root", makeField("Child", nilWrapped))
 	got := All(root, "Child.Field")

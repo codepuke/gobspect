@@ -796,8 +796,8 @@ func TestSegStringDefaultCase(t *testing.T) {
 // TestWalkGetPathNilInterfaceInner verifies walkGetPath returns (nil, false) when
 // it encounters a nil value mid-path (unwrapped InterfaceValue with nil inner).
 func TestWalkGetPathNilInterfaceInner(t *testing.T) {
-	// An InterfaceValue whose Value is nil — unwrapInterface returns nil, so the
-	// next segment check must detect cur==nil and return false.
+	// An InterfaceValue whose Value is nil unwraps to NilValue, which has no
+	// fields, so the next segment fails to resolve.
 	nilWrapped := gobspect.InterfaceValue{TypeName: "T", Value: nil}
 	root := makeStruct("Root", makeField("Child", nilWrapped))
 	_, ok := Get(root, "Child.Field")

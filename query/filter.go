@@ -46,7 +46,7 @@ func matchesFilter(v gobspect.Value, seg segment) bool {
 		if fv == nil {
 			return false
 		}
-		fv = unwrapInterface(fv)
+		fv = gobspect.Unwrap(fv)
 		switch col := fv.(type) {
 		case gobspect.SliceValue:
 			return !anyElemMatchesGlob(col.Elems, seg.filterPattern)
@@ -71,7 +71,7 @@ func matchesFilter(v gobspect.Value, seg segment) bool {
 		if fv == nil {
 			return false
 		}
-		fv = unwrapInterface(fv)
+		fv = gobspect.Unwrap(fv)
 		switch col := fv.(type) {
 		case gobspect.SliceValue:
 			return anyElemMatchesGlob(col.Elems, seg.filterPattern)
@@ -97,7 +97,7 @@ func matchesFilter(v gobspect.Value, seg segment) bool {
 		if fv == nil {
 			return false
 		}
-		fv = unwrapInterface(fv)
+		fv = gobspect.Unwrap(fv)
 		// BoolValue: only == is supported; use the pre-parsed bool value.
 		if bv, ok := fv.(gobspect.BoolValue); ok {
 			if seg.filterOp != filterOpNumEq {
@@ -246,7 +246,7 @@ func integerPatternBeyond(pattern string) (valueLess, ok bool) {
 // (after unwrapping InterfaceValue) whose V matches the glob pattern.
 func anyElemMatchesGlob(elems []gobspect.Value, pattern string) bool {
 	for _, e := range elems {
-		inner := unwrapInterface(e)
+		inner := gobspect.Unwrap(e)
 		if sv, ok := inner.(gobspect.StringValue); ok {
 			if matched, err := path.Match(pattern, sv.V); err == nil && matched {
 				return true
@@ -304,7 +304,7 @@ func fieldAsString(v gobspect.Value, name string) (string, bool) {
 	case gobspect.StructValue:
 		for _, f := range n.Fields {
 			if f.Name == name {
-				inner := unwrapInterface(f.Value)
+				inner := gobspect.Unwrap(f.Value)
 				if sv, ok := inner.(gobspect.StringValue); ok {
 					return sv.V, true
 				}
@@ -314,7 +314,7 @@ func fieldAsString(v gobspect.Value, name string) (string, bool) {
 	case gobspect.MapValue:
 		for _, e := range n.Entries {
 			if k, ok := keyString(e.Key); ok && k == name {
-				inner := unwrapInterface(e.Value)
+				inner := gobspect.Unwrap(e.Value)
 				if sv, ok := inner.(gobspect.StringValue); ok {
 					return sv.V, true
 				}

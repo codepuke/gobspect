@@ -33,9 +33,10 @@
 //     slashes — so use "Address.Zip" for single-value nested navigation.
 //
 // An empty path resolves to the root value (identity).
-// InterfaceValue nodes are unwrapped transparently at every step — during
-// navigation, when matching map keys (e.g. a map[any]T whose keys are
-// strings), and in returned values.
+// InterfaceValue nodes are unwrapped transparently at every step, however
+// deeply they nest (see [gobspect.Unwrap]) — during navigation, in filters and
+// projections, when matching map keys (e.g. a map[any]T whose keys are
+// strings), and in returned values. A nil interface behaves as NilValue.
 // Out-of-bounds indices return (nil, false) rather than panicking.
 //
 // # One-off functions

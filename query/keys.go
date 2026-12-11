@@ -38,7 +38,7 @@ func Keys(root gobspect.Value, expr string) ([]string, bool) {
 
 // keysOf returns the navigable keys of v, unwrapping InterfaceValue first.
 func keysOf(v gobspect.Value) ([]string, bool) {
-	v = unwrapInterface(v)
+	v = gobspect.Unwrap(v)
 	switch n := v.(type) {
 	case gobspect.StructValue:
 		if len(n.Fields) == 0 {
