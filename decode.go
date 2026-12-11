@@ -282,7 +282,8 @@ func (sd *streamDecoder) continueValue(r *messageReader) error {
 
 // decodeError converts err into the *DecodeError a Stream returns. Unless
 // err is already positioned (a framing failure), it is placed where mr
-// stopped reading.
+// stopped reading. mr may be nil only for a framing failure: readMessage
+// returns nothing else without a message.
 func (sd *streamDecoder) decodeError(err error, mr *messageReader) error {
 	var path string
 	if pe, ok := err.(*pathError); ok {

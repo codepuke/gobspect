@@ -1,16 +1,36 @@
-// Fuzzing baseline: 2026-08-17. Ran 3h, no failures, 888 corpus entries.
+// Fuzzing baseline: 2026-12-10. Ran 5m with the allocation budget and hostile
+// seeds, no failures, 869 corpus entries. (Previously: 2026-08-17, 3h, 888.)
 package gobspect_test
 
 import (
 	"bytes"
+	"runtime"
 	"testing"
 
 	"github.com/codepuke/gobspect"
 )
 
-// FuzzDecode drives the stream decoder over arbitrary bytes. It asserts
-// nothing: the property under test is that no input, however malformed, can
-// make the decoder panic, hang, or exhaust memory.
+// allocated reports the bytes allocated while f runs.
+func allocated(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// decodeAllocBudget is the most one decoding pass may allocate for an input
+// of n bytes. Decoding must stay linear in its input whatever the input
+// claims about counts, lengths or nesting. Valid streams stay under ~64
+// bytes per input byte; the constant covers fixed overhead plus the up-front
+// chunk for a message body (1 MiB).
+func decodeAllocBudget(n int) uint64 { return 256*uint64(n) + 2<<20 }
+
+// FuzzDecode drives the stream decoder over arbitrary bytes. The properties
+// under test are that no input, however malformed, can make the decoder
+// panic or hang, and that a decoding pass allocates no more than
+// decodeAllocBudget: superlinear allocation is how hostile inputs exhaust
+// memory.
 //
 // Every accessor that walks the stream is exercised, including the ones with
 // their own traversal logic (Messages, Stats), and the whole set is repeated
@@ -21,6 +41,9 @@ func FuzzDecode(f *testing.F) {
 		f.Add(seed)
 	}
 	f.Add(multiValueSeed(f))
+	for _, seed := range gobspect.HostileStreams() {
+		f.Add(seed)
+	}
 
 	strict := gobspect.New()
 	lenient := gobspect.New(
@@ -56,6 +79,12 @@ func FuzzDecode(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
+		for _, ins := range []*gobspect.Inspector{strict, lenient} {
+			alloc := allocated(func() { ins.Stream(bytes.NewReader(data)).Collect() }) //nolint:errcheck
+			if budget := decodeAllocBudget(len(data)); alloc > budget {
+				t.Fatalf("decoding %d bytes allocated %d bytes, budget %d", len(data), alloc, budget)
+			}
+		}
 		drain(strict, data)
 		drain(lenient, data)
 	})

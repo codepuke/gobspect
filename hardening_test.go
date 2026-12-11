@@ -48,6 +48,28 @@ func frame(body []byte) []byte {
 	return append(gobUint(uint64(len(body))), body...)
 }
 
+// hostileStreams returns every hostile stream the tests in this file build,
+// for seeding fuzz targets (see export_test.go).
+func hostileStreams() [][]byte {
+	depth := maxDecodeDepth - 10
+	return [][]byte{
+		selfSliceStream(maxDecodeDepth+100, 1),
+		selfSliceStream(depth, 4096),
+		selfSliceStream(depth, 64),
+		selfMapStream(depth, 64),
+		manyFieldsStream(),
+		gobUint(1 << 26),
+		hugeSliceCountStream(),
+		hugeByteSliceStream(),
+		duplicateTypeIDStream(),
+		reservedTypeIDStream(),
+		variantStream(true),
+		variantStream(false),
+		trailingBytesStream(),
+		schemaSelfReferenceStream(),
+	}
+}
+
 // decodeStreamErr runs the stream to completion and returns the first error.
 func decodeStreamErr(t *testing.T, data []byte) error {
 	t.Helper()
@@ -135,17 +157,20 @@ func selfMapStream(depth int, count uint64) []byte {
 	return append(frame(typeDef), frame(value)...)
 }
 
-// TestHostile_AllocationBounded feeds streams whose wire-supplied counts and
-// lengths promise far more than the input holds, and checks that decoding
-// allocates in proportion to the input rather than to the promises.
-func TestHostile_AllocationBounded(t *testing.T) {
-	// A struct type announcing 65536 fields, with no field entries.
+// manyFieldsStream defines a struct type announcing 65536 fields, then ends
+// without any field entries.
+func manyFieldsStream() []byte {
 	common := structBody(fieldEntry(1, gobStr("S")), fieldEntry(2, gobInt(65)))
 	structT := append(gobUint(1), common...)
 	structT = append(structT, gobUint(1)...)
 	structT = append(structT, gobUint(1<<16)...)
-	manyFields := frame(append(gobInt(-65), append(gobUint(3), structT...)...))
+	return frame(append(gobInt(-65), append(gobUint(3), structT...)...))
+}
 
+// TestHostile_AllocationBounded feeds streams whose wire-supplied counts and
+// lengths promise far more than the input holds, and checks that decoding
+// allocates in proportion to the input rather than to the promises.
+func TestHostile_AllocationBounded(t *testing.T) {
 	depth := maxDecodeDepth - 10
 	tests := []struct {
 		name   string
@@ -158,7 +183,7 @@ func TestHostile_AllocationBounded(t *testing.T) {
 		{"nested slices announcing 64", selfSliceStream(depth, 64), 8 << 20},
 		{"nested maps announcing 64", selfMapStream(depth, 64), 8 << 20},
 		// The field list was allocated at the announced size up front.
-		{"struct type announcing 65536 fields", manyFields, 256 << 10},
+		{"struct type announcing 65536 fields", manyFieldsStream(), 256 << 10},
 		// A 5-byte length prefix announcing a 64 MiB body, then nothing:
 		// the body buffer used to be allocated in full before reading.
 		{"message length 64 MiB", gobUint(1 << 26), 2 << 20},
@@ -173,10 +198,9 @@ func TestHostile_AllocationBounded(t *testing.T) {
 	}
 }
 
-// TestHostile_HugeSliceCount ensures a slice announcing 2^30 elements does not
-// eagerly allocate a 16 GiB backing array; the count is bounded by the bytes
-// actually available in the message.
-func TestHostile_HugeSliceCount(t *testing.T) {
+// hugeSliceCountStream defines []int and sends one announcing 2^30
+// elements, with no element bytes.
+func hugeSliceCountStream() []byte {
 	// Type def: ID 65 = []int (Elem:2).
 	common := structBody(fieldEntry(1, gobStr("")), fieldEntry(2, gobInt(65)))
 	sliceT := structBody(fieldEntry(1, common), fieldEntry(2, gobInt(2)))
@@ -186,30 +210,39 @@ func TestHostile_HugeSliceCount(t *testing.T) {
 	// Value: type 65, singleton uint(0), count 2^30, then no element bytes.
 	value := append(gobInt(65), gobUint(0)...)
 	value = append(value, gobUint(1<<30)...)
+	return append(frame(typeDef), frame(value)...)
+}
 
-	stream := append(frame(typeDef), frame(value)...)
-	err := decodeStreamErr(t, stream)
+// TestHostile_HugeSliceCount ensures a slice announcing 2^30 elements does not
+// eagerly allocate a 16 GiB backing array; the count is bounded by the bytes
+// actually available in the message.
+func TestHostile_HugeSliceCount(t *testing.T) {
+	err := decodeStreamErr(t, hugeSliceCountStream())
 	require.Error(t, err)
 	// Bounded either by the remaining-bytes check or by hitting EOF while
 	// reading elements — never by allocating 16 GiB.
 	assert.NotContains(t, err.Error(), "nesting")
 }
 
+// hugeByteSliceStream sends a top-level []byte announcing 512 MiB, with no
+// bytes.
+func hugeByteSliceStream() []byte {
+	// Top-level []byte (builtin ID 5): singleton uint(0), then uint(len), bytes.
+	value := append(gobInt(5), gobUint(0)...)
+	value = append(value, gobUint(1<<29)...)
+	return frame(value)
+}
+
 // TestHostile_HugeByteSliceLength ensures a []byte announcing a 1 GiB length
 // fails against the remaining message bytes rather than allocating first.
 func TestHostile_HugeByteSliceLength(t *testing.T) {
-	// Top-level []byte (builtin ID 5): singleton uint(0), then uint(len), bytes.
-	value := append(gobInt(5), gobUint(0)...)
-	value = append(value, gobUint(1<<29)...) // announce 512 MiB, provide none
-	stream := frame(value)
-	err := decodeStreamErr(t, stream)
+	err := decodeStreamErr(t, hugeByteSliceStream())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "remaining")
 }
 
-// TestHostile_DuplicateTypeID ensures redefining a type ID is rejected rather
-// than silently making TypeByID disagree with how values decode.
-func TestHostile_DuplicateTypeID(t *testing.T) {
+// duplicateTypeIDStream defines the same type ID twice.
+func duplicateTypeIDStream() []byte {
 	common := structBody(fieldEntry(1, gobStr("A")), fieldEntry(2, gobInt(65)))
 	structT := structBody(
 		fieldEntry(1, common),
@@ -217,24 +250,46 @@ func TestHostile_DuplicateTypeID(t *testing.T) {
 	)
 	wireType := structBody(fieldEntry(3, structT))
 	typeDef := append(gobInt(-65), wireType...)
+	return append(frame(typeDef), frame(typeDef)...)
+}
 
-	stream := append(frame(typeDef), frame(typeDef)...) // same ID twice
-	err := decodeStreamErr(t, stream)
+// TestHostile_DuplicateTypeID ensures redefining a type ID is rejected rather
+// than silently making TypeByID disagree with how values decode.
+func TestHostile_DuplicateTypeID(t *testing.T) {
+	err := decodeStreamErr(t, duplicateTypeIDStream())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "duplicate")
+}
+
+// reservedTypeIDStream defines builtin type ID 6.
+func reservedTypeIDStream() []byte {
+	common := structBody(fieldEntry(1, gobStr("")), fieldEntry(2, gobInt(6)))
+	sliceT := structBody(fieldEntry(1, common), fieldEntry(2, gobInt(2)))
+	wireType := structBody(fieldEntry(2, sliceT))
+	return frame(append(gobInt(-6), wireType...))
 }
 
 // TestHostile_ReservedTypeID ensures a definition for a reserved (builtin) ID
 // is rejected.
 func TestHostile_ReservedTypeID(t *testing.T) {
-	common := structBody(fieldEntry(1, gobStr("")), fieldEntry(2, gobInt(6)))
-	sliceT := structBody(fieldEntry(1, common), fieldEntry(2, gobInt(2)))
-	wireType := structBody(fieldEntry(2, sliceT))
-	typeDef := append(gobInt(-6), wireType...) // define builtin ID 6
-
-	err := decodeStreamErr(t, frame(typeDef))
+	err := decodeStreamErr(t, reservedTypeIDStream())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "reserved")
+}
+
+// variantStream defines type 65 with both an ArrayT and a StructT variant,
+// or with no variant at all, then sends the struct value {X: 7}.
+func variantStream(two bool) []byte {
+	wireType := structBody()
+	if two {
+		common := structBody(fieldEntry(1, gobStr("Both")), fieldEntry(2, gobInt(65)))
+		arrayT := structBody(fieldEntry(1, common), fieldEntry(2, gobInt(2)), fieldEntry(3, gobInt(3)))
+		field := structBody(fieldEntry(1, gobStr("X")), fieldEntry(2, gobInt(2)))
+		structT := structBody(fieldEntry(1, common), fieldEntry(2, append(gobUint(1), field...)))
+		wireType = structBody(fieldEntry(1, arrayT), fieldEntry(3, structT))
+	}
+	value := frame(append(gobInt(65), append(gobUint(1), append(gobInt(7), 0)...)...))
+	return append(frame(append(gobInt(-65), wireType...)), value...)
 }
 
 // TestHostile_WireTypeVariantCount ensures a type definition must set
@@ -242,25 +297,17 @@ func TestHostile_ReservedTypeID(t *testing.T) {
 // while values decoded as another; with none, the ID was registered for
 // value decoding but missing from Types.
 func TestHostile_WireTypeVariantCount(t *testing.T) {
-	common := structBody(fieldEntry(1, gobStr("Both")), fieldEntry(2, gobInt(65)))
-	arrayT := structBody(fieldEntry(1, common), fieldEntry(2, gobInt(2)), fieldEntry(3, gobInt(3)))
-	field := structBody(fieldEntry(1, gobStr("X")), fieldEntry(2, gobInt(2)))
-	structT := structBody(fieldEntry(1, common), fieldEntry(2, append(gobUint(1), field...)))
-	// A struct value {X: 7} for type 65.
-	value := frame(append(gobInt(65), append(gobUint(1), append(gobInt(7), 0)...)...))
-
 	tests := []struct {
-		name     string
-		wireType []byte
-		want     string
+		name   string
+		stream []byte
+		want   string
 	}{
-		{"array and struct", structBody(fieldEntry(1, arrayT), fieldEntry(3, structT)), "2 variants"},
-		{"no variant", structBody(), "0 variants"},
+		{"array and struct", variantStream(true), "2 variants"},
+		{"no variant", variantStream(false), "0 variants"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stream := append(frame(append(gobInt(-65), tt.wireType...)), value...)
-			s := New().Stream(bytes.NewReader(stream))
+			s := New().Stream(bytes.NewReader(tt.stream))
 			vals, err := s.Collect()
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.want)
@@ -282,14 +329,18 @@ func TestRegisterAndResolve_RejectedDefinitionLeavesNoTrace(t *testing.T) {
 	assert.Empty(t, sd.byID)
 }
 
+// trailingBytesStream sends a valid top-level int(7) value, then a stray
+// byte in the same message.
+func trailingBytesStream() []byte {
+	value := append(gobInt(2), gobUint(0)...)
+	value = append(value, gobInt(7)...)
+	return frame(append(value, 0xAB))
+}
+
 // TestHostile_TrailingBytesAfterValue ensures extra bytes after a decoded
 // value are reported rather than silently ignored.
 func TestHostile_TrailingBytesAfterValue(t *testing.T) {
-	// A valid top-level int(7) value, then a stray byte in the same message.
-	value := append(gobInt(2), gobUint(0)...)
-	value = append(value, gobInt(7)...)
-	value = append(value, 0xAB) // trailing junk
-	err := decodeStreamErr(t, frame(value))
+	err := decodeStreamErr(t, trailingBytesStream())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "trailing")
 }
@@ -357,11 +408,10 @@ type namedGobEncoder struct {
 func (e *namedGobEncoder) GobEncode() ([]byte, error) { return []byte(e.payload), nil }
 func (e *namedGobEncoder) GobDecode(b []byte) error   { e.payload = string(b); return nil }
 
-// TestHostile_SchemaSelfReference ensures Schema() on a self-referential
-// anonymous composite type terminates instead of recursing forever.
-func TestHostile_SchemaSelfReference(t *testing.T) {
-	// Anonymous slice whose element is itself (Name empty, Elem == self ID),
-	// referenced by a named struct field so it enters the schema.
+// schemaSelfReferenceStream defines an anonymous slice whose element is
+// itself (Name empty, Elem == self ID), referenced by a named struct field
+// so it enters the schema.
+func schemaSelfReferenceStream() []byte {
 	anonSlice := structBody(
 		fieldEntry(1, structBody(fieldEntry(1, gobStr("")), fieldEntry(2, gobInt(65)))),
 		fieldEntry(2, gobInt(65)),
@@ -373,8 +423,13 @@ func TestHostile_SchemaSelfReference(t *testing.T) {
 		fieldEntry(2, append(gobUint(1), structBody(fieldEntry(1, gobStr("F")), fieldEntry(2, gobInt(65)))...)),
 	)
 	namedDef := append(gobInt(-66), structBody(fieldEntry(3, namedStructInner))...)
+	return append(frame(anonDef), frame(namedDef)...)
+}
 
-	stream := append(frame(anonDef), frame(namedDef)...)
+// TestHostile_SchemaSelfReference ensures Schema() on a self-referential
+// anonymous composite type terminates instead of recursing forever.
+func TestHostile_SchemaSelfReference(t *testing.T) {
+	stream := schemaSelfReferenceStream()
 	// Draining may error on the malformed graph; the point is that Schema()
 	// returns rather than overflowing the stack.
 	s := New().Stream(bytes.NewReader(stream))
