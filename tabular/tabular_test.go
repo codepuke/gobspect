@@ -313,10 +313,6 @@ func TestPrinterFormulaGuard(t *testing.T) {
 
 			rows, err := csv.NewReader(strings.NewReader(buf.String())).ReadAll()
 			require.NoError(t, err)
-			if tt.want == "" {
-				assert.Empty(t, rows)
-				return
-			}
 			require.Len(t, rows, 1)
 			assert.Equal(t, []string{tt.want}, rows[0])
 		})
@@ -438,6 +434,102 @@ func TestPrinterNonStructNoHeaders(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
 	require.Len(t, lines, 1, "just 1 data row, no header")
 	assert.Equal(t, "7", lines[0])
+}
+
+// TestPrinterCSVSingleEmptyCellRoundTrips is the regression test for a
+// one-column CSV row whose cell is empty: encoding/csv wrote it as an empty
+// line, which CSV readers skip, so the row went missing. Every row of every
+// shape must read back through encoding/csv.
+func TestPrinterCSVSingleEmptyCellRoundTrips(t *testing.T) {
+	t.Parallel()
+	one := func(name string, v gobspect.Value) gobspect.Value {
+		return gobspect.StructValue{TypeName: gobspect.ProjectionTypeName, Fields: []gobspect.Field{{Name: name, Value: v}}}
+	}
+	tests := []struct {
+		name   string
+		opts   []tabular.Option
+		values []gobspect.Value
+		want   [][]string
+	}{
+		{
+			name:   "scalars",
+			values: []gobspect.Value{gobspect.StringValue{V: ""}, gobspect.StringValue{V: "x"}, gobspect.StringValue{V: ""}},
+			want:   [][]string{{"value"}, {""}, {"x"}, {""}},
+		},
+		{
+			name:   "scalars without headers",
+			opts:   []tabular.Option{tabular.WithNoHeaders(true)},
+			values: []gobspect.Value{gobspect.StringValue{V: ""}, gobspect.StringValue{V: ""}},
+			want:   [][]string{{""}, {""}},
+		},
+		{
+			name:   "one-column projection with empty and missing cells",
+			values: []gobspect.Value{one("A", gobspect.StringValue{V: ""}), one("A", gobspect.StringValue{V: "y"}), one("A", gobspect.NilValue{})},
+			want:   [][]string{{"A"}, {""}, {"y"}, {""}},
+		},
+		{
+			name:   "an empty header",
+			values: []gobspect.Value{one("", gobspect.StringValue{V: "z"})},
+			want:   [][]string{{""}, {"z"}},
+		},
+		{
+			name:   "formula guard",
+			opts:   []tabular.Option{tabular.WithFormulaGuard(true), tabular.WithNoHeaders(true)},
+			values: []gobspect.Value{gobspect.StringValue{V: ""}, gobspect.StringValue{V: "=1"}},
+			want:   [][]string{{""}, {"'=1"}},
+		},
+		{
+			name:   "union mode buffers until Flush",
+			opts:   []tabular.Option{tabular.WithHeterogeneousMode(tabular.HeterogeneousUnion)},
+			values: []gobspect.Value{one("A", gobspect.StringValue{V: ""}), one("A", gobspect.StringValue{V: "u"})},
+			want:   [][]string{{"A"}, {""}, {"u"}},
+		},
+		{
+			name:   "two columns are unaffected",
+			values: []gobspect.Value{gobspect.StructValue{TypeName: gobspect.ProjectionTypeName, Fields: []gobspect.Field{{Name: "A"}, {Name: "B"}}}},
+			want:   [][]string{{"A", "B"}, {"", ""}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			p := tabular.NewPrinter(&buf, tc.opts...)
+			for _, v := range tc.values {
+				require.NoError(t, p.WriteValue(v))
+			}
+			require.NoError(t, p.Flush())
+			rows, err := csv.NewReader(strings.NewReader(buf.String())).ReadAll()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, rows, "%q", buf.String())
+		})
+	}
+
+	t.Run("a lone empty cell is quoted, other rows unchanged", func(t *testing.T) {
+		t.Parallel()
+		var buf bytes.Buffer
+		p := tabular.NewPrinter(&buf, tabular.WithNoHeaders(true))
+		for _, s := range []string{"a", "", "b"} {
+			require.NoError(t, p.WriteValue(gobspect.StringValue{V: s}))
+		}
+		require.NoError(t, p.Flush())
+		assert.Equal(t, "a\n\"\"\nb\n", buf.String())
+	})
+}
+
+// TestPrinterCSVSingleEmptyCellWriteError checks that a write error while
+// writing a quoted empty cell is reported, by Flush at the latest.
+func TestPrinterCSVSingleEmptyCellWriteError(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("disk full")
+	p := tabular.NewPrinter(failWriter{sentinel}, tabular.WithNoHeaders(true))
+	for range 5000 { // more than one buffer's worth
+		if err := p.WriteValue(gobspect.StringValue{V: ""}); err != nil {
+			require.ErrorIs(t, err, sentinel)
+			return
+		}
+	}
+	assert.ErrorIs(t, p.Flush(), sentinel)
 }
 
 // — Stream-backed printer tests ——————————————————————————————————————————————

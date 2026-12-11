@@ -73,6 +73,9 @@ const (
 	// carries a terminal escape sequence. CSV has no escape convention of
 	// its own and a literal backslash is not escaped, so this one change to
 	// the data is not reversible.
+	//
+	// A row of one empty cell, which encoding/csv would write as an empty
+	// line that CSV readers skip, is written as "" so that it reads back.
 	CSV Format = iota
 
 	// TSV is tab-separated values with no quoting at all, in the PostgreSQL
@@ -84,7 +87,9 @@ const (
 	// Every record is exactly one line, every tab is a column separator
 	// (compatible with the IANA text/tab-separated-values registration, which
 	// forbids tabs and newlines in fields), and no terminal escape sequence
-	// survives. [WithDelimiter] does not apply.
+	// survives. A row of one empty cell is an empty line, as PostgreSQL
+	// writes it; a reader that skips blank lines, such as encoding/csv set
+	// to tabs, drops that row. [WithDelimiter] does not apply.
 	TSV
 )
 
@@ -201,9 +206,10 @@ func NewPrinter(out io.Writer, opts ...Option) *Printer {
 	if p.format == TSV {
 		p.w = &tsvWriter{w: bufio.NewWriter(out)}
 	} else {
-		cw := csv.NewWriter(out)
+		buf := bufio.NewWriter(out)
+		cw := csv.NewWriter(buf)
 		cw.Comma = p.delimiter
-		p.w = csvWriter{cw}
+		p.w = &csvWriter{Writer: cw, buf: buf}
 	}
 	return p
 }
@@ -252,17 +258,50 @@ type rowWriter interface {
 }
 
 // csvWriter is a csv.Writer that escapes control characters in every cell
-// first; see [CSV].
+// first, and writes a record of one empty cell as a quoted empty field; see
+// [CSV].
 type csvWriter struct {
 	*csv.Writer
+	buf *bufio.Writer // what the csv.Writer writes to
+	err error         // the first error writing to buf directly
 }
 
-func (c csvWriter) Write(record []string) error {
+func (c *csvWriter) Write(record []string) error {
+	if len(record) == 1 && record[0] == "" {
+		// csv.Writer writes this record as an empty line, which CSV
+		// readers, encoding/csv's among them, skip as blank, so the row
+		// would vanish. Write the field quoted instead, after whatever
+		// the csv.Writer still buffers.
+		c.Writer.Flush()
+		if err := c.Error(); err != nil {
+			return err
+		}
+		eol := "\n"
+		if c.UseCRLF {
+			eol = "\r\n"
+		}
+		_, c.err = c.buf.WriteString(`""` + eol)
+		return c.err
+	}
 	escaped := make([]string, len(record))
 	for i, cell := range record {
 		escaped[i] = escape.Cell(cell)
 	}
 	return c.Writer.Write(escaped)
+}
+
+func (c *csvWriter) Flush() {
+	c.Writer.Flush()
+	if err := c.buf.Flush(); err != nil && c.err == nil {
+		c.err = err
+	}
+}
+
+func (c *csvWriter) Error() error {
+	if err := c.Writer.Error(); err != nil {
+		return err
+	}
+	return c.err
 }
 
 // tsvWriter writes unquoted, backslash-escaped TSV records. Like csv.Writer

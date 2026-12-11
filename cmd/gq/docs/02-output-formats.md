@@ -151,7 +151,7 @@ A1,9.99
 B5,4.50
 ```
 
-CSV output follows RFC 4180: a cell containing a comma, a double quote, or a line break is wrapped in double quotes, and embedded quotes are doubled (`"say ""hi"""`).
+CSV output follows RFC 4180: a cell containing a comma, a double quote, or a line break is wrapped in double quotes, and embedded quotes are doubled (`"say ""hi"""`). In a one-column table, an empty cell is written as `""`, because an empty line would be skipped by CSV readers and the row lost. TSV has no quoting, so there such a row is an empty line, as PostgreSQL writes it; readers that skip blank lines drop it.
 
 TSV output never quotes. Instead, a tab, newline, carriage return, or backslash inside a cell is written as the escape `\t`, `\n`, `\r`, or `\\`, following the PostgreSQL text-format convention, and any other control character or invalid UTF-8 byte as `\xNN`. Every record is one line and every tab separates columns, so `cut -f2` or `awk -F'\t'` always lands on the right field, and PostgreSQL's `COPY ... FROM` loads the file as-is. A quote is just a quote: `say "hi"` comes out unchanged. CSV output writes control characters other than tab, newline and carriage return as Go escapes such as `\x1b`, so neither format can carry a terminal escape sequence from the stream.
 

@@ -55,7 +55,7 @@ Defaults: CSV with a comma delimiter, headers enabled, `HeterogeneousFirstWins`,
 
 ### Dialects
 
-`CSV` follows RFC 4180 as implemented by `encoding/csv`: a cell that contains the delimiter, a double quote, CR or LF, or that starts with a space, is wrapped in double quotes, and embedded quotes are doubled. `WithDelimiter` swaps the comma for another separator, such as `;`.
+`CSV` follows RFC 4180 as implemented by `encoding/csv`: a cell that contains the delimiter, a double quote, CR or LF, or that starts with a space, is wrapped in double quotes, and embedded quotes are doubled. A row of one empty cell is written as `""`: `encoding/csv` alone would write an empty line, which CSV readers skip, so the row would be lost. `WithDelimiter` swaps the comma for another separator, such as `;`.
 
 `TSV` is tab-separated values with **no quoting**. Inside a cell, four characters are written as two-character backslash escapes, following the PostgreSQL text-format convention. This is compatible with the IANA `text/tab-separated-values` registration, which forbids tabs and newlines inside fields:
 
@@ -66,7 +66,7 @@ Defaults: CSV with a comma delimiter, headers enabled, `HeterogeneousFirstWins`,
 | carriage return | `\r` |
 | backslash | `\\` |
 
-Every other control character, DEL, and each byte of a C1 control or of invalid UTF-8 is written as `\xNN` (see [Escaping](#escaping)). Every TSV record is therefore exactly one line, and every tab is a column separator, so `cut -f`, `awk -F'\t'` and PostgreSQL's `COPY ... FROM` read it directly. A quote is just a quote: `say "hi"` is written as-is.
+Every other control character, DEL, and each byte of a C1 control or of invalid UTF-8 is written as `\xNN` (see [Escaping](#escaping)). Every TSV record is therefore exactly one line, and every tab is a column separator, so `cut -f`, `awk -F'\t'` and PostgreSQL's `COPY ... FROM` read it directly. A quote is just a quote: `say "hi"` is written as-is. With no quoting there is no other way to write a row of one empty cell than as an empty line, which is how PostgreSQL writes it too; a reader that skips blank lines drops such rows.
 
 `CSV` with `WithDelimiter('\t')` is a different dialect: tab-separated, but CSV-quoted. Choose it only for a consumer that expects CSV quoting with tabs.
 
