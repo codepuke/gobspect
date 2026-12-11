@@ -140,6 +140,52 @@ func TestCanonicalKey_Identical(t *testing.T) {
 			gobspect.OpaqueValue{TypeName: "T", Raw: []byte{1}, Decoded: "one"},
 			gobspect.OpaqueValue{TypeName: "T", Raw: []byte{1}},
 		},
+		{
+			"decoder provenance ignored",
+			gobspect.OpaqueValue{TypeName: "T", Raw: []byte{1}, Decoded: "one", DecodedBy: "pkg.T", Guessed: true},
+			gobspect.OpaqueValue{TypeName: "T", Raw: []byte{1}, DecodeErr: "bad blob"},
+		},
+		{
+			"key and element type IDs ignored",
+			gobspect.MapValue{KeyType: "K", ElemType: "E", KeyTypeID: 65, ElemTypeID: 66},
+			gobspect.MapValue{KeyType: "K", ElemType: "E", KeyTypeID: 70, ElemTypeID: 71},
+		},
+		{
+			"composite keys in any order",
+			gobspect.MapValue{KeyType: "P", ElemType: "int", Entries: []gobspect.MapEntry{
+				{Key: point(1, -2), Value: gobspect.IntValue{V: 1}},
+				{Key: point(1, 3), Value: gobspect.IntValue{V: 2}},
+				{Key: point(-1, 0), Value: gobspect.IntValue{V: 3}},
+			}},
+			gobspect.MapValue{KeyType: "P", ElemType: "int", Entries: []gobspect.MapEntry{
+				{Key: point(-1, 0), Value: gobspect.IntValue{V: 3}},
+				{Key: point(1, 3), Value: gobspect.IntValue{V: 2}},
+				{Key: point(1, -2), Value: gobspect.IntValue{V: 1}},
+			}},
+		},
+		{
+			// Only the bit patterns tell these entries apart.
+			"NaN keys with different payloads in any order",
+			gobspect.MapValue{KeyType: "float64", ElemType: "int", Entries: []gobspect.MapEntry{
+				{Key: gobspect.FloatValue{V: nanWithPayload(1)}, Value: gobspect.IntValue{V: 5}},
+				{Key: gobspect.FloatValue{V: nanWithPayload(2)}, Value: gobspect.IntValue{V: 5}},
+			}},
+			gobspect.MapValue{KeyType: "float64", ElemType: "int", Entries: []gobspect.MapEntry{
+				{Key: gobspect.FloatValue{V: nanWithPayload(2)}, Value: gobspect.IntValue{V: 5}},
+				{Key: gobspect.FloatValue{V: nanWithPayload(1)}, Value: gobspect.IntValue{V: 5}},
+			}},
+		},
+		{
+			"NaN keys in any order",
+			gobspect.MapValue{KeyType: "float64", ElemType: "int", Entries: []gobspect.MapEntry{
+				{Key: gobspect.FloatValue{V: nan}, Value: gobspect.IntValue{V: -1}},
+				{Key: gobspect.FloatValue{V: nan}, Value: gobspect.IntValue{V: 4}},
+			}},
+			gobspect.MapValue{KeyType: "float64", ElemType: "int", Entries: []gobspect.MapEntry{
+				{Key: gobspect.FloatValue{V: nan}, Value: gobspect.IntValue{V: 4}},
+				{Key: gobspect.FloatValue{V: nan}, Value: gobspect.IntValue{V: -1}},
+			}},
+		},
 		{"Go nil is NilValue", nil, gobspect.NilValue{}},
 		{
 			"interface holding Go nil",
@@ -153,4 +199,12 @@ func TestCanonicalKey_Identical(t *testing.T) {
 			assert.Equal(t, gobspect.CanonicalKey(tt.a), gobspect.CanonicalKey(tt.b))
 		})
 	}
+}
+
+// point builds a two-field struct, a composite map key.
+func point(x, y int64) gobspect.Value {
+	return gobspect.StructValue{TypeName: "P", Fields: []gobspect.Field{
+		{Name: "X", Value: gobspect.IntValue{V: x}},
+		{Name: "Y", Value: gobspect.IntValue{V: y}},
+	}}
 }

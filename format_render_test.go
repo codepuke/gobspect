@@ -171,6 +171,65 @@ func TestFormat_MapOrderIgnoresWireOrderOnTies(t *testing.T) {
 	}
 }
 
+// TestFormat_MapOrderSortPrefix checks that map entries sort by the first
+// 256 bytes of their keys' renderings, and by structure past them. Here the
+// two orders disagree: a quote renders as \" and sorts after '#', while the
+// raw byte sorts before it.
+func TestFormat_MapOrderSortPrefix(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		prefixLen int
+		quoteKey  bool // whether the key ending in a quote comes first
+	}{
+		{"keys that differ early sort by rendering", 10, false},
+		{"keys that differ past 256 bytes sort by structure", 300, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			prefix := strings.Repeat("k", tt.prefixLen)
+			quote, hash := prefix+`"`, prefix+"#"
+			m := gobspect.MapValue{KeyType: "string", ElemType: "int", Entries: []gobspect.MapEntry{
+				{Key: gobspect.StringValue{V: hash}, Value: gobspect.IntValue{V: 1}},
+				{Key: gobspect.StringValue{V: quote}, Value: gobspect.IntValue{V: 2}},
+			}}
+			out := gobspect.Format(m)
+			quoteAt, hashAt := strings.Index(out, `\"": 2`), strings.Index(out, `#": 1`)
+			require.True(t, quoteAt >= 0 && hashAt >= 0, out)
+			assert.Equal(t, tt.quoteKey, quoteAt < hashAt, out)
+		})
+	}
+}
+
+// TestFormat_MapKeysLinearInDepth is the regression test for rendering
+// growing faster than its output on nested maps that sort by more than
+// their keys. Each key was rendered whole into a string to sort by, and
+// every enclosing key copied that text again, and keys that rendered alike
+// were ordered by the CanonicalKeys of whole subtrees: a 19.7 KB chain of
+// map[*Node]int 2000 levels deep took 31 s, allocated 99 GB and wrote 40 MB.
+func TestFormat_MapKeysLinearInDepth(t *testing.T) {
+	options := []struct {
+		name string
+		opts []gobspect.FormatOption
+	}{
+		{"default", nil},
+		{"color", []gobspect.FormatOption{gobspect.WithColor(gobspect.ANSIColorScheme)}},
+		{"wire order", []gobspect.FormatOption{gobspect.WithMapOrder(gobspect.MapOrderInsertion)}},
+		{"one line", []gobspect.FormatOption{gobspect.WithInlineWidth(1 << 30)}},
+		{"redacted", []gobspect.FormatOption{gobspect.WithRedactKeys(gobspect.RedactConfig{Keys: []string{"N"}})}},
+	}
+	for _, shape := range nestedShapes {
+		for _, o := range options {
+			t.Run(shape.name+"/"+o.name, func(t *testing.T) {
+				requireLinearInDepth(t, shape.build, func(a, _ gobspect.Value) {
+					require.NoError(t, gobspect.FormatTo(io.Discard, a, o.opts...))
+				})
+			})
+		}
+	}
+}
+
 // TestFormat_EscapesWireNames checks every place Format writes a name or
 // decoded string taken from the stream: control characters and newlines are
 // escaped, so the output carries no terminal escape sequence and no forged

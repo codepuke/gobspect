@@ -7,6 +7,7 @@ import (
 	"errors"
 	"iter"
 	"math"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -310,6 +311,50 @@ func TestDiffIsLinear(t *testing.T) {
 	// Quadratic matching takes minutes here; linear well under a second,
 	// even under the race detector.
 	assert.Less(t, elapsed, 10*time.Second)
+}
+
+// TestDiffLinearInDepth is the regression test for Diff growing faster than
+// the depth of nested maps that sort by more than their keys: matching
+// entries took the Comparer.Key of each key, or of each whole entry when
+// keys repeat, and Key copied every subtree's encoding into its parent.
+// Rendering the delta sorted the maps inside it the same way. It compares
+// allocation at two depths, which is steadier than time, so it must not run
+// in parallel with other tests.
+func TestDiffLinearInDepth(t *testing.T) {
+	shapes := []struct {
+		name  string
+		build func(depth int, leaf string) gobspect.Value
+	}{
+		{"tied keys", valuegen.TiedKeys},
+		{"composite keys", valuegen.CompositeKeys},
+	}
+	ops := []struct {
+		name string
+		f    func(a, b gobspect.Value)
+	}{
+		{"different leaves", func(a, b gobspect.Value) { diff.Diff(a, b) }},
+		{"equal", func(a, _ gobspect.Value) { diff.Diff(a, a) }},
+		{"folding", func(a, b gobspect.Value) { diff.Diff(a, b, diff.WithComparer(gobspect.Comparer{Fold: true})) }},
+		{"rendered", func(a, _ gobspect.Value) { _ = diff.Format(diff.Diff(gobspect.NilValue{}, a)) }},
+	}
+	for _, shape := range shapes {
+		for _, op := range ops {
+			t.Run(shape.name+"/"+op.name, func(t *testing.T) {
+				var bytes [2]uint64
+				for i, depth := range []int{100, 200} {
+					a, b := shape.build(depth, "a"), shape.build(depth, "b")
+					var before, after runtime.MemStats
+					runtime.ReadMemStats(&before)
+					op.f(a, b)
+					runtime.ReadMemStats(&after)
+					bytes[i] = after.TotalAlloc - before.TotalAlloc
+				}
+				// Linear work doubles with the depth; quadratic quadruples.
+				require.LessOrEqual(t, bytes[1], 3*bytes[0]+16<<10,
+					"allocated %d bytes at depth 100 and %d at depth 200", bytes[0], bytes[1])
+			})
+		}
+	}
 }
 
 // TestDiffJSONPrecision is the regression test for diff JSON decoding each

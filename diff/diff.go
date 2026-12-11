@@ -150,10 +150,11 @@ func newDiffer(opts []Option) differ {
 // struct fields, map entries, elements and stream positions that only one
 // side has.
 //
-// Diff matches struct fields and map entries by hashing, never pairwise,
-// so it runs in time close to linear in the size of the values: sorting a
-// map's changed entries into key order, and keys that are themselves maps,
-// add at most a logarithmic factor.
+// Diff matches struct fields and map entries by hashing their names and
+// the comparer's Keys, never pairwise, and keys each value it does not
+// descend into once, so it runs in time close to linear in the size of the
+// values, however deeply they nest: sorting a map's changed entries into
+// key order adds logarithmic factors.
 func Diff(a, b gobspect.Value, opts ...Option) Delta {
 	return newDiffer(opts).diff(a, b)
 }

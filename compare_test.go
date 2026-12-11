@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/codepuke/gobspect"
+	"github.com/codepuke/gobspect/internal/valuegen"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -546,5 +547,103 @@ func TestComparerFoldReachesNestedStrings(t *testing.T) {
 			assert.Equal(t, fold.Key(tc.a), fold.Key(tc.b))
 			assert.False(t, gobspect.Equal(tc.a, tc.b), "without Fold the case differs")
 		})
+	}
+}
+
+// TestCompareMapsInKeyOrder checks that maps compare entry by entry in key
+// order, entries with equal keys in value order, whatever the keys are.
+// Composite keys used to follow the bytes of their Comparer.Keys, and tied
+// keys the bytes of their values' Keys, in which -1 sorts after 5.
+func TestCompareMapsInKeyOrder(t *testing.T) {
+	t.Parallel()
+	entry := func(k gobspect.Value, v int64) gobspect.MapEntry {
+		return gobspect.MapEntry{Key: k, Value: gobspect.IntValue{V: v}}
+	}
+	m := func(es ...gobspect.MapEntry) gobspect.Value {
+		return gobspect.MapValue{KeyType: "K", ElemType: "int", Entries: es}
+	}
+	nan := gobspect.FloatValue{V: math.NaN()}
+	tests := []struct {
+		name string
+		a, b gobspect.Value
+		want int
+	}{
+		{
+			"composite keys: the entries under the least key decide",
+			m(entry(point(5, 0), 0), entry(point(-1, 0), 1)),
+			m(entry(point(7, 0), 9), entry(point(-1, 0), 0)),
+			1,
+		},
+		{
+			"tied keys: the entries with the least value decide",
+			m(entry(nan, 3), entry(nan, -1)),
+			m(entry(nan, 1), entry(nan, 0)),
+			-1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, c := range []gobspect.Comparer{{}, {Fold: true}, {IgnoreInterfaceTypeName: true}} {
+				assert.Equal(t, tc.want, c.Compare(tc.a, tc.b))
+				assert.Equal(t, -tc.want, c.Compare(tc.b, tc.a))
+			}
+		})
+	}
+}
+
+// requireLinearInDepth fails the test unless f, run on two values build
+// makes at depth 200, allocates at most about twice what it does at depth
+// 100: linear work in the depth doubles, quadratic work quadruples. It
+// counts allocation rather than time, which is far steadier, and the work
+// that used to grow faster than the depth all allocated. It must not run in
+// parallel with other tests, which allocate too.
+func requireLinearInDepth(t *testing.T, build func(depth int, leaf string) gobspect.Value, f func(a, b gobspect.Value)) {
+	t.Helper()
+	var bytes [2]uint64
+	for i, depth := range []int{100, 200} {
+		a, b := build(depth, "a"), build(depth, "b")
+		bytes[i] = allocated(func() { f(a, b) })
+	}
+	require.LessOrEqual(t, bytes[1], 3*bytes[0]+16<<10,
+		"allocated %d bytes at depth 100 and %d at depth 200", bytes[0], bytes[1])
+}
+
+// nestedShapes are the values whose maps sort by more than their keys,
+// nested: see valuegen.
+var nestedShapes = []struct {
+	name  string
+	build func(depth int, leaf string) gobspect.Value
+}{
+	{"tied keys", valuegen.TiedKeys},
+	{"composite keys", valuegen.CompositeKeys},
+}
+
+// TestComparerLinearInDepth is the regression test for comparison,
+// keying and CanonicalKey growing faster than the depth of nested maps that
+// sort by more than their keys. Each level sorted its entries by the Keys
+// of whole subtrees, and Key copied every subtree's encoding into its
+// parent, so a 30 KB stream 500 levels deep took 2.8 s in CompareValues,
+// and 1000 levels 22 s.
+func TestComparerLinearInDepth(t *testing.T) {
+	ops := []struct {
+		name string
+		f    func(a, b gobspect.Value)
+	}{
+		{"Compare", func(a, b gobspect.Value) { gobspect.CompareValues(a, b) }},
+		{"Compare with Fold", func(a, b gobspect.Value) { gobspect.Comparer{Fold: true}.Compare(a, b) }},
+		{"Compare ignoring interface names", func(a, b gobspect.Value) {
+			gobspect.Comparer{IgnoreInterfaceTypeName: true}.Compare(a, b)
+		}},
+		{"Equal", func(a, b gobspect.Value) { gobspect.Equal(a, b) }},
+		{"Key", func(a, _ gobspect.Value) { gobspect.Comparer{}.Key(a) }},
+		{"CanonicalKey", func(a, _ gobspect.Value) { gobspect.CanonicalKey(a) }},
+	}
+	for _, shape := range nestedShapes {
+		for _, op := range ops {
+			t.Run(shape.name+"/"+op.name, func(t *testing.T) {
+				requireLinearInDepth(t, shape.build, op.f)
+			})
+		}
 	}
 }
