@@ -2,10 +2,15 @@ package gobspect_test
 
 import (
 	"math"
+	"slices"
+	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/codepuke/gobspect"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestEqual(t *testing.T) {
@@ -58,6 +63,9 @@ func TestEqual(t *testing.T) {
 			true,
 		},
 		{
+			// Gob matches struct fields by name, so wire order is not part
+			// of the value: a build that reorders fields encodes the same
+			// data.
 			"struct fields reordered",
 			gobspect.StructValue{Fields: []gobspect.Field{
 				{Name: "A", Value: gobspect.IntValue{V: 1}},
@@ -67,6 +75,12 @@ func TestEqual(t *testing.T) {
 				{Name: "B", Value: gobspect.IntValue{V: 2}},
 				{Name: "A", Value: gobspect.IntValue{V: 1}},
 			}},
+			true,
+		},
+		{
+			"struct fields differ by name",
+			gobspect.StructValue{Fields: []gobspect.Field{{Name: "A", Value: gobspect.IntValue{V: 1}}}},
+			gobspect.StructValue{Fields: []gobspect.Field{{Name: "B", Value: gobspect.IntValue{V: 1}}}},
 			false,
 		},
 		{
@@ -122,11 +136,41 @@ func TestEqual(t *testing.T) {
 			false,
 		},
 		{
-			"interface unwrapped",
+			// A one-sided wrapper is a real difference: the field's static
+			// type changed. Comparer{IgnoreInterfaceTypeName: true} drops it.
+			"interface on one side only",
 			gobspect.InterfaceValue{TypeName: "T", Value: gobspect.IntValue{V: 7}},
 			gobspect.IntValue{V: 7},
+			false,
+		},
+		{"negative zero differs from zero", gobspect.FloatValue{V: math.Copysign(0, -1)}, gobspect.FloatValue{V: 0}, false},
+		{
+			"NaN payloads are equal",
+			gobspect.FloatValue{V: math.NaN()},
+			gobspect.FloatValue{V: math.Float64frombits(0xfff8000000000000)},
 			true,
 		},
+		{
+			"empty slices of different element types",
+			gobspect.SliceValue{ElemType: "int"},
+			gobspect.SliceValue{ElemType: "string"},
+			false,
+		},
+		{"maps of different type names", gobspect.MapValue{TypeName: "A"}, gobspect.MapValue{TypeName: "B"}, false},
+		{"maps of different key types", gobspect.MapValue{KeyType: "int"}, gobspect.MapValue{KeyType: "string"}, false},
+		{
+			"opaque decoded text ignored",
+			gobspect.OpaqueValue{TypeName: "T", Raw: []byte{1}, Decoded: "one"},
+			gobspect.OpaqueValue{TypeName: "T", Raw: []byte{1}, Decoded: "uno"},
+			true,
+		},
+		{
+			"opaque decoders differ",
+			gobspect.OpaqueValue{TypeName: "T", Raw: []byte{1}, DecodedBy: "a"},
+			gobspect.OpaqueValue{TypeName: "T", Raw: []byte{1}, DecodedBy: "b"},
+			false,
+		},
+		{"go nil is NilValue", nil, gobspect.NilValue{}, true},
 		{
 			// The concrete type recorded in an interface is part of the value:
 			// Miles(7) and Kilos(7) both decode to IntValue{7} and differ only
@@ -257,53 +301,154 @@ func TestCompareValuesNumericPrecision(t *testing.T) {
 }
 
 func TestCompareValuesCrossNumeric(t *testing.T) {
-	t.Run("int vs float uses float64 path", func(t *testing.T) {
-		a := gobspect.IntValue{V: 2}
-		b := gobspect.FloatValue{V: 3.0}
-		assert.Equal(t, -1, gobspect.CompareValues(a, b))
-		assert.Equal(t, 1, gobspect.CompareValues(b, a))
-	})
+	tests := []struct {
+		name string
+		a, b gobspect.Value
+		want int
+	}{
+		{"int < float", gobspect.IntValue{V: 2}, gobspect.FloatValue{V: 3}, -1},
+		{"uint > float", gobspect.UintValue{V: 5}, gobspect.FloatValue{V: 4.9}, 1},
+		{"int < uint", gobspect.IntValue{V: 10}, gobspect.UintValue{V: 20}, -1},
+		{"negative int < uint", gobspect.IntValue{V: -1}, gobspect.UintValue{V: 0}, -1},
+		{"float fraction above int", gobspect.FloatValue{V: 2.5}, gobspect.IntValue{V: 2}, 1},
+		{"negative float fraction below int", gobspect.FloatValue{V: -2.5}, gobspect.IntValue{V: -2}, -1},
+		// Exact comparison, not through float64: 2^53+1 is not a float64.
+		{"int 2^53+1 > float 2^53", gobspect.IntValue{V: 1<<53 + 1}, gobspect.FloatValue{V: 1 << 53}, 1},
+		{"uint 2^64-1 < float 2^64", gobspect.UintValue{V: math.MaxUint64}, gobspect.FloatValue{V: 1 << 64}, -1},
+		{"int max < float 2^63", gobspect.IntValue{V: math.MaxInt64}, gobspect.FloatValue{V: 1 << 63}, -1},
+		{"int min = float -2^63, int first", gobspect.IntValue{V: math.MinInt64}, gobspect.FloatValue{V: -(1 << 63)}, -1},
+		{"uint max > int max", gobspect.UintValue{V: math.MaxUint64}, gobspect.IntValue{V: math.MaxInt64}, 1},
+		// Equal values of different kinds order int, uint, float.
+		{"int 5 before uint 5", gobspect.IntValue{V: 5}, gobspect.UintValue{V: 5}, -1},
+		{"uint 5 before float 5", gobspect.UintValue{V: 5}, gobspect.FloatValue{V: 5}, -1},
+		{"int 0 before float -0", gobspect.IntValue{V: 0}, gobspect.FloatValue{V: math.Copysign(0, -1)}, -1},
+		{"-0 before 0", gobspect.FloatValue{V: math.Copysign(0, -1)}, gobspect.FloatValue{V: 0}, -1},
+		{"-0 after negatives", gobspect.FloatValue{V: math.Copysign(0, -1)}, gobspect.IntValue{V: -1}, 1},
+		{"NaN before -Inf", gobspect.FloatValue{V: math.NaN()}, gobspect.FloatValue{V: math.Inf(-1)}, -1},
+		{"NaN before int min", gobspect.FloatValue{V: math.NaN()}, gobspect.IntValue{V: math.MinInt64}, -1},
+		{"+Inf after uint max", gobspect.FloatValue{V: math.Inf(1)}, gobspect.UintValue{V: math.MaxUint64}, 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, gobspect.CompareValues(tc.a, tc.b))
+			assert.Equal(t, -tc.want, gobspect.CompareValues(tc.b, tc.a))
+		})
+	}
+}
 
-	t.Run("uint vs float uses float64 path", func(t *testing.T) {
-		a := gobspect.UintValue{V: 5}
-		b := gobspect.FloatValue{V: 4.9}
-		assert.Equal(t, 1, gobspect.CompareValues(a, b))
-		assert.Equal(t, -1, gobspect.CompareValues(b, a))
-	})
-
-	t.Run("int vs uint uses float64 path", func(t *testing.T) {
-		a := gobspect.IntValue{V: 10}
-		b := gobspect.UintValue{V: 20}
-		assert.Equal(t, -1, gobspect.CompareValues(a, b))
-		assert.Equal(t, 1, gobspect.CompareValues(b, a))
-	})
+// TestCompareValuesNumericTransitivity is the sweep's cross-kind case:
+// through float64, Int(2^53+1) ~ Float(2^53) ~ Int(2^53) while the two ints
+// differ, which is not transitive.
+func TestCompareValuesNumericTransitivity(t *testing.T) {
+	lo, f, hi := gobspect.IntValue{V: 1 << 53}, gobspect.FloatValue{V: 1 << 53}, gobspect.IntValue{V: 1<<53 + 1}
+	assert.Equal(t, -1, gobspect.CompareValues(lo, f), "equal value: int before float")
+	assert.Equal(t, -1, gobspect.CompareValues(f, hi))
+	assert.Equal(t, -1, gobspect.CompareValues(lo, hi))
 }
 
 func TestCompareValuesOpaques(t *testing.T) {
-	t.Run("both decoded compare via fmt.Sprint", func(t *testing.T) {
-		a := gobspect.OpaqueValue{TypeName: "T", Decoded: "aaa"}
-		b := gobspect.OpaqueValue{TypeName: "T", Decoded: "bbb"}
-		assert.Equal(t, -1, gobspect.CompareValues(a, b))
-		assert.Equal(t, 1, gobspect.CompareValues(b, a))
-		assert.Equal(t, 0, gobspect.CompareValues(a, a))
-	})
-
-	t.Run("both raw compare hex", func(t *testing.T) {
-		a := gobspect.OpaqueValue{TypeName: "T", Raw: []byte{0x01}}
-		b := gobspect.OpaqueValue{TypeName: "T", Raw: []byte{0x02}}
-		assert.Equal(t, -1, gobspect.CompareValues(a, b))
-		assert.Equal(t, 1, gobspect.CompareValues(b, a))
-	})
-
-	t.Run("decoded vs raw compares via fmt.Sprint vs hex", func(t *testing.T) {
-		a := gobspect.OpaqueValue{TypeName: "T", Decoded: "abc"}
-		b := gobspect.OpaqueValue{TypeName: "T", Raw: []byte{0x01}}
-		result := gobspect.CompareValues(a, b)
-		assert.True(t, result == -1 || result == 0 || result == 1)
-	})
+	bigInt := func(raw ...byte) gobspect.OpaqueValue {
+		return gobspect.OpaqueValue{Encoding: "gob", Raw: raw, DecodedBy: "math/big.Int"}
+	}
+	timeAt := func(sec, nsec int64) gobspect.OpaqueValue {
+		raw, err := time.Unix(sec, nsec).UTC().MarshalBinary()
+		require.NoError(t, err)
+		return gobspect.OpaqueValue{Encoding: "gob", Raw: raw, DecodedBy: "time.Time"}
+	}
+	tests := []struct {
+		name string
+		a, b gobspect.OpaqueValue
+		want int
+	}{
+		// The sweep's cases: as text, "9" > "10" and "…:05Z" > "…:05.5Z".
+		{"big.Int 9 < 10", bigInt(0x02, 0x09), bigInt(0x02, 0x0a), -1},
+		{"big.Int -10 < 9", bigInt(0x03, 0x0a), bigInt(0x02, 0x09), -1},
+		{"time 5s < 5.5s", timeAt(5, 0), timeAt(5, 5e8), -1},
+		{"orderable before malformed", bigInt(0x02, 0x7f), bigInt(0x7f), -1},
+		{"malformed by raw", bigInt(0x7f, 0x01), bigInt(0x7f, 0x02), -1},
+		{
+			"decoder name first",
+			gobspect.OpaqueValue{Raw: []byte{9}, DecodedBy: "a"},
+			gobspect.OpaqueValue{Raw: []byte{1}, DecodedBy: "b"},
+			-1,
+		},
+		{"undecoded by raw", gobspect.OpaqueValue{TypeName: "T", Raw: []byte{1}}, gobspect.OpaqueValue{TypeName: "T", Raw: []byte{2}}, -1},
+		{
+			"decoded text ignored",
+			gobspect.OpaqueValue{TypeName: "T", Raw: []byte{1}, Decoded: "zzz"},
+			gobspect.OpaqueValue{TypeName: "T", Raw: []byte{2}, Decoded: "aaa"},
+			-1,
+		},
+		{"type name breaks ties", gobspect.OpaqueValue{TypeName: "A", Raw: []byte{1}}, gobspect.OpaqueValue{TypeName: "B", Raw: []byte{1}}, -1},
+		{"equal", bigInt(0x02, 0x09), bigInt(0x02, 0x09), 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, gobspect.CompareValues(tc.a, tc.b))
+			assert.Equal(t, -tc.want, gobspect.CompareValues(tc.b, tc.a))
+		})
+	}
 }
 
-func TestCompareValuesInterfaceUnwrap(t *testing.T) {
+// TestCompareValuesComposites checks that composites compare structurally,
+// never by rendered text, which truncates []byte after 64 bytes.
+func TestCompareValuesComposites(t *testing.T) {
+	long := func(last byte) gobspect.Value {
+		b := make([]byte, 100)
+		b[99] = last
+		return gobspect.StructValue{TypeName: "T", Fields: []gobspect.Field{{Name: "B", Value: gobspect.BytesValue{V: b}}}}
+	}
+	assert.Equal(t, -1, gobspect.CompareValues(long(1), long(2)), "a difference past the 64-byte render cut")
+	assert.False(t, gobspect.Equal(long(1), long(2)))
+
+	slice := func(vs ...int64) gobspect.Value {
+		s := gobspect.SliceValue{ElemType: "int"}
+		for _, v := range vs {
+			s.Elems = append(s.Elems, gobspect.IntValue{V: v})
+		}
+		return s
+	}
+	assert.Equal(t, -1, gobspect.CompareValues(slice(9), slice(10)), "elements compare by value, not text")
+	assert.Equal(t, -1, gobspect.CompareValues(slice(1), slice(1, 0)), "a prefix sorts first")
+	assert.Equal(t, -1, gobspect.CompareValues(gobspect.SliceValue{ElemType: "int"}, gobspect.SliceValue{ElemType: "string"}),
+		"empty slices order by element type, as Equal tells them apart")
+
+	m := func(k string, v int64) gobspect.Value {
+		return gobspect.MapValue{Entries: []gobspect.MapEntry{
+			{Key: gobspect.StringValue{V: "x"}, Value: gobspect.IntValue{V: 0}},
+			{Key: gobspect.StringValue{V: k}, Value: gobspect.IntValue{V: v}},
+		}}
+	}
+	assert.Equal(t, -1, gobspect.CompareValues(m("a", 5), m("b", 1)), "entries in key order: a < b decides")
+	assert.Equal(t, -1, gobspect.CompareValues(m("a", 1), m("a", 2)))
+	assert.Equal(t, 0, gobspect.CompareValues(m("a", 1), gobspect.MapValue{Entries: []gobspect.MapEntry{
+		{Key: gobspect.StringValue{V: "a"}, Value: gobspect.IntValue{V: 1}},
+		{Key: gobspect.StringValue{V: "x"}, Value: gobspect.IntValue{V: 0}},
+	}}), "wire order does not participate")
+}
+
+// TestMapEqualIsLinear is the regression test for sweep #22: Equal matched
+// map entries in quadratic time, so a 50k-entry map took 2.3 s and diff,
+// which called Equal at every level, multiplied that by the depth.
+func TestMapEqualIsLinear(t *testing.T) {
+	const n = 200_000
+	entries := make([]gobspect.MapEntry, n)
+	for i := range entries {
+		entries[i] = gobspect.MapEntry{Key: gobspect.IntValue{V: int64(i)}, Value: gobspect.StringValue{V: "v"}}
+	}
+	a := gobspect.MapValue{Entries: entries}
+	b := gobspect.MapValue{Entries: slices.Clone(entries)}
+	slices.Reverse(b.Entries)
+
+	start := time.Now()
+	assert.True(t, gobspect.Equal(a, b))
+	assert.True(t, gobspect.Comparer{Fold: true}.Equal(a, b))
+	// Quadratic matching takes minutes here; linear takes well under a
+	// second, even under the race detector.
+	assert.Less(t, time.Since(start), 10*time.Second)
+}
+
+func TestCompareValuesInterfaces(t *testing.T) {
 	inner1 := gobspect.StringValue{V: "apple"}
 	inner2 := gobspect.StringValue{V: "banana"}
 	wrapped1 := gobspect.InterfaceValue{TypeName: "string", Value: inner1}
@@ -315,50 +460,91 @@ func TestCompareValuesInterfaceUnwrap(t *testing.T) {
 		assert.Equal(t, 0, gobspect.CompareValues(wrapped1, wrapped1))
 	})
 
-	t.Run("one side wrapped", func(t *testing.T) {
+	t.Run("one side wrapped orders by value first", func(t *testing.T) {
 		assert.Equal(t, -1, gobspect.CompareValues(wrapped1, inner2))
 		assert.Equal(t, 1, gobspect.CompareValues(wrapped2, inner1))
 	})
 
-	t.Run("neither wrapped", func(t *testing.T) {
-		assert.Equal(t, -1, gobspect.CompareValues(inner1, inner2))
+	t.Run("equal values: the bare one first", func(t *testing.T) {
+		assert.Equal(t, 1, gobspect.CompareValues(wrapped1, inner1))
+		assert.Equal(t, -1, gobspect.CompareValues(inner1, wrapped1))
+	})
+
+	t.Run("values in an any field sort by value", func(t *testing.T) {
+		// The sweep's gq -sort case: grouped by type name, 1, 100.0, 50
+		// and 2.5 sorted as 2.5, 100, 1, 50.
+		vals := []gobspect.Value{
+			gobspect.InterfaceValue{TypeName: "int", Value: gobspect.IntValue{V: 1}},
+			gobspect.InterfaceValue{TypeName: "float64", Value: gobspect.FloatValue{V: 100}},
+			gobspect.InterfaceValue{TypeName: "int", Value: gobspect.IntValue{V: 50}},
+			gobspect.InterfaceValue{TypeName: "float64", Value: gobspect.FloatValue{V: 2.5}},
+		}
+		slices.SortFunc(vals, gobspect.CompareValues)
+		var got []string
+		for _, v := range vals {
+			s, _ := gobspect.FormatScalar(gobspect.Unwrap(v))
+			got = append(got, s)
+		}
+		assert.Equal(t, []string{"1", "2.5", "50", "100.0"}, got)
 	})
 }
 
-func TestCompareValuesFold(t *testing.T) {
-	t.Run("Apple < banana under CompareValues (A=65 < b=98)", func(t *testing.T) {
-		a := gobspect.StringValue{V: "Apple"}
-		b := gobspect.StringValue{V: "banana"}
-		assert.Equal(t, -1, gobspect.CompareValues(a, b))
-	})
+func TestComparerFoldOrder(t *testing.T) {
+	fold := gobspect.Comparer{Fold: true}
+	str := func(s string) gobspect.Value { return gobspect.StringValue{V: s} }
+	tests := []struct {
+		name  string
+		a, b  string
+		plain int
+		fold  int
+	}{
+		{"Apple, banana", "Apple", "banana", -1, -1},
+		{"Banana, apple", "Banana", "apple", -1, 1},
+		{"Hello, hello", "Hello", "hello", -1, 0},
+		{"Kelvin sign folds to k", "\u212a", "k", 1, 0},
+		{"long s folds to s", "\u017f", "S", 1, 0},
+		{"sharp s is not SS", "ß", "SS", 1, 1},
+		{"dotted I is not i", "İ", "i", 1, 1},
+		{"folded form is lower case", "_", "A", 1, -1},
+		{"invalid bytes stay distinct", "\xff", "\xfe", 1, 1},
+		{"invalid bytes after characters", "\xff", "\U0010ffff", 1, 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.plain, gobspect.CompareValues(str(tc.a), str(tc.b)))
+			assert.Equal(t, tc.fold, fold.Compare(str(tc.a), str(tc.b)))
+			assert.Equal(t, tc.fold == 0, fold.Equal(str(tc.a), str(tc.b)))
+			assert.Equal(t, tc.fold == 0, strings.EqualFold(tc.a, tc.b) && utf8.ValidString(tc.a+tc.b),
+				"fold equality is strings.EqualFold on valid UTF-8")
+		})
+	}
+}
 
-	t.Run("Apple < banana under CompareValuesFold (apple < banana)", func(t *testing.T) {
-		a := gobspect.StringValue{V: "Apple"}
-		b := gobspect.StringValue{V: "banana"}
-		assert.Equal(t, -1, gobspect.CompareValuesFold(a, b))
-	})
-
-	t.Run("Banana < apple under CompareValues (B=66 < a=97)", func(t *testing.T) {
-		a := gobspect.StringValue{V: "Banana"}
-		b := gobspect.StringValue{V: "apple"}
-		assert.Equal(t, -1, gobspect.CompareValues(a, b))
-	})
-
-	t.Run("Banana > apple under CompareValuesFold (banana > apple)", func(t *testing.T) {
-		a := gobspect.StringValue{V: "Banana"}
-		b := gobspect.StringValue{V: "apple"}
-		assert.Equal(t, 1, gobspect.CompareValuesFold(a, b))
-	})
-
-	t.Run("fold equality", func(t *testing.T) {
-		a := gobspect.StringValue{V: "Hello"}
-		b := gobspect.StringValue{V: "hello"}
-		assert.Equal(t, 0, gobspect.CompareValuesFold(a, b))
-	})
-
-	t.Run("fold non-string uses same logic as CompareValues", func(t *testing.T) {
-		a := gobspect.IntValue{V: 1}
-		b := gobspect.IntValue{V: 2}
-		assert.Equal(t, gobspect.CompareValues(a, b), gobspect.CompareValuesFold(a, b))
-	})
+// TestComparerFoldReachesNestedStrings is the regression test for Fold
+// stopping at the top level: strings inside composites, map keys included,
+// compared by rendered text, case and all.
+func TestComparerFoldReachesNestedStrings(t *testing.T) {
+	fold := gobspect.Comparer{Fold: true}
+	str := func(s string) gobspect.Value { return gobspect.StringValue{V: s} }
+	tests := []struct {
+		name string
+		a, b gobspect.Value
+	}{
+		{"struct field", holder(str("ABC")), holder(str("abc"))},
+		{"slice element", gobspect.SliceValue{Elems: []gobspect.Value{str("X")}}, gobspect.SliceValue{Elems: []gobspect.Value{str("x")}}},
+		{
+			"map key",
+			gobspect.MapValue{Entries: []gobspect.MapEntry{{Key: str("Key"), Value: gobspect.IntValue{V: 1}}}},
+			gobspect.MapValue{Entries: []gobspect.MapEntry{{Key: str("kEY"), Value: gobspect.IntValue{V: 1}}}},
+		},
+		{"inside an interface", iface("string", str("Go")), iface("string", str("GO"))},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.True(t, fold.Equal(tc.a, tc.b))
+			assert.Zero(t, fold.Compare(tc.a, tc.b))
+			assert.Equal(t, fold.Key(tc.a), fold.Key(tc.b))
+			assert.False(t, gobspect.Equal(tc.a, tc.b), "without Fold the case differs")
+		})
+	}
 }

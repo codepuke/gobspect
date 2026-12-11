@@ -473,9 +473,8 @@ func TestDiff_InterfaceWrapping_InsideComposites(t *testing.T) {
 	aWrapped := gobspect.SliceValue{ElemType: "any", Elems: []gobspect.Value{wrap(p1), wrap(p2)}}
 	bUnwrapped := gobspect.SliceValue{ElemType: "any", Elems: []gobspect.Value{p1, p2}}
 
-	// Same contents, just different interface-wrapping: must diff to nothing.
-	assert.Nil(t, diff.Diff(aWrapped, bUnwrapped),
-		"InterfaceValue wrapping must not register as a difference inside a slice")
+	// A one-sided wrapper is a difference under the default Comparer.
+	assert.False(t, gobspect.Equal(aWrapped, bUnwrapped))
 
 	// Now modify one wrapped struct: the delta should point to the mutated slot.
 	p2b := structVal("Payload", strField("Note", "three"))

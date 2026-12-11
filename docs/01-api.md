@@ -389,28 +389,38 @@ A `Stats` always describes a completely drained stream; on error, `Stats` return
 ## Comparing values
 
 ```go
-func Equal(a, b Value) bool
-func CompareValues(a, b Value) int
-func CompareValuesFold(a, b Value) int
-```
-
-`Equal` is strict structural equality: kinds must match, composite shapes must line up exactly, and primitives compare by native value — `IntValue{5}` is not equal to `FloatValue{5}`. Floats compare structurally rather than by IEEE semantics, so `NaN` equals `NaN`; anything else would report phantom differences when a stream is compared against an identical copy.
-
-`CompareValues` returns -1, 0, or +1 with a total ordering: cross-kind numerics are coerced through `float64`, `NaN` sorts below everything else, complex values order by real then imaginary part, and composites fall back to comparing their `Format` output. `CompareValuesFold` adds case-insensitive string comparison.
-
-For configurable semantics, use a `Comparer`:
-
-```go
 type Comparer struct {
-    IgnoreInterfaceTypeName bool // compare only the concrete value inside interfaces
-    Fold                    bool // case-insensitive string comparison
+    IgnoreInterfaceTypeName bool // drop every InterfaceValue layer, at any depth
+    Fold                    bool // compare strings under Unicode simple case folding
 }
 
 func (c Comparer) Equal(a, b Value) bool
 func (c Comparer) Compare(a, b Value) int
+func (c Comparer) Key(v Value) string
+
+func Equal(a, b Value) bool        // Comparer{}.Equal
+func CompareValues(a, b Value) int // Comparer{}.Compare
 ```
 
-By default an `InterfaceValue`'s `TypeName` participates in comparison — for a named scalar, the name is the only place the distinction between, say, `Miles(5)` and `Kilos(5)` survives. Set `IgnoreInterfaceTypeName` when comparing streams from different builds of the same program, where a module path change would otherwise make every interface-typed field read as modified. When only one side is interface-wrapped, the wrapper is unwrapped automatically, so a value read through an interface still equals the same value read directly.
+`Comparer` is the one place comparison is configured; the `diff` and `sortval` packages take one too. For every setting, `Compare` is a total order (returning -1, 0 or +1), `Equal(a, b)` holds exactly when `Compare(a, b)` is 0, and `Key(a) == Key(b)` exactly when `Equal(a, b)`. Nothing is compared by its rendered text, so nothing is truncated.
+
+Equality is structural:
+
+- **Interfaces.** Every `InterfaceValue` layer counts: both values must sit in the same chain of interface type names around equal concrete values, so a value wrapped on one side only differs from the bare value. For a named scalar the name is the only place the distinction between, say, `Miles(5)` and `Kilos(5)` survives. Set `IgnoreInterfaceTypeName` when comparing streams from different builds of the same program, where a module path change would otherwise make every interface-typed field read as modified; it removes every layer, at every depth.
+- **Numbers.** Kinds must match: `IntValue{5}`, `UintValue{5}` and `FloatValue{5}` are three different values. Every `NaN` equals every other `NaN`, whatever its payload, so a stream equals a copy of itself; `-0` differs from `0`, since gob keeps the sign and output shows it.
+- **Strings** compare byte for byte or, under `Fold`, under Unicode simple case folding, the folding `strings.EqualFold` uses (`"ß"` does not equal `"SS"`). `Fold` reaches every string at any depth, map keys included, but never type or field names.
+- **Opaques** compare `TypeName`, `Encoding`, `Raw` and `DecodedBy`; `Decoded`, `Guessed` and `DecodeErr` follow from those and do not participate.
+- **Structs** match `TypeName` and match their fields by name in any order, as gob itself does. **Maps** match `TypeName`, `KeyType` and `ElemType` and their entries in any order. **Slices** match `TypeName`, `ElemType` and their elements in order; **arrays** also match `Len`. `GobTypeID` never participates, and a Go nil `Value` counts as `NilValue`.
+
+`Compare` orders the concrete values first and the interface type-name chains only after that, so values in an `any` field sort by value whatever their concrete type. Across kinds the order is
+
+```
+nil < bool < number < complex < string < []byte < opaque < struct < map < slice < array
+```
+
+Ints, uints and floats share one kind and compare by exact numeric value, without converting through `float64` (`Int(2^53+1)` sorts after `Float(2^53)`); `NaN` sorts first, and numbers of equal value order int, uint, float, with `-0` just before `0`. Complex values order by real, then imaginary part. Opaques order by `DecodedBy`, then by the value they encode where `CompareOpaque` can order them, so `big.Int` 9 sorts before 10 and a time 5 s before 5.5 s; other blobs order by their bytes. Structs order by type name, then field by field in name order; maps by their labels, then entry by entry in key order; slices and arrays element by element.
+
+`Key` is a comparer-aware counterpart to `CanonicalKey`: a string that identifies a value's equivalence class under the comparer, for hashing and matching. Equal and the diff package use it to match map keys in linear time.
 
 ## Companion subpackages
 
@@ -420,7 +430,7 @@ Six subpackages build on the core AST.
 
 :::examples query-get
 
-**`github.com/codepuke/gobspect/diff`** — structural diffing of two `Value` trees or two streams. Produces a `Delta` AST mirroring the input structure, with text, color, and JSON rendering, plus `HasChanges` for quick regression checks. Leaf equality follows `gobspect.Equal`.
+**`github.com/codepuke/gobspect/diff`** — structural diffing of two `Value` trees or two streams. Produces a `Delta` AST mirroring the input structure, with text, color, and JSON rendering, plus `HasChanges` for quick regression checks. Equality follows a `gobspect.Comparer`.
 
 **`github.com/codepuke/gobspect/sortval`** — sorting utilities for sequences of `Value` nodes, with multi-key `SortSpec` support and a parser for CLI-style sort flags.
 

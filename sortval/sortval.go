@@ -79,10 +79,7 @@ func ParseSortSpec(keysFlag string, defaultDesc, fold, dropMissing bool) (SortSp
 // Returns -1, 0, or +1. Each key's direction is applied independently.
 // Missing fields produce NilValue{} for comparison (regardless of DropMissing).
 func (s SortSpec) Compare(a, b gobspect.Value) int {
-	cmpFn := gobspect.CompareValues
-	if s.Fold {
-		cmpFn = gobspect.CompareValuesFold
-	}
+	cmpFn := gobspect.Comparer{Fold: s.Fold}.Compare
 	for _, key := range s.Keys {
 		av, _ := extractSortKey(a, key.Field)
 		bv, _ := extractSortKey(b, key.Field)

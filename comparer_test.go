@@ -79,33 +79,51 @@ func TestComparerZeroValueMatchesPackageFuncs(t *testing.T) {
 	for _, p := range pairs {
 		assert.Equal(t, gobspect.Equal(p[0], p[1]), gobspect.Comparer{}.Equal(p[0], p[1]))
 		assert.Equal(t, gobspect.CompareValues(p[0], p[1]), gobspect.Comparer{}.Compare(p[0], p[1]))
-		assert.Equal(t, gobspect.CompareValuesFold(p[0], p[1]), gobspect.Comparer{Fold: true}.Compare(p[0], p[1]))
 	}
 }
 
-// TestComparerFold checks that the Fold setting reaches the same strings the
-// standalone CompareValuesFold did, and composes with the type-name setting.
+// TestComparerFold checks that Fold composes with the type-name setting
+// rather than overriding it.
 func TestComparerFold(t *testing.T) {
 	upper, lower := gobspect.StringValue{V: "ABC"}, gobspect.StringValue{V: "abc"}
 
 	assert.NotZero(t, gobspect.Comparer{}.Compare(upper, lower))
 	assert.Zero(t, gobspect.Comparer{Fold: true}.Compare(upper, lower))
 
-	// Fold composes with IgnoreInterfaceTypeName rather than overriding it.
 	a, b := iface("A", upper), iface("B", lower)
 	assert.NotZero(t, gobspect.Comparer{Fold: true}.Compare(a, b), "type names still differ")
 	assert.Zero(t, gobspect.Comparer{Fold: true, IgnoreInterfaceTypeName: true}.Compare(a, b))
 }
 
-// TestComparerMixedInterfaceShapes covers the documented leniency: a value read
-// through an interface still equals the same value read directly, because a
-// one-sided wrapper is unwrapped rather than treated as a difference.
+// TestComparerMixedInterfaceShapes covers a value wrapped on one side only.
+// The wrapper is part of the value unless IgnoreInterfaceTypeName drops it;
+// the previous rule unwrapped one-sided wrappers but ordered two wrappers by
+// name first, which was not transitive.
 func TestComparerMixedInterfaceShapes(t *testing.T) {
 	bare := gobspect.IntValue{V: 7}
-	for _, c := range []gobspect.Comparer{{}, {IgnoreInterfaceTypeName: true}} {
-		assert.True(t, c.Equal(iface("T", bare), bare))
-		assert.True(t, c.Equal(bare, iface("T", bare)))
-		assert.Zero(t, c.Compare(iface("T", bare), bare))
+	wrapped := iface("T", bare)
+
+	assert.False(t, gobspect.Comparer{}.Equal(wrapped, bare))
+	assert.Equal(t, 1, gobspect.Comparer{}.Compare(wrapped, bare), "equal values: the shorter chain first")
+	assert.Equal(t, -1, gobspect.Comparer{}.Compare(wrapped, gobspect.IntValue{V: 8}), "the value decides first")
+
+	ignore := gobspect.Comparer{IgnoreInterfaceTypeName: true}
+	assert.True(t, ignore.Equal(wrapped, bare))
+	assert.Zero(t, ignore.Compare(wrapped, bare))
+
+	// The sweep's intransitive triple: a bare 7, a wrapped 7 and a value
+	// wrapped under a name that sorts first.
+	other := iface("A", gobspect.IntValue{V: 9})
+	vals := []gobspect.Value{bare, wrapped, other}
+	for _, x := range vals {
+		for _, y := range vals {
+			for _, z := range vals {
+				c := gobspect.Comparer{}
+				if c.Compare(x, y) <= 0 && c.Compare(y, z) <= 0 {
+					assert.LessOrEqual(t, c.Compare(x, z), 0, "%#v <= %#v <= %#v", x, y, z)
+				}
+			}
+		}
 	}
 }
 

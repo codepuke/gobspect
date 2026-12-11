@@ -14,10 +14,10 @@ import (
 // FuzzCompareDiff checks the ordering and diffing contracts over pairs of
 // values decoded from two independent streams.
 //
-// CompareValues is documented as subtle around NaN and cross-numeric float64
-// coercion, so its order axioms are worth asserting directly rather than
-// assuming. Diff is checked against Equal: the two must agree on whether two
-// values differ, otherwise one of them is wrong.
+// The Comparer contract (a total order whose equivalence is Equal and
+// Key) is asserted directly on decoded values. Diff is checked against
+// Equal: the two must agree on whether two values differ, otherwise one of
+// them is wrong.
 func FuzzCompareDiff(f *testing.F) {
 	seeds := fuzzSeedCorpus(f, "testdata")
 	seeds = append(seeds, multiValueSeed(f))
@@ -77,11 +77,12 @@ func FuzzCompareDiff(f *testing.F) {
 				if c.Compare(a, a) != 0 {
 					t.Fatalf("Compare not reflexive at index %d under %+v", i, c)
 				}
-				// Equal is strictly stronger than Compare, so it must imply a
-				// zero ordering under the same settings.
-				if c.Equal(a, b) && c.Compare(a, b) != 0 {
-					t.Fatalf("Equal says equal but Compare says %d at index %d under %+v",
-						c.Compare(a, b), i, c)
+				// Equal is exactly Compare == 0, and Key identifies Equal's
+				// classes.
+				if eq := c.Equal(a, b); eq != (c.Compare(a, b) == 0) {
+					t.Fatalf("Equal = %v but Compare = %d at index %d under %+v", eq, c.Compare(a, b), i, c)
+				} else if eq != (c.Key(a) == c.Key(b)) {
+					t.Fatalf("Equal = %v disagrees with Key at index %d under %+v", eq, i, c)
 				}
 				// Ignoring the interface type name can only merge values, never
 				// split them: anything equal while honoring the name stays equal
@@ -95,12 +96,6 @@ func FuzzCompareDiff(f *testing.F) {
 				}
 			}
 
-			// Equal is documented as strictly stronger than CompareValues:
-			// it rejects cross-kind numeric equivalence (IntValue{5} vs
-			// FloatValue{5}) and compares opaques by raw bytes rather than
-			// decoded form, both of which CompareValues treats as equal. So
-			// the implication only runs one way — Equal must imply cmp == 0,
-			// but not the reverse.
 			eq := gobspect.Equal(a, b)
 
 			// Diff is permitted to be more forgiving than Equal

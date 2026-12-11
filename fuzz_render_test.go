@@ -71,8 +71,8 @@ func FuzzRender(f *testing.F) {
 			if c := gobspect.CompareValues(v, v); c != 0 {
 				t.Fatalf("CompareValues(v, v) = %d, want 0 for %s", c, gobspect.ValueKind(v))
 			}
-			if c := gobspect.CompareValuesFold(v, v); c != 0 {
-				t.Fatalf("CompareValuesFold(v, v) = %d, want 0 for %s", c, gobspect.ValueKind(v))
+			if c := (gobspect.Comparer{Fold: true}).Compare(v, v); c != 0 {
+				t.Fatalf("Comparer{Fold: true}.Compare(v, v) = %d, want 0 for %s", c, gobspect.ValueKind(v))
 			}
 
 			for _, rc := range cases {
