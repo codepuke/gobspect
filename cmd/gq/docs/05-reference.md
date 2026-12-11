@@ -62,7 +62,7 @@ Covered in depth on the Output Formats page.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-r` | false | Raw string: omit quotes for string results; `pretty` only. Also applies to strings wrapped in an interface value (common for top-level `any` fields) |
+| `-r` | false | Raw string: omit quotes for string results; `pretty` only. Also applies to strings wrapped in an interface value (common for top-level `any` fields). Control characters other than tab, newline and CR are printed as escapes such as `\x1b` |
 | `-bytes` | `hex` | Byte slice rendering: `hex`, `base64`, or `literal`; `pretty`, `csv`, `tsv` only |
 | `-max-bytes N` | 64 | Truncation limit for byte slices; 0 = no limit; `pretty`, `csv`, `tsv` only |
 | `-time-format` | RFC3339Nano | Go time layout for `time.Time` values |

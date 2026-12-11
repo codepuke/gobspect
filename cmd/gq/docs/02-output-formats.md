@@ -60,6 +60,8 @@ gq -r -f session.gob .Username
 
 `-r` also applies to strings wrapped in an interface value, which is common for top-level `any` fields. It is only meaningful with `pretty` output; combining it with another format is a usage error.
 
+The string comes from the stream, so `-r` still escapes the control characters a terminal would act on: tab, newline and carriage return print as themselves, and anything else, such as ESC, prints as a Go-style escape like `\x1b`.
+
 ### Color
 
 Pretty output is colorized with ANSI escapes when stdout is a terminal, and plain when piping or redirecting. Override the detection with `-color` (force on) or `-no-color` (force off):
@@ -138,7 +140,7 @@ B5,4.50
 
 CSV output follows RFC 4180: a cell containing a comma, a double quote, or a line break is wrapped in double quotes, and embedded quotes are doubled (`"say ""hi"""`).
 
-TSV output never quotes. Instead, a tab, newline, carriage return, or backslash inside a cell is written as the escape `\t`, `\n`, `\r`, or `\\`, following the PostgreSQL text-format convention. Every record is one line and every tab separates columns, so `cut -f2` or `awk -F'\t'` always lands on the right field, and PostgreSQL's `COPY ... FROM` loads the file as-is. A quote is just a quote: `say "hi"` comes out unchanged.
+TSV output never quotes. Instead, a tab, newline, carriage return, or backslash inside a cell is written as the escape `\t`, `\n`, `\r`, or `\\`, following the PostgreSQL text-format convention, and any other control character or invalid UTF-8 byte as `\xNN`. Every record is one line and every tab separates columns, so `cut -f2` or `awk -F'\t'` always lands on the right field, and PostgreSQL's `COPY ... FROM` loads the file as-is. A quote is just a quote: `say "hi"` comes out unchanged. CSV output writes control characters other than tab, newline and carriage return as Go escapes such as `\x1b`, so neither format can carry a terminal escape sequence from the stream.
 
 ### Spreadsheet safety
 

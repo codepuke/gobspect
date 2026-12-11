@@ -5,6 +5,7 @@ import (
 	"io"
 
 	"github.com/codepuke/gobspect"
+	"github.com/codepuke/gobspect/internal/escape"
 )
 
 // Format selects the rendering of a value written by [Render].
@@ -43,7 +44,10 @@ type RenderOptions struct {
 
 	// Raw prints string results without surrounding quotes (pretty only).
 	// Interface wrappers are unwrapped — through every nested layer — before
-	// the string check.
+	// the string check. Tab, newline and carriage return are printed as is;
+	// every other control character (ESC included) is written as a Go-style
+	// escape such as \x1b, so a string from the stream cannot drive the
+	// terminal.
 	Raw bool
 
 	// Compact suppresses JSON indentation (FormatJSON only; FormatJSONL is
@@ -104,7 +108,7 @@ func Render(w io.Writer, v gobspect.Value, o RenderOptions) error {
 		}
 		if o.Raw {
 			if sv, ok := gobspect.Unwrap(v).(gobspect.StringValue); ok {
-				_, err := fmt.Fprintln(w, sv.V)
+				_, err := fmt.Fprintln(w, escape.Cell(sv.V))
 				return err
 			}
 		}

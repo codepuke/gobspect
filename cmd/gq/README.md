@@ -64,7 +64,7 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 | `-max-bytes N` | 64 | Truncation limit for byte slices; 0 = no limit; `pretty`/`csv`/`tsv` only |
 | `-color` | auto | Force color on; `pretty` values, `pretty` diffs, and `go` schemas only |
 | `-no-color` | auto | Force color off; accepted in every mode |
-| `-r` | false | Raw string: omit quotes for string results; `pretty` only. Also applies to strings wrapped in an interface value (common for top-level `any` fields). |
+| `-r` | false | Raw string: omit quotes for string results; `pretty` only. Also applies to strings wrapped in an interface value (common for top-level `any` fields). Control characters other than tab, newline and CR are printed as escapes such as `\x1b`. |
 | `-compact` | false | Compact JSON output (no indentation); `json` only |
 | `-no-headers` | false | Suppress header row; `csv`/`tsv` only |
 | `-csv-safe` | false | Prefix a single quote to cells a spreadsheet would run as formulas (CSV injection); `csv`/`tsv` only |

@@ -118,6 +118,11 @@ func TestRenderRaw(t *testing.T) {
 			},
 			want: "deep\n",
 		},
+		{
+			name: "control characters escaped, newlines kept",
+			v:    gobspect.StringValue{V: "a\x1b]0;pwn\x07b\nc\td"},
+			want: `a\x1b]0;pwn\x07b` + "\nc\td\n",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
