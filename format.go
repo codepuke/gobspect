@@ -197,9 +197,10 @@ func WithRedactKeys(cfg RedactConfig) FormatOption {
 
 // WithRedactTypes redacts all values whose type name matches one of the names in
 // cfg.Types. Checked against [StructValue.TypeName], [InterfaceValue.TypeName],
-// and [OpaqueValue.TypeName]. May be combined with [WithRedactKeys]; both rules
-// apply. cfg.Char and cfg.TextLength control the fill character and output
-// length, identical to their meaning in [RedactConfig].
+// [OpaqueValue.TypeName] and [OpaqueValue.DecodedBy]. May be combined with
+// [WithRedactKeys]; both rules apply. cfg.Char and cfg.TextLength control the
+// fill character and output length, identical to their meaning in
+// [RedactConfig].
 //
 // gob names one type two ways. A value encoded directly carries only its bare
 // type name ("Time", "Secret"); a value stored in an interface also carries
@@ -213,6 +214,13 @@ func WithRedactKeys(cfg RedactConfig) FormatOption {
 // A direct value carries no package, so a qualified name does match a direct
 // value of any type with the same bare name. Leading '*'s are ignored, and
 // matching a whole InterfaceValue redacts its "(TypeName)" prefix too.
+//
+// An opaque value's DecodedBy, the name of the decoder that recognized it,
+// is matched like the qualified name of an interface. gob often leaves an
+// opaque value unnamed, such as a *time.Time field, which gobspect then
+// recognizes by its content; "time.Time" and "Time" redact it all the same.
+// A value recognized as a guess is redacted too: redaction errs on the side
+// of hiding.
 func WithRedactTypes(cfg RedactTypesConfig) FormatOption {
 	return func(c *formatConfig) { c.redactTypes = &cfg }
 }
@@ -920,19 +928,23 @@ func (r *renderer) indent(depth int) {
 // [WithRedactTypes]. qualified is the TypeName of the interface v was
 // stored in, or "" when v was not read through an interface.
 func typeRedacted(names []string, v Value, qualified string) bool {
-	var wire string
+	var wire, decodedBy string
 	switch v := v.(type) {
 	case StructValue:
 		wire = v.TypeName
 	case InterfaceValue:
 		wire = v.TypeName
 	case OpaqueValue:
-		wire = v.TypeName
+		wire, decodedBy = v.TypeName, v.DecodedBy
 	}
-	if wire == "" && qualified == "" {
+	if wire == "" && qualified == "" && decodedBy == "" {
 		return false
 	}
-	return slices.ContainsFunc(names, func(n string) bool { return typeNameMatches(n, wire, qualified) })
+	// The decoder's name is a registered, package-qualified name, matched
+	// like an interface's.
+	return slices.ContainsFunc(names, func(n string) bool {
+		return typeNameMatches(n, wire, qualified) || decodedBy != "" && typeNameMatches(n, "", decodedBy)
+	})
 }
 
 // typeNameMatches reports whether the configured type name selects a value

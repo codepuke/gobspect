@@ -1,11 +1,14 @@
 package gobspect_test
 
 import (
+	"bytes"
+	"encoding/gob"
 	"io"
 	"math"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/codepuke/gobspect"
 	"github.com/stretchr/testify/assert"
@@ -311,6 +314,45 @@ func TestFormat_RedactTypesNames(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			got := gobspect.Format(tt.v, gobspect.WithRedactTypes(gobspect.RedactTypesConfig{Types: tt.types, Char: '#'}))
+			assert.Equal(t, tt.redacted, strings.Contains(got, "#"), "got %q", got)
+		})
+	}
+}
+
+// TestFormat_RedactTypesDecodedBy checks that WithRedactTypes matches an
+// opaque value by the decoder that recognized it. gob leaves a *time.Time
+// field unnamed, so its time used to print whatever the configured name.
+func TestFormat_RedactTypesDecodedBy(t *testing.T) {
+	t.Parallel()
+	type stamped struct{ At *time.Time }
+	at := time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC)
+	var buf bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&buf).Encode(stamped{At: &at}))
+	vals, err := gobspect.New().Stream(&buf).Collect()
+	require.NoError(t, err)
+	require.Len(t, vals, 1)
+	v := vals[0]
+	ov, ok := gobspect.Unwrap(v.(gobspect.StructValue).Fields[0].Value).(gobspect.OpaqueValue)
+	require.True(t, ok)
+	require.Empty(t, ov.TypeName, "the fixture needs an unnamed opaque")
+	require.Equal(t, "time.Time", ov.DecodedBy)
+
+	tests := []struct {
+		name     string
+		types    []string
+		redacted bool
+	}{
+		{"qualified name", []string{"time.Time"}, true},
+		{"bare name", []string{"Time"}, true},
+		{"pointer name", []string{"*time.Time"}, true},
+		{"other package", []string{"mytime.Time"}, false},
+		{"unrelated name", []string{"Date"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := gobspect.Format(v, gobspect.WithRedactTypes(gobspect.RedactTypesConfig{Types: tt.types, Char: '#'}))
+			assert.Equal(t, tt.redacted, !strings.Contains(got, "2024-06-01"), "got %q", got)
 			assert.Equal(t, tt.redacted, strings.Contains(got, "#"), "got %q", got)
 		})
 	}

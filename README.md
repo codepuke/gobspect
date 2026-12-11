@@ -288,7 +288,7 @@ out := gobspect.Format(v,
 )
 ```
 
-`WithRedactTypes` redacts all values whose `TypeName` matches, regardless of where they appear. It accepts a `RedactTypesConfig` that controls which types to redact and how the fill characters are rendered:
+`WithRedactTypes` redacts all values whose `TypeName` matches, regardless of where they appear; an opaque value also matches by the decoder that recognized it (`DecodedBy`), so `time.Time` catches a time gob left unnamed. It accepts a `RedactTypesConfig` that controls which types to redact and how the fill characters are rendered:
 
 ```go
 out := gobspect.Format(v,
