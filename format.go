@@ -24,7 +24,7 @@ type FormatOption func(*formatConfig)
 type MapOrder int
 
 const (
-	MapOrderSorted    MapOrder = iota // default: sort entries by rendered key; see WithMapOrder
+	MapOrderSorted    MapOrder = iota // default: sort entries by their keys' rendering; see WithMapOrder
 	MapOrderInsertion                 // skip sorting; use wire (insertion) order
 )
 
@@ -241,13 +241,18 @@ func WithInlineWidth(n int) FormatOption {
 }
 
 // WithMapOrder sets the ordering of map entries in [Format] output.
-// The default ([MapOrderSorted]) sorts entries by their plain-text rendered
-// key. Keys that render alike (NaN keys, keys that differ only past the
-// WithMaxBytes truncation, opaque keys with equal decoded text) are ordered by
-// their [CanonicalKey], and entries whose keys are identical by the
-// CanonicalKey of their values, so the output never depends on wire order.
-// [MapOrderInsertion] skips sorting and iterates entries in the order they
-// appear in [MapValue.Entries] (wire order).
+// The default ([MapOrderSorted]) sorts entries by the plain text of their
+// keys' renderings, compared over the first 256 bytes, with the keys
+// rendered as at the top level: a multi-line key's continuation lines are
+// compared without their indentation, which changes no order but makes a
+// map's order the same wherever it sits. Keys that render alike that far
+// (NaN keys, keys that differ only past the WithMaxBytes truncation or past
+// 256 bytes, opaque keys with equal decoded text) are ordered by their
+// structure, and entries whose keys are identical by the structure of their
+// values, in a fixed order that tells apart exactly what [CanonicalKey]
+// does, so the output never depends on wire order. [MapOrderInsertion]
+// skips sorting and iterates entries in the order they appear in
+// [MapValue.Entries] (wire order).
 func WithMapOrder(order MapOrder) FormatOption {
 	return func(c *formatConfig) { c.mapOrder = order }
 }
@@ -295,9 +300,11 @@ func (c *formatConfig) colored() bool { return c.color != (ColorScheme{}) }
 // [WithMapOrder].
 //
 // Output is streamed to w as it is produced, through a buffer unless w is a
-// *bufio.Writer, *bytes.Buffer or *strings.Builder, so rendering takes time
-// and memory proportional to the output. The first write error aborts
-// rendering and is returned.
+// *bufio.Writer, *bytes.Buffer or *strings.Builder. Rendering takes time
+// proportional to the output, however deep the value: sorting a map adds a
+// logarithmic factor, and finding each key's place renders at most its first
+// 256 bytes once more. Memory grows with the size of the value, not with
+// the output. The first write error aborts rendering and is returned.
 //
 // Every name taken from the stream (type and field names, map key and
 // element type labels, interface and opaque type prefixes) and every opaque
@@ -321,7 +328,7 @@ func FormatTo(w io.Writer, v Value, opts ...FormatOption) error {
 		sw = bw
 	}
 	out := &writerSink{w: sw}
-	r := renderer{cfg: newFormatConfig(opts), out: out}
+	r := renderer{cfg: newFormatConfig(opts), out: out, st: newRenderState()}
 	r.value(v, 0)
 	if out.err != nil {
 		return out.err
@@ -355,7 +362,7 @@ func FormatScalar(v Value, opts ...FormatOption) (string, bool) {
 		return "", false
 	}
 	var sb strings.Builder
-	r := renderer{cfg: newFormatConfig(opts), out: &writerSink{w: &sb}}
+	r := renderer{cfg: newFormatConfig(opts), out: &writerSink{w: &sb}, st: newRenderState()}
 	r.value(v, 0)
 	return sb.String(), true
 }
@@ -366,7 +373,7 @@ func FormatScalar(v Value, opts ...FormatOption) (string, bool) {
 type sink interface {
 	// text writes s wrapped in the style st.
 	text(st Style, s string)
-	// rendered writes text that a captureSink produced earlier: plain is the
+	// rendered writes text that a prefixSink captured earlier: plain is the
 	// uncolored form and styled the colored one.
 	rendered(plain, styled string)
 	// done reports that the sink wants no more output: a write failed, or a
@@ -396,15 +403,26 @@ func (s *writerSink) write(str string) {
 	}
 }
 
-// captureSink records a rendering in plain and, when color is on, styled
-// form. Map keys are captured once and the plain form used to sort them, so
-// a key is never rendered a second time.
-type captureSink struct {
+// prefixSink captures the first limit bytes of a rendering's plain form,
+// the key a map entry sorts by, and the styled form too while the plain
+// form is whole. It reports done once the plain form is cut, so a renderer
+// writing to it stops after limit bytes however large the value is.
+type prefixSink struct {
 	plain, styled strings.Builder
+	limit         int
 	color         bool
+	cut           bool // the rendering ran past limit
 }
 
-func (s *captureSink) text(st Style, str string) {
+func (s *prefixSink) text(st Style, str string) {
+	if s.cut {
+		return
+	}
+	if room := s.limit - s.plain.Len(); len(str) > room {
+		s.plain.WriteString(str[:room])
+		s.cut = true
+		return
+	}
 	s.plain.WriteString(str)
 	if s.color {
 		s.styled.WriteString(st.Prefix)
@@ -413,23 +431,22 @@ func (s *captureSink) text(st Style, str string) {
 	}
 }
 
-func (s *captureSink) rendered(plain, styled string) {
+func (s *prefixSink) rendered(plain, styled string) {
+	if s.cut {
+		return
+	}
+	if room := s.limit - s.plain.Len(); len(plain) > room {
+		s.plain.WriteString(plain[:room])
+		s.cut = true
+		return
+	}
 	s.plain.WriteString(plain)
 	if s.color {
 		s.styled.WriteString(styled)
 	}
 }
 
-func (s *captureSink) done() bool { return false }
-
-// result returns the captured plain and styled text.
-func (s *captureSink) result() (plain, styled string) {
-	plain = s.plain.String()
-	if !s.color {
-		return plain, plain
-	}
-	return plain, s.styled.String()
-}
+func (s *prefixSink) done() bool { return s.cut }
 
 // measureSink counts the runes of plain output that fits on one line. It
 // stops at the first newline, and, when bounded, as soon as the count passes
@@ -467,16 +484,24 @@ func (s *measureSink) add(str string) {
 
 // renderer walks a Value tree once, writing to out as it goes.
 //
-// The only decision that needs to look ahead is whether a map, slice or
-// array fits on one line. fits answers it with a probe: the collection's
-// single-line form is rendered into a bounded measureSink, which gives up
-// after the inline width (or at the first newline), so a probe costs at most
-// the inline width however deep the tree is. Once a collection is known to
-// fit, everything inside it fits too, so its children render with inline set
-// and never probe again.
+// Two decisions look ahead. The first is whether a map, slice or array fits
+// on one line. fits answers it with a probe: the collection's single-line
+// form is rendered into a bounded measureSink, which gives up after the
+// inline width (or at the first newline), so a probe costs at most the
+// inline width however deep the tree is. Once a collection is known to fit,
+// everything inside it fits too, so its children render with inline set and
+// never probe again.
+//
+// The second is the order of a map's entries, which sort by the first
+// mapKeySortBytes bytes of each key's rendering; see sortedEntries. A sort
+// prefix stops after that many bytes, and the maps inside it are sorted once
+// and remembered, so a key is never rendered whole more than once, and each
+// byte of the output lies in the sort prefixes of at most
+// mapKeySortBytes/len("map[]{") enclosing keys.
 type renderer struct {
 	cfg *formatConfig
 	out sink
+	st  *renderState
 
 	// inline forces collections onto one line: an enclosing collection has
 	// already been shown to fit, or this renderer is a probe.
@@ -484,8 +509,10 @@ type renderer struct {
 	// probe marks a fit probe. Map entries are then measured in wire order,
 	// since the order does not change the width.
 	probe bool
-	// pad caches indentation: cfg.indent repeated a power-of-two times.
-	pad string
+	// keep marks a renderer whose maps may be rendered again: one rendering
+	// a key's sort prefix. It keeps the display order of every map it
+	// sorts in st, for the renderer that meets the map next.
+	keep bool
 	// ifaceName is the TypeName of the interface whose concrete value is
 	// about to be rendered: the package-qualified name WithRedactTypes
 	// matches alongside the value's own wire name.
@@ -737,12 +764,16 @@ func (r *renderer) mapValue(v MapValue, depth int) {
 		r.out.text(Style{}, "\n")
 	}
 	if r.out.done() {
-		// A measurement ended at the newline: skip rendering the keys.
+		// A measurement ended at the newline: skip sorting the keys.
 		return
 	}
 	saved := r.inline
 	r.inline = inline
-	for i, e := range r.sortedEntries(v, depth+1) {
+	var sorted []sortedEntry
+	if r.cfg.mapOrder != MapOrderInsertion {
+		sorted = r.sortedEntries(v)
+	}
+	for i, e := range v.Entries {
 		if r.out.done() {
 			break
 		}
@@ -751,9 +782,19 @@ func (r *renderer) mapValue(v MapValue, depth int) {
 		} else if i > 0 {
 			r.out.text(Style{}, ", ")
 		}
-		r.out.rendered(e.plainKey, e.styledKey)
+		if sorted != nil {
+			se := &sorted[i]
+			e = se.MapEntry
+			if se.reuse {
+				r.out.rendered(se.plain, se.styled)
+			} else {
+				r.value(e.Key, depth+1)
+			}
+		} else {
+			r.value(e.Key, depth+1)
+		}
 		r.out.text(Style{}, ": ")
-		r.entryValue(e.MapEntry, depth+1)
+		r.entryValue(e, depth+1)
 		if !inline {
 			r.out.text(Style{}, "\n")
 		}
@@ -798,62 +839,106 @@ func redactKeyName(k Value) (string, bool) {
 	return "", false
 }
 
-// renderedEntry is a map entry with its key rendered for display and
-// sorting, and canonical keys computed on demand to break sort ties.
-type renderedEntry struct {
+// mapKeySortBytes is how much of each key's plain rendering sorts a map's
+// entries; see WithMapOrder. It bounds the work of sorting: a key is
+// rendered only this far to find its place.
+const mapKeySortBytes = 256
+
+// renderState is shared by the renderers of one Format call.
+type renderState struct {
+	// orders holds the display order of maps sorted by a renderer with keep
+	// set, until a renderer without it takes the order to render the map.
+	orders map[orderID][]sortedEntry
+	// cmp breaks ties between keys whose sort prefixes are equal, by
+	// structural identity, and remembers the canonical order of every
+	// entry list it sorts for the rest of the call.
+	cmp comparison
+	// pad caches indentation: cfg.indent repeated a power-of-two times.
+	pad string
+}
+
+func newRenderState() *renderState {
+	return &renderState{cmp: comparison{exact: true, sorting: 1}}
+}
+
+// orderID identifies a map's entries in one rendering mode: a map's keys
+// render differently inline, so they may sort differently.
+type orderID struct {
+	first  *MapEntry
+	n      int
+	inline bool
+}
+
+// sortedEntry is a map entry with its sort prefix: the first
+// mapKeySortBytes bytes of its key's plain rendering, unindented.
+type sortedEntry struct {
 	MapEntry
-	plainKey, styledKey string
-	keyCanon, valCanon  string
-	haveKeyCanon        bool
-	haveValCanon        bool
+	plain string
+	// styled is the key's whole colored rendering, and reuse reports that
+	// plain and styled are the key as it renders in place: the rendering was
+	// whole and on one line, so indentation cannot change it.
+	styled string
+	reuse  bool
 }
 
-func (e *renderedEntry) keyCanonical() string {
-	if !e.haveKeyCanon {
-		e.keyCanon, e.haveKeyCanon = CanonicalKey(e.Key), true
-	}
-	return e.keyCanon
-}
-
-func (e *renderedEntry) valCanonical() string {
-	if !e.haveValCanon {
-		e.valCanon, e.haveValCanon = CanonicalKey(e.Value), true
-	}
-	return e.valCanon
-}
-
-// sortedEntries renders each key of v exactly once, at depth, and returns
-// the entries in display order. Keys inherit r.inline: inside a map that
-// fits on one line they are known to fit too.
+// sortedEntries returns v's entries in display order. r.inline must be set
+// as v's entries render.
 //
-// Unless WithMapOrder asks for wire order, entries sort by their plain
-// rendered key; ties (NaN keys, keys that differ only past a truncation
-// point, opaque keys with equal decoded text) fall back to the key's
-// CanonicalKey and then the value's, so the order never depends on the
-// order of the entries on the wire.
-func (r *renderer) sortedEntries(v MapValue, depth int) []*renderedEntry {
-	entries := make([]*renderedEntry, len(v.Entries))
+// Entries sort by the first mapKeySortBytes bytes of their key's plain
+// rendering, made as if the map were at the top level, without the
+// indentation of the lines a key continues on. Indentation is the same on
+// both sides of the first difference between two keys, so leaving it out
+// changes no order; it also makes a map's order independent of where it
+// sits. Keys that render alike that far (NaN keys, keys that differ only
+// past the WithMaxBytes cut or the sort prefix, opaque keys with equal
+// decoded text) are ordered by their structure, and entries whose keys are
+// identical by the structure of their values, so the order never depends
+// on the order of the entries on the wire.
+//
+// Each key is rendered only as far as its sort prefix, and the maps inside
+// it are sorted once: a renderer with keep set remembers their order, which
+// the renderer that later renders the key takes. A key whose prefix is its
+// whole single-line rendering is written from the prefix and not rendered
+// again.
+func (r *renderer) sortedEntries(v MapValue) []sortedEntry {
+	id := orderID{&v.Entries[0], len(v.Entries), r.inline}
+	if es, ok := r.st.orders[id]; ok {
+		if !r.keep {
+			delete(r.st.orders, id)
+		}
+		return es
+	}
+	color := r.cfg.colored()
+	es := make([]sortedEntry, len(v.Entries))
 	for i, e := range v.Entries {
-		cs := &captureSink{color: r.cfg.colored()}
-		kr := renderer{cfg: r.cfg, out: cs, inline: r.inline}
-		kr.value(e.Key, depth)
-		re := &renderedEntry{MapEntry: e}
-		re.plainKey, re.styledKey = cs.result()
-		entries[i] = re
+		ps := &prefixSink{limit: mapKeySortBytes, color: color}
+		kr := renderer{cfg: r.cfg, out: ps, st: r.st, inline: r.inline, keep: true}
+		kr.value(e.Key, 0)
+		se := sortedEntry{MapEntry: e, plain: ps.plain.String()}
+		if !ps.cut && strings.IndexByte(se.plain, '\n') < 0 {
+			se.reuse, se.styled = true, se.plain
+			if color {
+				se.styled = ps.styled.String()
+			}
+		}
+		es[i] = se
 	}
-	if r.cfg.mapOrder == MapOrderInsertion {
-		return entries
-	}
-	slices.SortFunc(entries, func(a, b *renderedEntry) int {
-		if c := strings.Compare(a.plainKey, b.plainKey); c != 0 {
+	slices.SortFunc(es, func(a, b sortedEntry) int {
+		if c := strings.Compare(a.plain, b.plain); c != 0 {
 			return c
 		}
-		if c := strings.Compare(a.keyCanonical(), b.keyCanonical()); c != 0 {
+		if c := r.st.cmp.compare(a.Key, b.Key); c != 0 {
 			return c
 		}
-		return strings.Compare(a.valCanonical(), b.valCanonical())
+		return r.st.cmp.compare(a.Value, b.Value)
 	})
-	return entries
+	if r.keep {
+		if r.st.orders == nil {
+			r.st.orders = make(map[orderID][]sortedEntry)
+		}
+		r.st.orders[id] = es
+	}
+	return es
 }
 
 // fits reports whether render, which renders one collection, produces a
@@ -861,7 +946,7 @@ func (r *renderer) sortedEntries(v MapValue, depth int) []*renderedEntry {
 // probe, so this costs at most the inline width.
 func (r *renderer) fits(render func(p *renderer)) bool {
 	m := &measureSink{limit: r.cfg.width(), bounded: true}
-	render(&renderer{cfg: r.cfg, out: m, inline: true, probe: true})
+	render(&renderer{cfg: r.cfg, out: m, st: r.st, inline: true, probe: true})
 	return !m.done()
 }
 
@@ -886,7 +971,7 @@ func (r *renderer) fill(v Value, char rune, textLength int, typeMatched bool) {
 // this costs at most the width of one line of v.
 func (r *renderer) lineWidth(v Value, skipTypeCheck bool) int {
 	m := &measureSink{}
-	mr := renderer{cfg: r.cfg, out: m}
+	mr := renderer{cfg: r.cfg, out: m, st: r.st, keep: r.keep}
 	if skipTypeCheck {
 		mr.unredacted(v, 0)
 	} else {
@@ -898,19 +983,22 @@ func (r *renderer) lineWidth(v Value, skipTypeCheck bool) int {
 	return m.runes
 }
 
-// indent writes depth levels of indentation.
+// indent writes depth levels of indentation, unless the sink wants no more
+// output: a probe that ended at a newline still closes the collections it
+// was inside, and must not build their indentation.
 func (r *renderer) indent(depth int) {
 	n := depth * len(r.cfg.indent)
-	if n == 0 {
+	if n == 0 || r.out.done() {
 		return
 	}
-	if r.pad == "" {
-		r.pad = r.cfg.indent
+	st := r.st
+	if st.pad == "" {
+		st.pad = r.cfg.indent
 	}
-	for len(r.pad) < n {
-		r.pad += r.pad
+	for len(st.pad) < n {
+		st.pad += st.pad
 	}
-	r.out.text(Style{}, r.pad[:n])
+	r.out.text(Style{}, st.pad[:n])
 }
 
 // typeRedacted reports whether v's type name matches one of names; see

@@ -82,21 +82,26 @@ import (
 //     that way follow those that can and compare by Raw. Ties break on Raw,
 //     then TypeName, then Encoding.
 //   - Structs order by TypeName, then by their fields taken in name order,
-//     each by name and then value, a struct whose fields run out first
-//     sorting first.
+//     fields with equal names in value order, each by name and then value,
+//     a struct whose fields run out first sorting first.
 //   - Maps order by TypeName, KeyType and ElemType, then by their entries
-//     taken in key order, each by key and then value. Slices order by
+//     taken in key order, entries with equal keys in value order, each by
+//     key and then value. Slices order by
 //     TypeName and ElemType, then element by element; arrays by TypeName,
 //     ElemType and Len, then element by element. A shorter sequence sorts
 //     before a longer one it is a prefix of.
 //
 // # Cost
 //
-// Equal and Compare take time linear in the size of the values for the
-// shapes encoders produce. Maps whose keys are composite, and structs or
-// maps holding duplicate names or keys (which only a hand-built value or a
-// hostile stream has, or Fold makes), are canonicalized through [Comparer.Key],
-// whose cost grows with nesting depth as well as size.
+// Fields and entries are matched as sets, so every struct whose fields are
+// out of name order, and every map, is put into a canonical order before it
+// is compared or keyed. Each call to Equal, Compare or Key does that once per
+// struct and map it reaches, however deep the value, and a comparison made
+// while sorting one set stops at the first difference, so a call takes time
+// close to linear in the size of its arguments: sorting adds logarithmic
+// factors, and nesting adds nothing. Separate calls share no work, so a sort
+// that calls Compare once per pair canonicalizes a large map once per
+// comparison it takes part in.
 type Comparer struct {
 	// IgnoreInterfaceTypeName removes every [InterfaceValue] layer before
 	// comparing, at every depth, so that only the concrete values matter.
@@ -137,19 +142,45 @@ func CompareValues(a, b Value) int { return Comparer{}.Compare(a, b) }
 // Equal reports whether a and b are equal under c's settings. See [Comparer]
 // for the rules. It agrees with Compare: c.Equal(a, b) == (c.Compare(a, b) == 0).
 func (c Comparer) Equal(a, b Value) bool {
-	if !c.IgnoreInterfaceTypeName && !sameChain(a, b) {
-		return false
-	}
-	return c.equalConcrete(concrete(a), concrete(b))
+	s := comparison{c: c}
+	return s.equal(a, b)
 }
 
 // Compare orders a and b under c's settings, returning -1, 0 or +1. See
 // [Comparer] for the order.
 func (c Comparer) Compare(a, b Value) int {
-	if r := c.compareConcrete(concrete(a), concrete(b)); r != 0 || c.IgnoreInterfaceTypeName {
-		return r
-	}
-	return compareChains(a, b)
+	s := comparison{c: c}
+	return s.compare(a, b)
+}
+
+// comparison is the state of one call to Equal, Compare, Key or
+// [CanonicalKey]: the canonical order of the field and entry lists it has
+// sorted, so that none is sorted twice.
+//
+// Without it, comparing two maps sorts both entry lists, and sorting one
+// compares its entries, which sorts the maps inside them again, so every
+// level of nesting repeated the work of the levels below it. A call walks
+// each value once, so a list met on that walk needs no memo; only a list met
+// while sorting another one, which a sort may compare many times, is kept.
+type comparison struct {
+	c Comparer
+	// exact switches to structural identity, CanonicalKey's equivalence:
+	// floats by bit pattern, struct fields in order, and opaques by TypeName,
+	// Encoding and Raw alone. c is then the zero Comparer.
+	exact bool
+	// sorting counts the sorts under way; the lists canonicalized meanwhile
+	// are kept in fields and entries.
+	sorting int
+	fields  map[listID[Field]][]Field
+	entries map[listID[MapEntry]][]MapEntry
+}
+
+// listID identifies a field or entry list by its backing array and length.
+// Values are immutable, so a list's canonical order never changes during a
+// call.
+type listID[T any] struct {
+	first *T
+	n     int
 }
 
 // concrete returns v with every interface layer removed, and a Go nil as
@@ -243,14 +274,19 @@ func kindRank(v Value) int {
 	return rankNil
 }
 
-// isScalar reports whether a concrete value has no children, so comparing
-// it never recurses.
-func isScalar(v Value) bool { return kindRank(v) <= rankOpaque }
-
 // — Equality ————————————————————————————————————————————————————————————————
 
+// equal reports whether a and b are equal under s.c. It is not used in exact
+// mode.
+func (s *comparison) equal(a, b Value) bool {
+	if !s.c.IgnoreInterfaceTypeName && !sameChain(a, b) {
+		return false
+	}
+	return s.equalConcrete(concrete(a), concrete(b))
+}
+
 // equalConcrete reports whether two concrete values are equal.
-func (c Comparer) equalConcrete(a, b Value) bool {
+func (s *comparison) equalConcrete(a, b Value) bool {
 	switch a := a.(type) {
 	case NilValue:
 		_, ok := b.(NilValue)
@@ -272,7 +308,7 @@ func (c Comparer) equalConcrete(a, b Value) bool {
 		return ok && floatsEqual(a.Real, b.Real) && floatsEqual(a.Imag, b.Imag)
 	case StringValue:
 		b, ok := b.(StringValue)
-		return ok && c.stringsEqual(a.V, b.V)
+		return ok && s.c.stringsEqual(a.V, b.V)
 	case BytesValue:
 		b, ok := b.(BytesValue)
 		return ok && bytes.Equal(a.V, b.V)
@@ -282,19 +318,19 @@ func (c Comparer) equalConcrete(a, b Value) bool {
 			a.Encoding == b.Encoding && bytes.Equal(a.Raw, b.Raw)
 	case StructValue:
 		b, ok := b.(StructValue)
-		return ok && a.TypeName == b.TypeName && c.equalFields(a.Fields, b.Fields)
+		return ok && a.TypeName == b.TypeName && s.equalFields(a.Fields, b.Fields)
 	case MapValue:
 		b, ok := b.(MapValue)
 		return ok && a.TypeName == b.TypeName && a.KeyType == b.KeyType &&
-			a.ElemType == b.ElemType && c.equalEntries(a.Entries, b.Entries)
+			a.ElemType == b.ElemType && s.equalEntries(a.Entries, b.Entries)
 	case SliceValue:
 		b, ok := b.(SliceValue)
 		return ok && a.TypeName == b.TypeName && a.ElemType == b.ElemType &&
-			c.equalLists(a.Elems, b.Elems)
+			s.equalLists(a.Elems, b.Elems)
 	case ArrayValue:
 		b, ok := b.(ArrayValue)
 		return ok && a.TypeName == b.TypeName && a.ElemType == b.ElemType &&
-			a.Len == b.Len && c.equalLists(a.Elems, b.Elems)
+			a.Len == b.Len && s.equalLists(a.Elems, b.Elems)
 	}
 	return false
 }
@@ -315,12 +351,12 @@ func (c Comparer) stringsEqual(x, y string) bool {
 	return c.Fold && compareFolded(x, y) == 0
 }
 
-func (c Comparer) equalLists(a, b []Value) bool {
+func (s *comparison) equalLists(a, b []Value) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if !c.Equal(a[i], b[i]) {
+		if !s.equal(a[i], b[i]) {
 			return false
 		}
 	}
@@ -329,7 +365,7 @@ func (c Comparer) equalLists(a, b []Value) bool {
 
 // equalFields reports whether two field lists hold the same (name, value)
 // pairs in any order.
-func (c Comparer) equalFields(a, b []Field) bool {
+func (s *comparison) equalFields(a, b []Field) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -344,20 +380,20 @@ func (c Comparer) equalFields(a, b []Field) bool {
 	}
 	if aligned && uniqueNames(a) {
 		for i := range a {
-			if !c.Equal(a[i].Value, b[i].Value) {
+			if !s.equal(a[i].Value, b[i].Value) {
 				return false
 			}
 		}
 		return true
 	}
-	return c.equalGroups(len(a), len(b),
+	return s.equalGroups(len(a), len(b),
 		func(i int) string { return a[i].Name }, func(i int) string { return b[i].Name },
 		func(i int) Value { return a[i].Value }, func(i int) Value { return b[i].Value })
 }
 
 // equalEntries reports whether two entry lists hold the same (key, value)
 // pairs in any order: a hash join on the keys, linear for unique keys.
-func (c Comparer) equalEntries(a, b []MapEntry) bool {
+func (s *comparison) equalEntries(a, b []MapEntry) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -365,17 +401,17 @@ func (c Comparer) equalEntries(a, b []MapEntry) bool {
 	case 0:
 		return true
 	case 1:
-		return c.Equal(a[0].Key, b[0].Key) && c.Equal(a[0].Value, b[0].Value)
+		return s.equal(a[0].Key, b[0].Key) && s.equal(a[0].Value, b[0].Value)
 	}
-	return c.equalGroups(len(a), len(b),
-		func(i int) string { return c.Key(a[i].Key) }, func(i int) string { return c.Key(b[i].Key) },
+	return s.equalGroups(len(a), len(b),
+		func(i int) string { return s.key(a[i].Key) }, func(i int) string { return s.key(b[i].Key) },
 		func(i int) Value { return a[i].Value }, func(i int) Value { return b[i].Value })
 }
 
 // equalGroups matches two lists of (group, value) pairs as multisets. Pairs
 // group by the string the group funcs return, which must identify each
 // group exactly; within a group the values must match as multisets.
-func (c Comparer) equalGroups(na, nb int, groupA, groupB func(int) string, valA, valB func(int) Value) bool {
+func (s *comparison) equalGroups(na, nb int, groupA, groupB func(int) string, valA, valB func(int) Value) bool {
 	groups := make(map[string][]int, nb)
 	for i := range nb {
 		g := groupB(i)
@@ -389,7 +425,7 @@ func (c Comparer) equalGroups(na, nb int, groupA, groupB func(int) string, valA,
 			return false
 		}
 		if len(bs) == 1 {
-			if !c.Equal(valA(i), valB(bs[0])) {
+			if !s.equal(valA(i), valB(bs[0])) {
 				return false
 			}
 			delete(groups, g)
@@ -409,10 +445,10 @@ func (c Comparer) equalGroups(na, nb int, groupA, groupB func(int) string, valA,
 		}
 		counts := make(map[string]int, len(bs))
 		for _, i := range bs {
-			counts[c.Key(valB(i))]++
+			counts[s.key(valB(i))]++
 		}
 		for _, i := range as {
-			k := c.Key(valA(i))
+			k := s.key(valA(i))
 			if counts[k] == 0 {
 				return false
 			}
@@ -449,8 +485,17 @@ func uniqueNames(fs []Field) bool {
 
 // — Order ———————————————————————————————————————————————————————————————————
 
+// compare orders a and b: concrete values first, then, unless interface
+// type names are ignored, the chains of interface type names around them.
+func (s *comparison) compare(a, b Value) int {
+	if r := s.compareConcrete(concrete(a), concrete(b)); r != 0 || s.c.IgnoreInterfaceTypeName {
+		return r
+	}
+	return compareChains(a, b)
+}
+
 // compareConcrete orders two concrete values.
-func (c Comparer) compareConcrete(a, b Value) int {
+func (s *comparison) compareConcrete(a, b Value) int {
 	if ra, rb := kindRank(a), kindRank(b); ra != rb {
 		return cmp.Compare(ra, rb)
 	}
@@ -458,36 +503,48 @@ func (c Comparer) compareConcrete(a, b Value) int {
 	case BoolValue:
 		return compareBools(a.V, b.(BoolValue).V)
 	case IntValue, UintValue, FloatValue:
-		return compareNumbers(a, b)
+		r := compareNumbers(a, b)
+		if r == 0 && s.exact {
+			if fa, ok := a.(FloatValue); ok {
+				r = compareBits(fa.V, b.(FloatValue).V)
+			}
+		}
+		return r
 	case ComplexValue:
 		b := b.(ComplexValue)
-		if r := compareFloats(a.Real, b.Real); r != 0 {
-			return r
+		r := cmp.Or(compareFloats(a.Real, b.Real), compareFloats(a.Imag, b.Imag))
+		if r == 0 && s.exact {
+			r = cmp.Or(compareBits(a.Real, b.Real), compareBits(a.Imag, b.Imag))
 		}
-		return compareFloats(a.Imag, b.Imag)
+		return r
 	case StringValue:
-		return c.compareStrings(a.V, b.(StringValue).V)
+		return s.c.compareStrings(a.V, b.(StringValue).V)
 	case BytesValue:
 		return bytes.Compare(a.V, b.(BytesValue).V)
 	case OpaqueValue:
-		return compareOpaques(a, b.(OpaqueValue))
+		b := b.(OpaqueValue)
+		if s.exact {
+			return cmp.Or(bytes.Compare(a.Raw, b.Raw), strings.Compare(a.TypeName, b.TypeName),
+				strings.Compare(string(a.Encoding), string(b.Encoding)))
+		}
+		return compareOpaques(a, b)
 	case StructValue:
-		return c.compareStructs(a, b.(StructValue))
+		return s.compareStructs(a, b.(StructValue))
 	case MapValue:
-		return c.compareMaps(a, b.(MapValue))
+		return s.compareMaps(a, b.(MapValue))
 	case SliceValue:
 		b := b.(SliceValue)
 		if r := cmp.Or(strings.Compare(a.TypeName, b.TypeName), strings.Compare(a.ElemType, b.ElemType)); r != 0 {
 			return r
 		}
-		return c.compareLists(a.Elems, b.Elems)
+		return s.compareLists(a.Elems, b.Elems)
 	case ArrayValue:
 		b := b.(ArrayValue)
 		if r := cmp.Or(strings.Compare(a.TypeName, b.TypeName), strings.Compare(a.ElemType, b.ElemType),
 			cmp.Compare(a.Len, b.Len)); r != 0 {
 			return r
 		}
-		return c.compareLists(a.Elems, b.Elems)
+		return s.compareLists(a.Elems, b.Elems)
 	}
 	return 0 // NilValue
 }
@@ -502,6 +559,10 @@ func compareBools(x, y bool) int {
 		return -1
 	}
 }
+
+// compareBits orders two floats by bit pattern, which tells NaNs with
+// different payloads apart.
+func compareBits(x, y float64) int { return cmp.Compare(math.Float64bits(x), math.Float64bits(y)) }
 
 // Number ranks: numbers of equal value order int, uint, float.
 func numberRank(v Value) int {
@@ -659,44 +720,58 @@ func compareBlobs(a, b OpaqueValue) int {
 	return bytes.Compare(a.Raw, b.Raw)
 }
 
-func (c Comparer) compareLists(a, b []Value) int {
+func (s *comparison) compareLists(a, b []Value) int {
 	for i := range min(len(a), len(b)) {
-		if r := c.Compare(a[i], b[i]); r != 0 {
+		if r := s.compare(a[i], b[i]); r != 0 {
 			return r
 		}
 	}
 	return cmp.Compare(len(a), len(b))
 }
 
-func (c Comparer) compareStructs(a, b StructValue) int {
+func (s *comparison) compareStructs(a, b StructValue) int {
 	if r := strings.Compare(a.TypeName, b.TypeName); r != 0 {
 		return r
 	}
-	fa, fb := c.canonicalFields(a.Fields), c.canonicalFields(b.Fields)
+	fa, fb := s.canonicalFields(a.Fields), s.canonicalFields(b.Fields)
 	for i := range min(len(fa), len(fb)) {
 		if r := strings.Compare(fa[i].Name, fb[i].Name); r != 0 {
 			return r
 		}
-		if r := c.Compare(fa[i].Value, fb[i].Value); r != 0 {
+		if r := s.compare(fa[i].Value, fb[i].Value); r != 0 {
 			return r
 		}
 	}
 	return cmp.Compare(len(fa), len(fb))
 }
 
-// canonicalFields returns fs in name order, with fields that share a name
-// ordered by the Key of their values. Equal field lists come out pairwise
-// equal, whatever their wire order.
-func (c Comparer) canonicalFields(fs []Field) []Field {
-	sorted := true
-	for i := 1; i < len(fs); i++ {
-		if fs[i-1].Name >= fs[i].Name {
-			sorted = false
-			break
+func (s *comparison) compareMaps(a, b MapValue) int {
+	if r := cmp.Or(strings.Compare(a.TypeName, b.TypeName), strings.Compare(a.KeyType, b.KeyType),
+		strings.Compare(a.ElemType, b.ElemType)); r != 0 {
+		return r
+	}
+	ea, eb := s.canonicalEntries(a.Entries), s.canonicalEntries(b.Entries)
+	for i := range min(len(ea), len(eb)) {
+		if r := s.compare(ea[i].Key, eb[i].Key); r != 0 {
+			return r
+		}
+		if r := s.compare(ea[i].Value, eb[i].Value); r != 0 {
+			return r
 		}
 	}
-	if sorted {
+	return cmp.Compare(len(ea), len(eb))
+}
+
+// canonicalFields returns fs in name order, with fields that share a name
+// in value order, so that equal field lists come out pairwise equal,
+// whatever their wire order. In exact mode it returns fs as it is.
+func (s *comparison) canonicalFields(fs []Field) []Field {
+	if s.exact || namesAscending(fs) {
 		return fs // in strict name order, so no name repeats
+	}
+	id := listID[Field]{&fs[0], len(fs)}
+	if out, ok := s.fields[id]; ok {
+		return out
 	}
 	out := slices.Clone(fs)
 	slices.SortStableFunc(out, func(x, y Field) int { return strings.Compare(x.Name, y.Name) })
@@ -706,80 +781,57 @@ func (c Comparer) canonicalFields(fs []Field) []Field {
 			j++
 		}
 		if j-i > 1 {
-			sortByKey(out[i:j], func(f Field) string { return c.Key(f.Value) })
+			s.sorting++
+			slices.SortFunc(out[i:j], func(x, y Field) int { return s.compare(x.Value, y.Value) })
+			s.sorting--
 		}
 		i = j
+	}
+	if s.sorting > 0 {
+		if s.fields == nil {
+			s.fields = make(map[listID[Field]][]Field)
+		}
+		s.fields[id] = out
 	}
 	return out
 }
 
-// sortByKey sorts xs by the string key returns for each, calling key once
-// per element.
-func sortByKey[T any](xs []T, key func(T) string) {
-	type keyed struct {
-		key string
-		x   T
-	}
-	ks := make([]keyed, len(xs))
-	for i, x := range xs {
-		ks[i] = keyed{key(x), x}
-	}
-	slices.SortStableFunc(ks, func(a, b keyed) int { return strings.Compare(a.key, b.key) })
-	for i, k := range ks {
-		xs[i] = k.x
-	}
-}
-
-func (c Comparer) compareMaps(a, b MapValue) int {
-	if r := cmp.Or(strings.Compare(a.TypeName, b.TypeName), strings.Compare(a.KeyType, b.KeyType),
-		strings.Compare(a.ElemType, b.ElemType)); r != 0 {
-		return r
-	}
-	ea, eb := c.canonicalEntries(a.Entries), c.canonicalEntries(b.Entries)
-	for i := range min(len(ea), len(eb)) {
-		if r := c.Compare(ea[i].Key, eb[i].Key); r != 0 {
-			return r
-		}
-		if r := c.Compare(ea[i].Value, eb[i].Value); r != 0 {
-			return r
+// namesAscending reports whether fs is in strictly ascending name order.
+func namesAscending(fs []Field) bool {
+	for i := 1; i < len(fs); i++ {
+		if fs[i-1].Name >= fs[i].Name {
+			return false
 		}
 	}
-	return cmp.Compare(len(ea), len(eb))
+	return true
 }
 
-// canonicalEntries returns es in a canonical order: equal entry lists come
-// out pairwise equal, whatever their wire order. When every key is a
-// scalar, the order is key order (Compare), with entries whose keys are
-// equal ordered by the Key of their values. Otherwise it is the order of
-// the Keys of the keys, then of the values, which costs no comparisons of
-// composite keys. Either way the order depends only on the entries'
+// canonicalEntries returns es in key order, with entries whose keys are
+// equal in value order, so that equal entry lists come out pairwise equal,
+// whatever their wire order. The order depends only on the entries'
 // equivalence classes, so comparing maps through it is a total order.
-func (c Comparer) canonicalEntries(es []MapEntry) []MapEntry {
+func (s *comparison) canonicalEntries(es []MapEntry) []MapEntry {
 	if len(es) < 2 {
 		return es
 	}
-	scalarKeys := true
-	for _, e := range es {
-		if !isScalar(concrete(e.Key)) {
-			scalarKeys = false
-			break
-		}
-	}
-	out := slices.Clone(es)
-	if !scalarKeys {
-		sortByKey(out, func(e MapEntry) string { return string(c.appendKey(c.appendKey(nil, e.Key), e.Value)) })
+	id := listID[MapEntry]{&es[0], len(es)}
+	if out, ok := s.entries[id]; ok {
 		return out
 	}
-	slices.SortStableFunc(out, func(x, y MapEntry) int { return c.Compare(x.Key, y.Key) })
-	for i := 0; i < len(out); {
-		j := i + 1
-		for j < len(out) && c.Compare(out[j].Key, out[i].Key) == 0 {
-			j++
+	out := slices.Clone(es)
+	s.sorting++
+	slices.SortFunc(out, func(x, y MapEntry) int {
+		if r := s.compare(x.Key, y.Key); r != 0 {
+			return r
 		}
-		if j-i > 1 {
-			sortByKey(out[i:j], func(e MapEntry) string { return c.Key(e.Value) })
+		return s.compare(x.Value, y.Value)
+	})
+	s.sorting--
+	if s.sorting > 0 {
+		if s.entries == nil {
+			s.entries = make(map[listID[MapEntry]][]MapEntry)
 		}
-		i = j
+		s.entries[id] = out
 	}
 	return out
 }
@@ -848,7 +900,8 @@ func foldRune(r rune) rune {
 // Key returns a binary string that identifies v's equivalence class under c:
 // c.Key(a) == c.Key(b) exactly when c.Equal(a, b). It is meant for hashing
 // and matching values, a map from Key to value being a set of values under
-// c, and not for display or ordering; use Compare to order.
+// c, and not for display or ordering; use Compare to order. It takes time
+// close to linear in the size of v, as Compare does.
 //
 // For the zero Comparer it differs from [CanonicalKey], which identifies
 // values up to structural identity, in three ways that follow from
@@ -857,11 +910,16 @@ func foldRune(r rune) rune {
 // Fold strings are keyed by their folded form, and under
 // IgnoreInterfaceTypeName interface layers are left out.
 func (c Comparer) Key(v Value) string {
-	return string(c.appendKey(nil, v))
+	s := comparison{c: c}
+	return s.key(v)
 }
 
+// key returns the Key of v.
+func (s *comparison) key(v Value) string { return string(s.appendKey(nil, v)) }
+
 // Key node tags. Every variable-length part carries a length or count
-// prefix, so encodings are self-delimiting.
+// prefix, so encodings are self-delimiting and a concatenation of encodings
+// is unambiguous.
 const (
 	keyNil       = 'N'
 	keyBool      = 'b'
@@ -880,16 +938,19 @@ const (
 	keyArray     = 'A'
 )
 
-// canonicalNaN is the bit pattern every NaN is keyed as.
+// canonicalNaN is the bit pattern every NaN is keyed as outside exact mode.
 const canonicalNaN = 0x7ff8000000000001
 
-func (c Comparer) appendKey(b []byte, v Value) []byte {
+// appendKey appends the key of v to b: Comparer.Key's encoding, or in exact
+// mode CanonicalKey's. A struct's fields and a map's entries are written in
+// their canonical order, which equal values share, straight into b.
+func (s *comparison) appendKey(b []byte, v Value) []byte {
 	for {
 		iv, ok := v.(InterfaceValue)
 		if !ok {
 			break
 		}
-		if !c.IgnoreInterfaceTypeName {
+		if !s.c.IgnoreInterfaceTypeName {
 			b = appendKeyString(append(b, keyInterface), iv.TypeName)
 		}
 		v = iv.Value
@@ -905,53 +966,60 @@ func (c Comparer) appendKey(b []byte, v Value) []byte {
 	case UintValue:
 		return binary.BigEndian.AppendUint64(append(b, keyUint), v.V)
 	case FloatValue:
-		return appendKeyFloat(append(b, keyFloat), v.V)
+		return s.appendKeyFloat(append(b, keyFloat), v.V)
 	case ComplexValue:
-		return appendKeyFloat(appendKeyFloat(append(b, keyComplex), v.Real), v.Imag)
+		return s.appendKeyFloat(s.appendKeyFloat(append(b, keyComplex), v.Real), v.Imag)
 	case StringValue:
-		if c.Fold {
+		if s.c.Fold {
 			return appendKeyFolded(append(b, keyFolded), v.V)
 		}
 		return appendKeyString(append(b, keyString), v.V)
 	case BytesValue:
 		return appendKeyString(append(b, keyBytes), string(v.V))
 	case OpaqueValue:
-		b = appendKeyString(append(b, keyOpaque), v.DecodedBy)
+		b = append(b, keyOpaque)
+		if !s.exact {
+			b = appendKeyString(b, v.DecodedBy)
+		}
 		b = appendKeyString(b, v.TypeName)
 		b = appendKeyString(b, string(v.Encoding))
 		return appendKeyString(b, string(v.Raw))
 	case StructValue:
 		b = appendKeyString(append(b, keyStruct), v.TypeName)
-		fields := make([][]byte, len(v.Fields))
-		for i, f := range v.Fields {
-			fields[i] = c.appendKey(appendKeyString(nil, f.Name), f.Value)
+		fields := s.canonicalFields(v.Fields)
+		b = binary.AppendUvarint(b, uint64(len(fields)))
+		for _, f := range fields {
+			b = s.appendKey(appendKeyString(b, f.Name), f.Value)
 		}
-		return appendKeySet(b, fields)
+		return b
 	case MapValue:
 		b = appendKeyString(append(b, keyMap), v.TypeName)
 		b = appendKeyString(b, v.KeyType)
 		b = appendKeyString(b, v.ElemType)
-		entries := make([][]byte, len(v.Entries))
-		for i, e := range v.Entries {
-			entries[i] = c.appendKey(c.appendKey(nil, e.Key), e.Value)
+		entries := s.canonicalEntries(v.Entries)
+		b = binary.AppendUvarint(b, uint64(len(entries)))
+		for _, e := range entries {
+			b = s.appendKey(s.appendKey(b, e.Key), e.Value)
 		}
-		return appendKeySet(b, entries)
+		return b
 	case SliceValue:
 		b = appendKeyString(append(b, keySlice), v.TypeName)
 		b = appendKeyString(b, v.ElemType)
-		return c.appendKeyList(b, v.Elems)
+		return s.appendKeyList(b, v.Elems)
 	case ArrayValue:
 		b = appendKeyString(append(b, keyArray), v.TypeName)
 		b = appendKeyString(b, v.ElemType)
 		b = binary.AppendVarint(b, int64(v.Len))
-		return c.appendKeyList(b, v.Elems)
+		return s.appendKeyList(b, v.Elems)
 	}
 	return append(b, keyNil) // NilValue, or a Go nil
 }
 
-func appendKeyFloat(b []byte, f float64) []byte {
+// appendKeyFloat appends f's bit pattern, with every NaN made one outside
+// exact mode.
+func (s *comparison) appendKeyFloat(b []byte, f float64) []byte {
 	bits := math.Float64bits(f)
-	if math.IsNaN(f) {
+	if math.IsNaN(f) && !s.exact {
 		bits = canonicalNaN
 	}
 	return binary.BigEndian.AppendUint64(b, bits)
@@ -988,21 +1056,10 @@ func uvarintLen(x uint64) int {
 	return n
 }
 
-// appendKeySet appends the members' encodings in sorted order, so that
-// their original order does not participate.
-func appendKeySet(b []byte, members [][]byte) []byte {
-	slices.SortFunc(members, bytes.Compare)
-	b = binary.AppendUvarint(b, uint64(len(members)))
-	for _, m := range members {
-		b = append(b, m...)
-	}
-	return b
-}
-
-func (c Comparer) appendKeyList(b []byte, elems []Value) []byte {
+func (s *comparison) appendKeyList(b []byte, elems []Value) []byte {
 	b = binary.AppendUvarint(b, uint64(len(elems)))
 	for _, e := range elems {
-		b = c.appendKey(b, e)
+		b = s.appendKey(b, e)
 	}
 	return b
 }
