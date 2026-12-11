@@ -48,6 +48,7 @@ var safeFlags = [][]string{
 	{"-time-format", "2006-01-02"},
 	{"-time-format", "%%%"},
 	{"-no-headers"},
+	{"-csv-safe"},
 	{"-hetero", "first"},
 	{"-hetero", "reject"},
 	{"-hetero", "union"},

@@ -101,7 +101,7 @@ Writes a single value as a tabular row. On the first call it emits the header ro
 
 - **Struct values**: each field becomes a column. Fields absent from a row (gob omits zero-valued fields) are emitted as empty strings so every row has the same column count as the header.
 - **Scalar values**: a single-column table with header `"value"`.
-- **Interface values**: unwrapped automatically before writing.
+- **Interface values**: unwrapped automatically, through every nested layer, before writing.
 
 ### Flush
 
