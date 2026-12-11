@@ -376,6 +376,8 @@ type sink interface {
 	// rendered writes text that a prefixSink captured earlier: plain is the
 	// uncolored form and styled the colored one.
 	rendered(plain, styled string)
+	// indent writes pad, the indentation of a line levels deep.
+	indent(pad string, levels int)
 	// done reports that the sink wants no more output: a write failed, or a
 	// measurement already has its answer.
 	done() bool
@@ -395,6 +397,8 @@ func (s *writerSink) text(st Style, str string) {
 
 func (s *writerSink) rendered(_, styled string) { s.write(styled) }
 
+func (s *writerSink) indent(pad string, _ int) { s.write(pad) }
+
 func (s *writerSink) done() bool { return s.err != nil }
 
 func (s *writerSink) write(str string) {
@@ -404,21 +408,46 @@ func (s *writerSink) write(str string) {
 }
 
 // prefixSink captures the first limit bytes of a rendering's plain form,
-// the key a map entry sorts by, and the styled form too while the plain
-// form is whole. It reports done once the plain form is cut, so a renderer
-// writing to it stops after limit bytes however large the value is.
+// the key a map entry sorts by, and while the plain form is whole the styled
+// form too, and where each line's indentation went, so that a whole
+// rendering can be written again at any depth. It reports done once the
+// plain form is cut, so a renderer writing to it stops after limit bytes
+// however large the value is.
+//
+// One prefixSink captures every key of a map in turn, appending to the same
+// buffers; start begins the current key.
 type prefixSink struct {
 	plain, styled strings.Builder
+	indents       []indentMark
+	start         keySpan
 	limit         int
 	color         bool
-	cut           bool // the rendering ran past limit
+	cut           bool // the current key ran past limit
+}
+
+// keySpan locates one key's capture in a prefixSink's buffers.
+type keySpan struct{ plain, styled, indents int }
+
+// indentMark records where a prefixSink wrote a line's indentation. Its
+// offsets lie within one key's capture, which holds at most limit bytes of
+// plain text, so 32 bits hold them.
+type indentMark struct {
+	plain, styled int32 // offsets of the indentation in the key's plain and styled forms
+	width         int32 // its length in bytes
+	levels        int32 // how deep it was
+}
+
+// next starts capturing another key.
+func (s *prefixSink) next() {
+	s.start = keySpan{s.plain.Len(), s.styled.Len(), len(s.indents)}
+	s.cut = false
 }
 
 func (s *prefixSink) text(st Style, str string) {
 	if s.cut {
 		return
 	}
-	if room := s.limit - s.plain.Len(); len(str) > room {
+	if room := s.limit - (s.plain.Len() - s.start.plain); len(str) > room {
 		s.plain.WriteString(str[:room])
 		s.cut = true
 		return
@@ -435,7 +464,7 @@ func (s *prefixSink) rendered(plain, styled string) {
 	if s.cut {
 		return
 	}
-	if room := s.limit - s.plain.Len(); len(plain) > room {
+	if room := s.limit - (s.plain.Len() - s.start.plain); len(plain) > room {
 		s.plain.WriteString(plain[:room])
 		s.cut = true
 		return
@@ -444,6 +473,23 @@ func (s *prefixSink) rendered(plain, styled string) {
 	if s.color {
 		s.styled.WriteString(styled)
 	}
+}
+
+func (s *prefixSink) indent(pad string, levels int) {
+	if s.cut {
+		return
+	}
+	if len(pad) > s.limit {
+		s.cut = true // a key this deep is never captured whole
+		return
+	}
+	m := indentMark{plain: int32(s.plain.Len() - s.start.plain), width: int32(len(pad)), levels: int32(levels)}
+	m.styled = m.plain
+	if s.color {
+		m.styled = int32(s.styled.Len() - s.start.styled)
+	}
+	s.indents = append(s.indents, m)
+	s.text(Style{}, pad)
 }
 
 func (s *prefixSink) done() bool { return s.cut }
@@ -463,6 +509,8 @@ type measureSink struct {
 func (s *measureSink) text(_ Style, str string) { s.add(str) }
 
 func (s *measureSink) rendered(plain, _ string) { s.add(plain) }
+
+func (s *measureSink) indent(pad string, _ int) { s.add(pad) }
 
 func (s *measureSink) done() bool { return s.newline || s.overflow }
 
@@ -769,7 +817,7 @@ func (r *renderer) mapValue(v MapValue, depth int) {
 	}
 	saved := r.inline
 	r.inline = inline
-	var sorted []sortedEntry
+	var sorted []*sortedEntry
 	if r.cfg.mapOrder != MapOrderInsertion {
 		sorted = r.sortedEntries(v)
 	}
@@ -783,13 +831,8 @@ func (r *renderer) mapValue(v MapValue, depth int) {
 			r.out.text(Style{}, ", ")
 		}
 		if sorted != nil {
-			se := &sorted[i]
-			e = se.MapEntry
-			if se.reuse {
-				r.out.rendered(se.plain, se.styled)
-			} else {
-				r.value(e.Key, depth+1)
-			}
+			e = sorted[i].MapEntry
+			r.writeKey(sorted[i], depth+1)
 		} else {
 			r.value(e.Key, depth+1)
 		}
@@ -848,7 +891,7 @@ const mapKeySortBytes = 256
 type renderState struct {
 	// orders holds the display order of maps sorted by a renderer with keep
 	// set, until a renderer without it takes the order to render the map.
-	orders map[orderID][]sortedEntry
+	orders map[orderID][]*sortedEntry
 	// cmp breaks ties between keys whose sort prefixes are equal, by
 	// structural identity, and remembers the canonical order of every
 	// entry list it sorts for the rest of the call.
@@ -874,11 +917,29 @@ type orderID struct {
 type sortedEntry struct {
 	MapEntry
 	plain string
-	// styled is the key's whole colored rendering, and reuse reports that
-	// plain and styled are the key as it renders in place: the rendering was
-	// whole and on one line, so indentation cannot change it.
-	styled string
-	reuse  bool
+	// whole reports that plain is the key's whole rendering; styled is then
+	// its colored form, and indents says where its lines' indentation is,
+	// so that writeKey can write it at any depth.
+	whole   bool
+	styled  string
+	indents []indentMark
+}
+
+// writeKey writes e's key as it renders depth levels deep: from its sort
+// prefix when that is whole, which renders it exactly, since depth changes
+// a rendering only through its indentation.
+func (r *renderer) writeKey(e *sortedEntry, depth int) {
+	if !e.whole {
+		r.value(e.Key, depth)
+		return
+	}
+	var p, st int32
+	for _, m := range e.indents {
+		r.out.rendered(e.plain[p:m.plain], e.styled[st:m.styled])
+		r.indent(depth + int(m.levels))
+		p, st = m.plain+m.width, m.styled+m.width
+	}
+	r.out.rendered(e.plain[p:], e.styled[st:])
 }
 
 // sortedEntries returns v's entries in display order. r.inline must be set
@@ -898,9 +959,8 @@ type sortedEntry struct {
 // Each key is rendered only as far as its sort prefix, and the maps inside
 // it are sorted once: a renderer with keep set remembers their order, which
 // the renderer that later renders the key takes. A key whose prefix is its
-// whole single-line rendering is written from the prefix and not rendered
-// again.
-func (r *renderer) sortedEntries(v MapValue) []sortedEntry {
+// whole rendering is written from the prefix and not rendered again.
+func (r *renderer) sortedEntries(v MapValue) []*sortedEntry {
 	id := orderID{&v.Entries[0], len(v.Entries), r.inline}
 	if es, ok := r.st.orders[id]; ok {
 		if !r.keep {
@@ -909,21 +969,36 @@ func (r *renderer) sortedEntries(v MapValue) []sortedEntry {
 		return es
 	}
 	color := r.cfg.colored()
-	es := make([]sortedEntry, len(v.Entries))
+	ps := &prefixSink{limit: mapKeySortBytes, color: color}
+	spans := make([]keySpan, len(v.Entries)+1)
+	cut := make([]bool, len(v.Entries))
 	for i, e := range v.Entries {
-		ps := &prefixSink{limit: mapKeySortBytes, color: color}
+		ps.next()
+		spans[i] = ps.start
 		kr := renderer{cfg: r.cfg, out: ps, st: r.st, inline: r.inline, keep: true}
 		kr.value(e.Key, 0)
-		se := sortedEntry{MapEntry: e, plain: ps.plain.String()}
-		if !ps.cut && strings.IndexByte(se.plain, '\n') < 0 {
-			se.reuse, se.styled = true, se.plain
+		cut[i] = ps.cut
+	}
+	ps.next()
+	spans[len(v.Entries)] = ps.start
+
+	// One string holds every key's text, which the entries slice.
+	plain, styled := ps.plain.String(), ps.styled.String()
+	entries := make([]sortedEntry, len(v.Entries))
+	es := make([]*sortedEntry, len(v.Entries))
+	for i, e := range v.Entries {
+		lo, hi := spans[i], spans[i+1]
+		se := &entries[i]
+		*se = sortedEntry{MapEntry: e, plain: plain[lo.plain:hi.plain]}
+		if !cut[i] {
+			se.whole, se.styled, se.indents = true, se.plain, ps.indents[lo.indents:hi.indents]
 			if color {
-				se.styled = ps.styled.String()
+				se.styled = styled[lo.styled:hi.styled]
 			}
 		}
 		es[i] = se
 	}
-	slices.SortFunc(es, func(a, b sortedEntry) int {
+	slices.SortFunc(es, func(a, b *sortedEntry) int {
 		if c := strings.Compare(a.plain, b.plain); c != 0 {
 			return c
 		}
@@ -934,7 +1009,7 @@ func (r *renderer) sortedEntries(v MapValue) []sortedEntry {
 	})
 	if r.keep {
 		if r.st.orders == nil {
-			r.st.orders = make(map[orderID][]sortedEntry)
+			r.st.orders = make(map[orderID][]*sortedEntry)
 		}
 		r.st.orders[id] = es
 	}
@@ -987,10 +1062,10 @@ func (r *renderer) lineWidth(v Value, skipTypeCheck bool) int {
 // output: a probe that ended at a newline still closes the collections it
 // was inside, and must not build their indentation.
 func (r *renderer) indent(depth int) {
-	n := depth * len(r.cfg.indent)
-	if n == 0 || r.out.done() {
+	if r.out.done() {
 		return
 	}
+	n := depth * len(r.cfg.indent)
 	st := r.st
 	if st.pad == "" {
 		st.pad = r.cfg.indent
@@ -998,7 +1073,7 @@ func (r *renderer) indent(depth int) {
 	for len(st.pad) < n {
 		st.pad += st.pad
 	}
-	r.out.text(Style{}, st.pad[:n])
+	r.out.indent(st.pad[:n], depth)
 }
 
 // typeRedacted reports whether v's type name matches one of names; see
