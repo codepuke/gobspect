@@ -3,6 +3,7 @@ package diff
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -40,6 +41,12 @@ func buildConfig(opts []FormatOption) *formatConfig {
 // prefixed with "+", each removed with "-", and each changed leaf shows the
 // before line then the after line. Composite deltas descend into children
 // with indentation. Pass [WithColor] to enable terminal coloring.
+//
+// When the two lines of a change would read the same, each ends in a
+// "//" note that names what differs: the kinds (5 as an int and as a
+// uint), an opaque value's type name, encoding, decoder or raw bytes (a
+// decimal 1.5 and 1.50 both decode to "1.5"), or, for text cut short, the
+// two renderings from the first byte where they differ.
 //
 // Type and field names come from the stream; like [gobspect.Format], Format
 // writes them bare when they are printable and Go-quoted otherwise, so they
@@ -112,11 +119,18 @@ func writeDelta(b *strings.Builder, d Delta, indent string, cfg *formatConfig) {
 		b.WriteString(cfg.color.Removed.Apply("- " + oneLine(dd.Value)))
 		b.WriteByte('\n')
 	case Changed:
+		before, after := oneLine(dd.Before), oneLine(dd.After)
+		if before == after {
+			if nb, na := distinguish(dd.Before, dd.After); nb != na {
+				before += "  // " + nb
+				after += "  // " + na
+			}
+		}
 		b.WriteString(indent)
-		b.WriteString(cfg.color.Removed.Apply("- " + oneLine(dd.Before)))
+		b.WriteString(cfg.color.Removed.Apply("- " + before))
 		b.WriteByte('\n')
 		b.WriteString(indent)
-		b.WriteString(cfg.color.Added.Apply("+ " + oneLine(dd.After)))
+		b.WriteString(cfg.color.Added.Apply("+ " + after))
 		b.WriteByte('\n')
 	case StructDelta:
 		header := "~ struct {"
@@ -195,6 +209,115 @@ func oneLine(v gobspect.Value) string {
 		s = s[:cut] + "..."
 	}
 	return s
+}
+
+// noteWidth is the most bytes of rendered text a note quotes.
+const noteWidth = 40
+
+// distinguish returns a note for each side of a change whose two sides
+// render alike. The first note that tells them apart wins: the kind, an
+// opaque value's type name, encoding, decoder and raw bytes, then the full
+// renderings, untruncated, and finally the JSON forms, which are lossless,
+// each quoted from the first byte where the two differ.
+func distinguish(a, b gobspect.Value) (string, string) {
+	ua, ub := orNil(gobspect.Unwrap(a)), orNil(gobspect.Unwrap(b))
+	if ka, kb := ua.Kind().String(), ub.Kind().String(); ka != kb {
+		return ka, kb
+	}
+	if oa, ok := ua.(gobspect.OpaqueValue); ok {
+		ob := ub.(gobspect.OpaqueValue) // the kinds match
+		switch {
+		case oa.TypeName != ob.TypeName:
+			return "type " + escape.Name(oa.TypeName), "type " + escape.Name(ob.TypeName)
+		case oa.Encoding != ob.Encoding:
+			return "encoding " + escape.Name(string(oa.Encoding)), "encoding " + escape.Name(string(ob.Encoding))
+		case oa.DecodedBy != ob.DecodedBy:
+			return "decoded by " + escape.Name(oa.DecodedBy), "decoded by " + escape.Name(ob.DecodedBy)
+		}
+		if !bytes.Equal(oa.Raw, ob.Raw) {
+			return rawDifference(oa.Raw, ob.Raw)
+		}
+	}
+	if na, nb := quoteDifference("", fullLine(a), fullLine(b)); na != nb {
+		return na, nb
+	}
+	ja, _ := gobspect.ToJSON(a) // never fails
+	jb, _ := gobspect.ToJSON(b)
+	return quoteDifference("JSON ", string(ja), string(jb))
+}
+
+// rawDifference notes two different blobs in hex: whole when both are
+// short, and otherwise each from the first byte where they differ.
+func rawDifference(x, y []byte) (string, string) {
+	const width = noteWidth / 2 // bytes, two hex digits each
+	if len(x) <= width && len(y) <= width {
+		return "raw " + hex.EncodeToString(x), "raw " + hex.EncodeToString(y)
+	}
+	i := 0
+	for i < len(x) && i < len(y) && x[i] == y[i] {
+		i++
+	}
+	clip := func(b []byte) string {
+		b = b[i:]
+		s := hex.EncodeToString(b[:min(len(b), width)])
+		if s == "" {
+			s = "(end)"
+		}
+		if len(b) > width {
+			s += "…"
+		}
+		return s
+	}
+	at := fmt.Sprintf("raw at byte %d: ", i)
+	return at + clip(x), at + clip(y)
+}
+
+// fullLine renders v on one line as oneLine does, but without cutting it or
+// its byte slices short.
+func fullLine(v gobspect.Value) string {
+	if s, ok := gobspect.FormatScalar(v, gobspect.WithMaxBytes(0)); ok {
+		return s
+	}
+	return strings.ReplaceAll(gobspect.Format(v, gobspect.WithIndent(""), gobspect.WithMaxBytes(0)), "\n", " ")
+}
+
+// quoteDifference quotes x and y, after prefix, whole when both fit in
+// noteWidth bytes, and otherwise each from the first byte where they
+// differ, cut to noteWidth bytes. Text that is not printable is Go-quoted.
+func quoteDifference(prefix, x, y string) (string, string) {
+	if x == y {
+		return "", ""
+	}
+	if len(x) <= noteWidth && len(y) <= noteWidth {
+		return prefix + escape.Name(x), prefix + escape.Name(y)
+	}
+	i := 0
+	for i < len(x) && i < len(y) && x[i] == y[i] {
+		i++
+	}
+	// Back up to a rune boundary of both: the bytes before i are shared.
+	for i > 0 && (i < len(x) && !utf8.RuneStart(x[i]) || i < len(y) && !utf8.RuneStart(y[i])) {
+		i--
+	}
+	clip := func(s string) string {
+		s = s[i:]
+		if s == "" {
+			return "(end)"
+		}
+		if len(s) > noteWidth {
+			cut := noteWidth
+			for cut > 0 && !utf8.RuneStart(s[cut]) {
+				cut--
+			}
+			s = s[:cut] + "…"
+		}
+		if i > 0 {
+			s = "…" + s
+		}
+		return escape.Name(s)
+	}
+	at := fmt.Sprintf("%sat byte %d: ", prefix, i)
+	return at + clip(x), at + clip(y)
 }
 
 // ToJSON serializes a Delta as a discriminated-union JSON document. Each

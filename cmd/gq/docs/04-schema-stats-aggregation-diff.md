@@ -189,6 +189,19 @@ The file named by `-diff` is the **before** side and the main input (`-f` or std
 - **Numbers compare exactly.** `-0` and `0` differ (gob keeps the sign), every `NaN` equals every other, and type labels such as a struct's or a map's type name are part of the value.
 - **JSON output keeps numbers and names exact**: integers past 2^53, such as `18446744073709551615`, are written in full, not rounded through `float64`, and a type or field name that is not valid UTF-8 is written as base64 with a `typeNameEncoding` or `nameEncoding` marker, as in `-format json` output.
 
+Because differences are found by value, not by text, the two lines of a change can print alike: a decimal `1.5` and `1.50` both decode to `1.5`, an `int` and a `uint` 5 both print `5`, and two long strings may differ only past the point where the line is cut. Such lines end in a `//` note that names what differs:
+
+```text
+[0]
+  ~ Item {
+    Price:
+      - 1.5  // raw ffffffff020f
+      + 1.5  // raw fffffffe0296
+  }
+```
+
+The note gives the kinds (`// int`, `// uint`), an opaque value's type name, encoding or raw bytes, or, for text cut short, both renderings from the first byte where they differ (`// at byte 201: …b"`).
+
 Both streams are read in step, one value from each at a time, and each differing position is written as soon as it is found, so `-diff` handles streams larger than memory. A decode error in either stream still exits 2, after the positions already written; with `-format json` or `jsonl` the document is then incomplete.
 
 ### Exit codes

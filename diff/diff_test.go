@@ -9,6 +9,7 @@ import (
 
 	"github.com/codepuke/gobspect"
 	"github.com/codepuke/gobspect/diff"
+	"github.com/codepuke/gobspect/internal/valuegen"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -810,4 +811,95 @@ func TestToJSON_InvalidUTF8Names(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, buf.String(), `"typeNameEncoding":"base64"`)
 	assert.NotContains(t, buf.String(), "�")
+}
+
+// TestFormatChangedRenderingAlike is the regression test for changes whose
+// two sides print the same, such as decimals 1.5 and 1.50, whose raw bytes
+// differ but whose decoded text is "1.5" for both: the - and + lines were
+// identical. Each now ends in a note that names what differs.
+func TestFormatChangedRenderingAlike(t *testing.T) {
+	t.Parallel()
+	opaque := func(typeName string, raw []byte) gobspect.OpaqueValue {
+		return gobspect.OpaqueValue{TypeName: typeName, Encoding: gobspect.EncodingGob, Raw: raw, Decoded: "1.5", DecodedBy: "decimal.Decimal"}
+	}
+	long := strings.Repeat("a", 200)
+	tests := []struct {
+		name          string
+		before, after gobspect.Value
+		want          string
+	}{
+		{
+			name:   "decimals with different bytes",
+			before: opaque("Decimal", []byte{0x01, 0x0f}), after: opaque("Decimal", []byte{0x02, 0x96}),
+			want: "- 1.5  // raw 010f\n+ 1.5  // raw 0296\n",
+		},
+		{
+			name:   "opaque type names",
+			before: opaque("Decimal", []byte{1}), after: opaque("Money", []byte{1}),
+			want: "- 1.5  // type Decimal\n+ 1.5  // type Money\n",
+		},
+		{
+			name:   "kinds",
+			before: gobspect.IntValue{V: 5}, after: gobspect.UintValue{V: 5},
+			want: "- 5  // int\n+ 5  // uint\n",
+		},
+		{
+			name:   "kinds inside an interface",
+			before: gobspect.InterfaceValue{TypeName: "N", Value: gobspect.IntValue{V: 5}},
+			after:  gobspect.InterfaceValue{TypeName: "N", Value: gobspect.UintValue{V: 5}},
+			want:   "- 5  // int\n+ 5  // uint\n", // a shared chain shows the concrete values
+		},
+		{
+			name:   "long strings that differ past the cut",
+			before: gobspect.StringValue{V: long + "b"}, after: gobspect.StringValue{V: long + "c"},
+			want: "- \"" + strings.Repeat("a", 156) + "...  // at byte 201: …b\"\n" +
+				"+ \"" + strings.Repeat("a", 156) + "...  // at byte 201: …c\"\n",
+		},
+		{
+			name:   "byte slices that differ past the cut",
+			before: gobspect.BytesValue{V: []byte(long + "b")}, after: gobspect.BytesValue{V: []byte(long)},
+			want: "",
+		},
+		{
+			name:   "long blobs that differ",
+			before: opaque("Decimal", []byte(long+"xy")), after: opaque("Decimal", []byte(long+"x")),
+			want: "- 1.5  // raw at byte 201: 79\n+ 1.5  // raw at byte 201: (end)\n",
+		},
+		{
+			name:   "different renderings get no note",
+			before: gobspect.IntValue{V: 5}, after: gobspect.IntValue{V: 6},
+			want: "- 5\n+ 6\n",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := diff.Format(diff.Diff(tc.before, tc.after))
+			if tc.want != "" {
+				assert.Equal(t, tc.want, got)
+			}
+			lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
+			require.Len(t, lines, 2)
+			assert.NotEqual(t, lines[0][2:], lines[1][2:], "the two lines tell the sides apart")
+		})
+	}
+}
+
+// TestFormatChangedLinesAlwaysDiffer is the property behind the notes: for
+// random values built to hit the comparer's edges, every Changed delta
+// renders as two different lines.
+func TestFormatChangedLinesAlwaysDiffer(t *testing.T) {
+	t.Parallel()
+	vals := valuegen.New(7).Values(120)
+	for _, a := range vals {
+		for _, b := range vals {
+			c, ok := diff.Diff(a, b).(diff.Changed)
+			if !ok {
+				continue
+			}
+			lines := strings.Split(strings.TrimSuffix(diff.Format(c), "\n"), "\n")
+			require.Len(t, lines, 2)
+			require.NotEqual(t, lines[0][2:], lines[1][2:], "%#v\n%#v", a, b)
+		}
+	}
 }
