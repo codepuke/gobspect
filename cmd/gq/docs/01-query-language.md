@@ -81,7 +81,7 @@ gq -f catalog.gob '..Price'
 gq -f data.gob '..Orders.*.Name'
 ```
 
-Multiple descents compose: `..A..B` finds all `B` fields anywhere within all `A` fields found anywhere in the tree.
+Multiple descents compose: `..A..B` finds all `B` fields anywhere within all `A` fields found anywhere in the tree. Every match is printed once, even a `B` that lies inside several `A`s, or one that a filter after a descent reaches by two routes (in `..B[Status=x]`, a map found as `B` and its own entry keyed `B`).
 
 `..[Filter]` is the wildcard form: it visits every node in the subtree and keeps the ones matching the filter, regardless of their name or type. This shines with heterogeneous data, where different record types share a field name:
 
