@@ -10,13 +10,21 @@ A gob stream often holds many top-level values, and a query with wildcards or fi
 
 ```sh
 # Print the very first value
-gq -index 0 -f stream.gob
+gq -index 0 -f demo_data.gob
 
 # The third value, as JSON
-gq -index 2 -format json -f stream.gob
+gq -index 2 -format json -f demo_data.gob
 ```
 
-An index past the end of the stream is an error (exit 1), reported with the number of values the stream actually holds, so a typo never passes for an empty result.
+An index past the end of the stream is an error (exit 1), reported with the number of values the stream actually holds, so a typo never passes for an empty result:
+
+```sh
+gq -index 1500 -f demo_data.gob
+```
+
+```text
+gq: index out of range: index 1500, stream has 1500 values
+```
 
 Positions follow **wire order** — the order in which values were written to the stream. That order is not guaranteed to be stable across re-encodings: if the producing program encodes from a Go map or another unordered source, the same data can arrive in a different order next time. Treat `-index` as a way to poke at a specific file, not as a durable identifier for a record.
 
@@ -29,17 +37,17 @@ Positions follow **wire order** — the order in which values were written to th
 
 ```sh
 # First 10 results
-gq -limit 10 -f data.gob '.Orders.*'
+gq -limit 10 -f demo_data.gob
 
-# Results 21–30
-gq -offset 20 -limit 10 -f data.gob '.Orders.*'
+# Results 21 to 30
+gq -offset 20 -limit 10 -f demo_data.gob
 ```
 
 Without `-sort`, pagination follows wire order, with the same stability caveat as `-index`. With `-sort`, `-offset` and `-limit` apply to the **sorted** result set, so pages are stable across invocations as long as the sort keys are unique (or the input is otherwise stable):
 
 ```sh
 # Page 3 of results sorted by date (10 per page)
-gq -sort Date -offset 20 -limit 10 -f data.gob '.Orders.*'
+gq -sort PlacedAt -offset 20 -limit 10 -f demo_data.gob
 ```
 
 As a bonus, `-limit` without `-sort` lets gq stop reading the stream early — useful for a quick peek at a huge file.
@@ -50,23 +58,46 @@ As a bonus, `-limit` without `-sort` lets gq stop reading the stream early — u
 
 ```sh
 # Sort orders by customer name
-gq -sort Customer -f data.gob '.Orders.*'
+gq -sort Customer -f demo_data.gob
 
 # Multi-key sort: status then date, both descending
-gq -sort Status,Date -sort-desc -f data.gob '.Orders.*'
+gq -sort Status,PlacedAt -sort-desc -f demo_data.gob
 
 # Mixed directions: status ascending, date descending
-gq -sort Status,Date:desc -f data.gob '.Orders.*'
+gq -sort Status,PlacedAt:desc -f demo_data.gob
 ```
 
-Sorting works with every output format and on match sets produced by both direct struct queries (`.Orders.*`) and field projections (`.Items.*.SKU,Price`). Keys apply to the matches, after the query, so a query that yields scalars sorts with `.`:
+The last, projected to three columns and cut to its first three rows:
 
 ```sh
-# Nested key: orders by the customer's zip code
-gq -sort Customer.Address.Zip -f data.gob '.Orders.*'
+gq -sort Status,PlacedAt:desc -limit 3 -format csv -f demo_data.gob 'ID,Status,PlacedAt'
+```
+
+```text
+ID,Status,PlacedAt
+1934,cancelled,2024-03-30T20:54:00Z
+1021,cancelled,2024-03-30T20:16:00Z
+1198,cancelled,2024-03-30T20:04:00Z
+```
+
+Sorting works with every output format and on match sets produced by both whole records and field projections (`.Items.*.SKU,Price`). Keys apply to the matches, after the query, so a key must name a part of what the query yields, and a query that yields scalars sorts with `.`:
+
+```sh
+# Nested key: orders by the price of their first line item
+gq -sort Items.0.Price -f demo_data.gob
 
 # Scalar matches: every price, cheapest first
-gq -sort . -f data.gob '.Orders.*.Items.*.Price'
+gq -sort . -limit 5 -f demo_data.gob '.Items.*.Price'
+```
+
+The second prints:
+
+```text
+0.05
+0.06
+0.13
+0.14
+0.16
 ```
 
 A key that matches several values in one match (`Items.*.Price`) sorts by the first of them. A comma inside a filter, as in `Items[SKU=A,B].Qty` or `Items[Note="x,y"].Qty`, is part of the key; every comma outside a filter separates keys, so a map key that contains a comma cannot be a sort key.
@@ -79,8 +110,8 @@ Two more flags tune comparison behavior:
 - `-sort-drop-missing` excludes rows that are missing **all** sort keys. By default such rows are kept and sort as if the key were nil — the lowest rank, so they come first in ascending order and last in descending order.
 
 ```sh
-# Case-insensitive, dropping records without a Name field
-gq -sort Name -sort-fold -sort-drop-missing -f people.gob '.People.*'
+# Case-insensitive, dropping records without a Customer field
+gq -sort Customer -sort-fold -sort-drop-missing -f demo_data.gob
 ```
 
 Note that gob omits zero-valued fields on the wire, so a field that was encoded as `""` or `0` looks identical to one that was never set — both count as missing for `-sort-drop-missing`.
@@ -91,7 +122,7 @@ The three `-sort-*` flags are only meaningful alongside `-sort`; passing one wit
 
 A sort key can land on values of different kinds — a field that holds a string in one record and a number in another. gq imposes a total ordering across kinds so the sort is always well-defined:
 
-```
+```text
 nil < bool < number < complex < string < bytes < opaque < struct < map < slice < array
 ```
 
@@ -104,6 +135,8 @@ Composite values (structs, maps, slices, arrays) compare structurally: structs b
 ## Sorting projected columns
 
 Field projections can reach into nested structs with `/`: the projection `Address/Zip` pulls `Zip` out of the nested `Address` struct, and the resulting column is named after the **last** `/`-component. `-sort` matches on that column name:
+
+On a stream of orders whose line items have a nested `Address` struct:
 
 ```sh
 # The projection Address/Zip produces a column named "Zip"
@@ -118,12 +151,12 @@ So the rule is: whatever name appears in the header row of csv/tsv output is the
 
 ```sh
 # Sort by the second column without holding the stream in memory
-gq -format csv -no-headers -f data.gob '.Orders.*' | sort -t, -k2
+gq -format csv -no-headers -f demo_data.gob 'ID,Customer' | sort -t, -k2
 ```
 
 `-offset`/`-limit` without `-sort` also stream, stopping early once the window is filled.
 
-Sorting interacts with the `-hetero` table modes (described on the Output Formats page):
+Sorting interacts with the `-hetero` table modes (described in [Heterogeneous types in tables](02-output-formats.md#heterogeneous-types-in-tables)):
 
 - **`-hetero partition`** — `-sort` sorts within each partition independently; the partitions themselves are emitted in the order each type first appears in the stream.
 - **`-hetero union`** — `-sort` sorts across the unified row set. Rows from one type that lack a sort key contributed by another type's columns follow the usual missing-key rule: nil-ranked by default, excluded with `-sort-drop-missing`. Note that `union` buffers all rows anyway, so it adds no extra memory cost on top of `-sort`.

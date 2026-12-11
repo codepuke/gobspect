@@ -25,17 +25,17 @@ type Value interface {
 }
 ```
 
-Concrete node types: `StructValue`, `MapValue`, `SliceValue`, `ArrayValue`, `IntValue`, `UintValue`, `FloatValue`, `ComplexValue`, `BoolValue`, `StringValue`, `BytesValue`, `NilValue`, `OpaqueValue`, `InterfaceValue`. Dispatch on them with a type switch, or on `Kind()`, which reports the node type as a small enum. `Children` and `Walk` iterate over a node's children and over a whole tree, with the `Step`s and `Path` that reach each node, so consumers that only need to visit nodes don't repeat the per-kind child logic. See the API Guide page for the full type definitions.
+Concrete node types: `StructValue`, `MapValue`, `SliceValue`, `ArrayValue`, `IntValue`, `UintValue`, `FloatValue`, `ComplexValue`, `BoolValue`, `StringValue`, `BytesValue`, `NilValue`, `OpaqueValue`, `InterfaceValue`. Dispatch on them with a type switch, or on `Kind()`, which reports the node type as a small enum. `Children` and `Walk` iterate over a node's children and over a whole tree, with the `Step`s and `Path` that reach each node, so consumers that only need to visit nodes don't repeat the per-kind child logic. See [The Value AST](01-api.md#the-value-ast) in the API guide for the full type definitions.
 
 ### Layer 2: presentation
 
 `Format(v Value, opts ...FormatOption) string` walks the AST and produces readable text; `FormatTo` writes the same output to an `io.Writer`. Options such as `WithIndent`, `WithMaxBytes`, `WithBytesFormat`, `WithColor`, and the redaction options adjust the rendering without ever touching the underlying AST.
 
-The renderer writes straight to its writer. It looks ahead for two decisions. Whether a map, slice or array fits on one line is decided by a probe that renders into a counter and stops at the inline width or the first line break; a collection found to fit renders its children inline without probing them again. Where a map entry goes is decided by the first 256 bytes of its key's rendering: the renderer renders each key that far, sorts the maps inside that prefix once and remembers their order for when the key is rendered in full, and writes a key no longer than its prefix straight from it, reindented for its depth. Keys that render alike that far are ordered by structure, through the same canonicalizing comparison `Comparer` uses. So rendering takes time proportional to its output, with a logarithmic factor for sorting, and memory that grows with the value rather than the output, even for deep or adversarial trees. Names from the stream are escaped as they are written, never in the AST, and `FormatScalar` exposes the scalar renderer to the `tabular`, `diff` and `gq` packages so that every surface renders a value alike.
+The renderer writes straight to its writer. It looks ahead for two decisions. Whether a map, slice or array fits on one line is decided by a probe that renders into a counter and stops at the inline width or the first line break; a collection found to fit renders its children inline without probing them again. Where a map entry goes is decided by the plain text of its key's rendering, compared over the first 256 bytes: the renderer renders each key that far, sorts the maps inside that prefix once and remembers their order for when the key is rendered in full, and writes a key no longer than its prefix straight from it, reindented for its depth, rather than rendering it again. A key that spans several lines is compared as it renders at the top level, without the indentation of its continuation lines; that changes no order, but it makes a map's order the same wherever the map sits. Keys that render alike that far (NaN keys, keys that differ only past the `WithMaxBytes` cut or past 256 bytes, opaque keys with equal decoded text) are ordered by their structure, through the same canonicalizing comparison `Comparer` uses, and entries whose keys are identical by the structure of their values, in a fixed order that tells apart exactly what `CanonicalKey` tells apart. So a map's order never depends on wire order, and rendering takes time proportional to its output, with a logarithmic factor for sorting large maps, and memory that grows with the value rather than the output, even for deep or adversarial trees. Names from the stream are escaped as they are written, never in the AST, and `FormatScalar` exposes the scalar renderer to the `tabular`, `diff` and `gq` packages so that every surface renders a value alike.
 
 :::examples format-options
 
-Formatting is not the only consumer of the AST. The same `Value` tree feeds several other output surfaces, all covered in depth on the API Guide page:
+Formatting is not the only consumer of the AST. The same `Value` tree feeds several other output surfaces, all covered in depth in the [API guide](01-api.md):
 
 - **JSON** — `ToJSON`, `ToJSONIndent` and `ToJSONTo` render a `Value` as JSON, streaming it out over `Walk` rather than building an intermediate document.
 - **Schema** — `Stream.Schema` drains a stream and returns every type definition it declares, formatted as a `Schema`.
@@ -108,7 +108,7 @@ The module is organized as a small core plus focused subpackages, each importabl
 - **`github.com/codepuke/gobspect/tabular`** — CSV and TSV rendering of `Value` nodes, with an opt-in guard against spreadsheet formula injection.
 - **`github.com/codepuke/gobspect/decompress`** — transparent decompression by magic-byte sniffing (gzip, zstd, xz, bzip2, zip); uncompressed input passes through unchanged.
 - **`github.com/codepuke/gobspect/gq`** — the gq query engine as a library: the result pipeline, output rendering, and aggregation behind the CLI.
-- **`gq` (command)** — a jq-inspired command-line tool for inspecting gob streams, installable with:
+- **`gq` (command)** — a jq-inspired command-line tool for inspecting gob streams, documented in [the gq overview](../cmd/gq/docs/00-overview.md) and installable with:
 
 ```sh
 go install github.com/codepuke/gobspect/cmd/gq@latest

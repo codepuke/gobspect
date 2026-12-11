@@ -57,7 +57,7 @@ Used to decode the type definition system itself. A decoder must understand thes
 
 A gob stream is a sequence of length-prefixed messages. Each message carries either a type definition (negative type ID) or a value (positive type ID):
 
-```
+```text
 GobStream        = DelimitedMessage*
 DelimitedMessage = uint(length) Message
 Message          = TypeSequence TypedValue
@@ -84,7 +84,7 @@ There is no end-of-stream marker in the grammar — a stream simply stops when t
 
 ## Value Encoding
 
-```
+```text
 Value           = SingletonValue | StructValue
 SingletonValue  = uint(0) FieldValue
 FieldValue      = builtinValue | ArrayValue | MapValue | SliceValue
@@ -123,7 +123,7 @@ A struct field can itself be a struct — the field value is a complete nested s
 
 Encoding the int `7` produces four bytes:
 
-```
+```text
 03 04 00 0e
 ```
 
@@ -174,7 +174,7 @@ gobEncoderType struct { CommonType }
 
 Interface-typed values embed the concrete type's name, the definitions of any types the receiver has not seen yet, and the concrete value:
 
-```
+```text
 InterfaceValue       = NilInterfaceValue | NonNilInterfaceValue
 NilInterfaceValue    = uint(0)
 NonNilInterfaceValue = ConcreteTypeName TypeSequence InterfaceContents
@@ -201,7 +201,7 @@ When a wireType has `GobEncoderT`, `BinaryMarshalerT`, or `TextMarshalerT` set, 
 How gobspect interprets the blob depends on the variant:
 
 - **`TextMarshalerT`** blobs are UTF-8 text by contract. gobspect always decodes them as strings, with no registry lookup. Note that Go 1.26 removed `TextMarshaler` support from gob — streams written by older Go versions still contain `TextMarshalerT` types, but newer encoders write those types as plain structs.
-- **`GobEncoderT` and `BinaryMarshalerT`** blobs are handed to the decoder for the type's name: the `gob.Register` name of the interface value the blob arrived in, if any, then the bare name in `CommonType.Name` (built-ins cover `time.Time`, `big.Int`, and more — see the Opaque Types page). Undecoded blobs keep their raw bytes.
+- **`GobEncoderT` and `BinaryMarshalerT`** blobs are handed to the decoder for the type's name: the `gob.Register` name of the interface value the blob arrived in, if any, then the bare name in `CommonType.Name` (built-ins cover `time.Time`, `big.Int`, and more; see [Opaque type decoding](02-opaque-types.md#how-gobspect-picks-a-decoder)). Undecoded blobs keep their raw bytes.
 - **Blobs with an empty type name** are common: gob leaves `CommonType.Name` empty for a value encoded through a pointer or as a map key or value or an array element, and, once a process has encoded a type in one of those shapes (a pointer field aside), for every later value of it. They are tried against the decoders given with `WithUnnamedDecoder`, in order, and then against the built-in formats, which gobspect recognizes by validating the content.
 
 The opaque type you will meet most often is `time.Time`, which implements `GobEncoder` and travels as an opaque blob while round-tripping like any other value:

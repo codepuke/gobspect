@@ -77,7 +77,7 @@ Each `OpaqueValue` records how it was decoded:
 
 | Field | Type | Content |
 |---|---|---|
-| `TypeName` | `string` | The wire name (`CommonType.Name`). Often empty: see the table above. |
+| `TypeName` | `string` | The wire name (`CommonType.Name`). Often empty: see [How gob names opaque types](#how-gob-names-opaque-types). |
 | `GobTypeID` | `int` | The stream-scoped type ID; resolve it with `Stream.TypeByID`. |
 | `Encoding` | `OpaqueEncoding` | `EncodingGob`, `EncodingBinary`, or `EncodingText` (the strings `"gob"`, `"binary"` and `"text"`), for `GobEncoderT`, `BinaryMarshalerT`, and `TextMarshalerT`. |
 | `Raw` | `[]byte` | The complete blob, always kept. |
@@ -98,17 +98,17 @@ Each built-in renders exactly what the real type's own `String` (or `Format`, or
 
 | Type | Wire name | Encoding | Rendered as | Sniffed |
 |---|---|---|---|---|
-| `time.Time` | `Time` | gob | `t.Format(time.RFC3339Nano)`, e.g. `2024-01-15T09:30:00.123456789-06:00` | yes |
-| `math/big.Int` | `Int` | gob | `n.String()`, e.g. `-12345678901234567890` | yes |
-| `math/big.Rat` | `Rat` | gob | `r.RatString()`, e.g. `355/113` or `7` | yes |
-| `math/big.Float` | `Float` | gob | `f.Text('f', -1)`, e.g. `3.141592653589793` | yes |
-| `github.com/shopspring/decimal.Decimal` | `Decimal` | gob | `d.String()`, e.g. `123.45` | yes |
-| `github.com/google/uuid.UUID`, `github.com/gofrs/uuid.UUID`, `github.com/satori/go.uuid.UUID` | `UUID` | binary | `550e8400-e29b-41d4-a716-446655440000` | yes |
-| `net/netip.Addr` | `Addr` | binary | `a.String()`, e.g. `fe80::1%eth0` | no |
-| `net/netip.Prefix` | `Prefix` | binary | `p.String()`, e.g. `10.0.0.0/24` | no |
-| `net/netip.AddrPort` | `AddrPort` | binary | `ap.String()`, e.g. `[::1]:80` | no |
+| `time.Time` | `Time` | gob | `Format(time.RFC3339Nano)` | yes |
+| `big.Int` | `Int` | gob | `String()`: `-1234` | yes |
+| `big.Rat` | `Rat` | gob | `RatString()`: `355/113` | yes |
+| `big.Float` | `Float` | gob | `Text('f', -1)`: `3.14` | yes |
+| Decimal (shopspring) | `Decimal` | gob | `String()`: `123.45` | yes |
+| UUID (google, gofrs, satori) | `UUID` | binary | `550e8400-…` | yes |
+| `netip.Addr` | `Addr` | binary | `String()`: `fe80::1%eth0` | no |
+| `netip.Prefix` | `Prefix` | binary | `String()`: `10.0.0.0/24` | no |
+| `netip.AddrPort` | `AddrPort` | binary | `String()`: `[::1]:80` | no |
 
-Pass `WithoutBuiltins()` to `New` to turn all of them off.
+The types are `math/big`'s, `net/netip`'s, `github.com/shopspring/decimal.Decimal`, and the `UUID` types of `github.com/google/uuid`, `github.com/gofrs/uuid` and `github.com/satori/go.uuid`. A time renders like `2024-01-15T09:30:00.123456789-06:00`, and a UUID in the standard 8-4-4-4-12 form. Pass `WithoutBuiltins()` to `New` to turn all of them off.
 
 ### time.Time
 
@@ -191,24 +191,11 @@ Decoders are options to `New`. An `Inspector` never changes after `New` returns,
 
 :::examples register-decoder
 
-```go
-ins := gobspect.New(
-    // By name: the gob.Register name of an interface value, or a bare wire name.
-    gobspect.WithDecoder("myapp/auth.SessionToken", decodeSessionToken),
-    // For blobs gob sends unnamed.
-    gobspect.WithUnnamedDecoder(decodeSessionToken),
-)
+One decoder can serve both ways. This one checks the blob's length and prefix before it decodes anything, so it is safe to try on every unnamed blob in a stream:
 
-func decodeSessionToken(info gobspect.OpaqueInfo, raw []byte) (any, error) {
-    if len(raw) != 24 || !bytes.HasPrefix(raw, []byte("sess")) {
-        return nil, fmt.Errorf("not a session token: %d bytes", len(raw))
-    }
-    created := time.Unix(int64(binary.BigEndian.Uint64(raw[4:12])), 0).UTC()
-    return fmt.Sprintf("session %x created %s", raw[12:], created.Format(time.RFC3339)), nil
-}
-```
+:::examples decoder-func
 
-A decoder receives an `OpaqueInfo` with the blob's wire name, the name of the interface it arrived in (if it is that interface's value), its type ID, and its encoding, then the raw bytes. Choose names using the table at the top of this page: values sent through an interface are best matched by their `gob.Register` name, which is unambiguous; bare wire names are shared by every type of that name, and are empty for pointers.
+A decoder receives an `OpaqueInfo` with the blob's wire name, the name of the interface it arrived in (if it is that interface's value), its type ID, and its encoding, then the raw bytes. Choose names using [the table above](#how-gob-names-opaque-types): values sent through an interface are best matched by their `gob.Register` name, which is unambiguous; bare wire names are shared by every type of that name, and are empty for pointers.
 
 The rules a `DecoderFunc` must follow:
 
@@ -222,7 +209,7 @@ Your decoders run before the built-ins, so a `WithDecoder` under a built-in's na
 
 Decoding an opaque blob never fails the stream. When no decoder succeeds, `Decoded` stays `nil`, the formatter shows the raw bytes, and `DecodeErr` says why, if a decoder chosen by name, or one you registered, tried and failed:
 
-```
+```text
 time.Time: inconsistent zone offset 60 min 0 s
 ```
 
@@ -232,8 +219,8 @@ If your decoder seems to do nothing, check `DecodeErr` on the values it should h
 
 The formatter renders `Decoded` when it is set (strings as they are, anything else through `fmt.Sprint`), and otherwise the raw bytes, prefixed with the wire name in parentheses when there is one:
 
-```
-(some/pkg.CustomType) 0a1b2c3d4e5f…
+```text
+(CustomType) 0a1b2c3d4e5f…
 ```
 
 Several `Format` options affect opaque values:

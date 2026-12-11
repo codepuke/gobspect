@@ -2,7 +2,7 @@
 title: "Flag reference"
 ---
 
-This page is the complete reference for `gq`'s command line: the invocation forms, every flag with its default, which flags combine with which modes, and the exit-code contract. The topic pages explain each area in depth; this one is for looking things up.
+This page is the complete reference for `gq`'s command line: the invocation forms, every flag with its default, which flags combine with which modes, and the exit-code contract. The topic pages explain each area in depth; this one is for looking things up. Its examples run on `demo_data.gob`, the sample stream from [Getting sample data](00-overview.md#getting-sample-data).
 
 ## Invocation
 
@@ -12,11 +12,22 @@ gq [flags] [query]
 
 - **No positional arguments** — reads from stdin (or the file given with `-f`) and prints all values.
 - **One positional argument** — it is the query expression; input still comes from `-f` or stdin.
-- **Two or more positional arguments** — usage error (exit 2).
+- **Two or more positional arguments** — usage error (exit 2). When one of them names an existing file, the message says how to pass it: `gq: pass the input with -f: gq -f FILE 'QUERY'`.
 
-Query expressions use dot-separated field names in the spirit of jq. A leading `.` is accepted and stripped (`.Field` and `Field` are equivalent), and an empty expression — or none at all — matches the entire value. The full syntax is on the Query Language page. Quote expressions containing `*`, `[`, `!`, or `|` so the shell passes them through untouched.
+Flags may come before or after the query, as in jq, and the two orders mean the same:
 
-`-h` or `-help` prints usage to stdout and exits 0.
+```sh
+gq -format json -f demo_data.gob .ID
+gq -f demo_data.gob .ID -format json
+```
+
+`--` ends the flags: every argument after it is positional, so `gq -f demo_data.gob -- -Name` queries a field named `-Name`. A flag that takes a value takes the next argument whatever it looks like, so `-index -1` works anywhere.
+
+Without `-f`, `gq` reads stdin. A stdin that is a terminal, or any other character device such as `/dev/null`, is a usage error rather than a wait for input nobody will type: `gq: no input: pass -f FILE or pipe a gob stream`, exit 2.
+
+Query expressions use dot-separated field names in the spirit of jq. A leading `.` is accepted and stripped (`.Field` and `Field` are equivalent), and an empty expression — or none at all — matches the entire value. The full syntax is on the [Query language](01-query-language.md) page. Quote expressions containing `*`, `[`, `!`, or `|` so the shell passes them through untouched.
+
+`-h` or `-help` prints the usage and every flag to stdout and exits 0. A malformed command line, such as an unknown flag, prints the error, the usage line and `run 'gq -h' for help` to stderr and exits 2.
 
 ## All flags
 
@@ -24,13 +35,13 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-f`, `-file` | stdin | Input file path; if omitted, reads from stdin. Compressed input (gzip, zstd, xz, bzip2, single-file zip) is detected by content and decompressed automatically — see the Overview page |
+| `-f`, `-file` | stdin | Input file path; if omitted, reads from stdin, which must not be a terminal. Compressed input (gzip, zstd, xz, bzip2, single-file zip) is detected by content and decompressed automatically; see [Compressed input](00-overview.md#compressed-input) |
 | `-read-limit N` | 0 | Maximum decompressed bytes to read from the input; 0 = no limit. Errors out instead of decoding past the cap |
 | `-skip-errors` | false | Skip values that fail to decode and continue; framing errors (truncation, bad lengths, `-read-limit`) and type-definition errors remain fatal |
 
 ### Mode selectors
 
-Each of these selects an exclusive mode; see the Schema, Stats, Aggregation, Diff page.
+Each of these selects an exclusive mode; see [Schema, stats, aggregation, diff](04-schema-stats-aggregation-diff.md).
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -40,14 +51,14 @@ Each of these selects an exclusive mode; see the Schema, Stats, Aggregation, Dif
 | `-stats` | false | Print stream-level statistics (message counts, per-type breakdown, field presence) and exit |
 | `-diff PATH` | `""` | Structural diff from the `PATH` file (before) to the input (after), aligned by index; exits 0 when identical, 1 when they differ, 2 on error |
 | `-count` | false | After filtering, print the number of matches and exit |
-| `-sum PATH` | `""` | Sum a numeric path over the matches and exit |
+| `-sum PATH` | `""` | Sum a numeric path over the matches and exit; the path must reach an integer or float (exit 2 otherwise) |
 | `-min PATH` | `""` | Minimum of a numeric path over the matches |
 | `-max PATH` | `""` | Maximum of a numeric path over the matches |
 | `-avg PATH` | `""` | Average of a numeric path over the matches |
 
 ### Output format
 
-Covered in depth on the Output Formats page.
+Covered in depth on the [Output formats](02-output-formats.md) page.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -74,7 +85,7 @@ Color is enabled automatically when stdout is a terminal and disabled when pipin
 
 ### Selection and pagination
 
-Covered on the Selecting, Sorting, and Paging page.
+Covered on the [Selecting, sorting, and paging](03-selecting-sorting-paging.md) page.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -85,7 +96,7 @@ Covered on the Selecting, Sorting, and Paging page.
 
 ### Sorting
 
-Also covered on the Selecting, Sorting, and Paging page. The three modifier flags require `-sort`.
+Also covered on the [Selecting, sorting, and paging](03-selecting-sorting-paging.md#sorting) page. The three modifier flags require `-sort`.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -141,7 +152,7 @@ So `-format csv` with `-stats`, `-sort` with `-schema`, `-color` with `-types`, 
 gq -skip-errors -f damaged.gob
 ```
 
-**Decompression caps.** Compressed input is decompressed transparently (see the Overview page), which means a tiny file on disk can expand to an enormous stream in memory and output — the classic "zip bomb". When inspecting files you did not produce, set `-read-limit` to a byte budget you are comfortable with; `gq` errors out instead of decoding past the cap:
+**Decompression caps.** Compressed input is decompressed transparently (see [Compressed input](00-overview.md#compressed-input)), which means a tiny file on disk can expand to an enormous stream in memory and output — the classic "zip bomb". When inspecting files you did not produce, set `-read-limit` to a byte budget you are comfortable with; `gq` errors out instead of decoding past the cap:
 
 ```sh
 # Refuse to read more than 100 MiB of decompressed data
@@ -158,27 +169,12 @@ The gob decoder itself also enforces hard internal limits (64 MiB per message, b
 |------|---------|
 | 0 | Success, or broken pipe (stdout closed early, e.g. by `head`) |
 | 1 | Decode error, write error, out-of-range `-index`, or path not found (without `-null-on-miss`) |
-| 2 | Usage error: bad flags, invalid query expression, or too many arguments |
+| 2 | Usage error: bad flags, invalid query expression, too many arguments, no input (no `-f` and stdin is a terminal), or a non-numeric value under `-sum`, `-min`, `-max` or `-avg` |
 
 Nuances worth knowing when scripting:
 
-- **Broken pipe is success.** `gq -f big.gob | head` exits 0 even though `head` closed the pipe early; you can page and truncate output freely.
+- **Broken pipe is success.** `gq -f demo_data.gob | head` exits 0 even though `head` closed the pipe early; you can page and truncate output freely.
 - **Path not found is 1 — unless `-null-on-miss`.** A query that matches nothing normally exits 1 so scripts can detect the miss. With `-null-on-miss`, it prints `null` (or nothing, in tabular formats) and exits 0.
 - **`-diff` follows the `diff(1)` convention.** Identical streams exit 0, any difference exits 1, and every error exits 2: a usage error, an unreadable or corrupt file, or a failed write. A failure is never mistaken for a difference. A broken pipe still reports the comparison's result: 0 or 1.
 - **`-h`/`-help` exits 0** and prints usage to stdout, not stderr.
-
-## Getting sample data
-
-If you want a stream to experiment with and have Go installed, the gobspect module ships a small generator that writes a synthetic order stream (structs, nested slices, maps, `time.Time` opaques) — no checkout required:
-
-```sh
-go run github.com/codepuke/gobspect/cmd/demo@latest demo_data.gob
-
-# Then explore it
-gq -schema -f demo_data.gob
-gq -index 0 -f demo_data.gob
-gq -limit 10 -f demo_data.gob .Customer
-gq -limit 10 -f demo_data.gob '.Items[Price>30].Price'
-```
-
-Any gob file works, of course — anything written by Go's `encoding/gob` package, with or without compression, is fair game.
+- **A non-numeric aggregation is a usage error.** `-sum`, `-min`, `-max` and `-avg` take integers and floats only; a path that reaches a string, a time or an opaque number such as a decimal exits 2 and names the path.

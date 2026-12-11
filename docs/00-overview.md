@@ -60,11 +60,12 @@ There is also **gq**, a jq-inspired command-line tool for inspecting gob streams
 go install github.com/codepuke/gobspect/cmd/gq@latest
 ```
 
-See the gq documentation pages for the flag reference and query syntax.
+The [gq documentation](../cmd/gq/docs/00-overview.md) covers its query syntax, output formats and flags. For AI assistants, [gobspect-mcp](https://github.com/codepuke/gobspect-mcp/blob/main/docs/00-overview.md) serves gobspect's decoding, querying and export as Model Context Protocol tools.
 
 ## Where to go next
 
-- The API Guide page walks through the library in depth: the inspector, streams, the Value AST, formatting, and JSON.
-- The Opaque Type Decoding page explains how `GobEncoder` and `BinaryMarshaler` blobs are decoded and which decoders ship built in.
-- The Wire Format page is a full reference for the gob encoding itself.
+- The [API guide](01-api.md) walks through the library in depth: the inspector, streams, the Value AST, formatting, and JSON.
+- [Opaque type decoding](02-opaque-types.md) explains how `GobEncoder` and `BinaryMarshaler` blobs are decoded and which decoders ship built in.
+- The [wire format reference](03-wire-format.md) covers the gob encoding itself.
+- [How gobspect works](04-architecture.md) explains the design: the two-layer model, stream processing and the limits on hostile input.
 - The exhaustive generated reference lives at [pkg.go.dev/github.com/codepuke/gobspect](https://pkg.go.dev/github.com/codepuke/gobspect).

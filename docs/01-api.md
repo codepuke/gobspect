@@ -72,7 +72,7 @@ func (s *Stream) Values() iter.Seq2[Value, error]
 func (s *Stream) Collect() ([]Value, error)
 ```
 
-`Values` yields one decoded `Value` per top-level gob value. On error it yields `(nil, err)` and stops (see Errors below). Breaking out of the loop early is safe: no further messages are decoded. The underlying reader may still have been read ahead, though — a reader that doesn't implement `io.ByteReader` is wrapped in a `bufio.Reader`, which reads in blocks. To have the decoder consume exactly the messages it decoded and nothing more, pass a reader that implements `io.ByteReader`, such as a `*bytes.Reader` or a `*bufio.Reader` you keep reading from afterwards.
+`Values` yields one decoded `Value` per top-level gob value. On error it yields `(nil, err)` and stops (see [Errors](#errors) below). Breaking out of the loop early is safe: no further messages are decoded. The underlying reader may still have been read ahead, though — a reader that doesn't implement `io.ByteReader` is wrapped in a `bufio.Reader`, which reads in blocks. To have the decoder consume exactly the messages it decoded and nothing more, pass a reader that implements `io.ByteReader`, such as a `*bytes.Reader` or a `*bufio.Reader` you keep reading from afterwards.
 
 ```go
 ins := gobspect.New()
@@ -211,7 +211,7 @@ The node types:
 
 Composite nodes and `OpaqueValue` carry a `GobTypeID` field — the stream-scoped type ID, also returned by their `TypeID()` method — which you can pass to `Stream.TypeByID`. Scalar nodes return 0 from `TypeID()`. Maps, slices and arrays also record their key and element types twice: `KeyType` and `ElemType` are display labels fixed at decode time (`"string"`, `"Point"`, or `"type65"` for a type gob sent unnamed), so a `Value` detached from its stream still reads well, and `KeyTypeID` and `ElemTypeID` are the wire IDs, which `TypeByID` resolves for the types the stream defines. Builtin types (`int` is 2, `string` 6) have no definition to look up.
 
-`OpaqueValue.Decoded` holds the decoded form (a string, bool or number), or `nil` if no decoder succeeded. `DecodedBy` names the decoder that produced it, `Guessed` reports that a built-in was chosen by the blob's content because gob sent no name, and `DecodeErr` holds the error of a decoder that a name selected, or that you registered, when none succeeded. The raw bytes are always preserved in `Raw`. `CompareOpaque(a, b)` orders two values decoded by the same built-in numeric or time decoder by the values they encode, and reports `ok == false` otherwise; rationals and decimals of more than about 9,860 digits, which would take too long to multiply, are ordered approximately, as the opaque types page describes.
+`OpaqueValue.Decoded` holds the decoded form (a string, bool or number), or `nil` if no decoder succeeded. `DecodedBy` names the decoder that produced it, `Guessed` reports that a built-in was chosen by the blob's content because gob sent no name, and `DecodeErr` holds the error of a decoder that a name selected, or that you registered, when none succeeded. The raw bytes are always preserved in `Raw`. `CompareOpaque(a, b)` orders two values decoded by the same built-in numeric or time decoder by the values they encode, and reports `ok == false` otherwise; rationals and decimals of more than about 9,860 digits, which would take too long to multiply, are ordered approximately, as [Comparing opaque values](02-opaque-types.md#comparing-opaque-values) describes.
 
 `Unwrap` works on any `Value`:
 
@@ -260,9 +260,7 @@ func Format(v Value, opts ...FormatOption) string
 func FormatTo(w io.Writer, v Value, opts ...FormatOption) error
 ```
 
-Structs are always rendered as indented field trees. Maps, slices, and arrays are inlined when their whole single-line form fits within the inline width (default 72 runes) and indented otherwise. Map entries are sorted by the plain text of their keys' renderings, compared over the first 256 bytes. A key that spans several lines is compared as it renders at the top level, without the indentation of its continuation lines; that changes no order, but it makes a map's order the same wherever the map sits. Keys that render alike that far (NaN keys, keys that differ only past the `WithMaxBytes` cut or past 256 bytes, opaque keys with equal decoded text) are ordered by their structure, and entries whose keys are identical by the structure of their values, in a fixed order that tells apart exactly what `CanonicalKey` tells apart. So the output never depends on wire order.
-
-The renderer streams its output to the writer and looks ahead twice. It decides whether a collection fits on one line with a probe that gives up after the inline width, and it finds a map entry's place by rendering the key's first 256 bytes, sorting the maps inside that prefix once and remembering their order for when the key is rendered in full. A key no longer than its prefix is written from the prefix, reindented for its depth, rather than rendered again. Rendering therefore takes time proportional to the output, however deep or hostile the tree, with a logarithmic factor for sorting large maps, and memory that grows with the size of the value rather than the output.
+Structs are always rendered as indented field trees. Maps, slices, and arrays are inlined when their whole single-line form fits within the inline width (default 72 runes) and indented otherwise. Map entries are sorted by the text of their keys' renderings, and keys that render alike by their structure, so the output never depends on wire order. Rendering streams to the writer and takes time proportional to the output, however deep or hostile the tree; [How gobspect works](04-architecture.md#layer-2-presentation) explains how, and the exact order of map entries.
 
 Every name taken from the stream (struct type and field names, map key and element type labels, the `(TypeName)` prefix of interface and opaque values) and every opaque decoded string is written bare when it is printable, and Go-quoted with escapes otherwise. String values are always quoted. A crafted stream therefore cannot put terminal escape sequences or forged lines into the output. The AST itself keeps every name raw.
 
@@ -466,7 +464,7 @@ Equality is structural:
 
 `Compare` orders the concrete values first and the interface type-name chains only after that, so values in an `any` field sort by value whatever their concrete type. Across kinds the order is
 
-```
+```text
 nil < bool < number < complex < string < []byte < opaque < struct < map < slice < array
 ```
 
