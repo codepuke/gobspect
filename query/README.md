@@ -118,7 +118,9 @@ query.All(root, `Orders[Note="x]y"]`)              // pattern contains ]
 
 ### Existence filter `[Field!]`
 
-Keeps elements where `Field` is present and was encoded on the wire. Because Go's `encoding/gob` omits zero-valued struct fields, a field that is present was necessarily non-zero when encoded. `[Field!!]` keeps the elements where it is absent.
+Keeps elements where `Field` is present and was encoded on the wire. `[Field!!]` keeps the elements where it is absent.
+
+Go's `encoding/gob` omits struct fields holding zero values of basic types (`0`, `""`, `false`), empty slices and maps, and nil pointers and interfaces, so for those `[Field!]` means "non-zero when encoded". Struct-typed fields are always encoded, even when empty, so `[Customer!]` holds for every element whose type has a `Customer` struct field.
 
 ```go
 // Orders that have a Customer field set
@@ -196,7 +198,7 @@ Keeps elements where `Field` is a number or bool matching `value`. The `==`, `<`
 | `[Price<100]` | `Price` is less than 100 |
 | `[Price>=0]` | `Price` is zero or positive |
 | `[Enabled==true]` | `Enabled` is `true` |
-| `[Enabled==false]` | `Enabled` is `false` |
+| `[Enabled==false]` | `Enabled` is `false` (see the note below) |
 
 Bool literals are case-insensitive: `true`, `True`, `TRUE` all match `BoolValue{true}`. Any other word (e.g. `banana`), or a bool after an ordering operator (`[Enabled<true]`), is a **parse-time error** — `Parse` returns a `*ParseError` and `All`/`Get`/`MustGet` panic.
 
@@ -216,6 +218,8 @@ query.All(root, "Flags[Enabled==TRUE]")   // case-insensitive — same result
 ```
 
 > **Note:** Ordering operators (`<`, `>`, `<=`, `>=`) only work on numeric types. Applying them to a `BoolValue` field always returns no match.
+
+> **Note:** gob omits a `false` (or `0`) struct field, so on struct records `[Enabled==false]` and `[Count==0]` find nothing: the field is absent. Use `[Enabled!!]` and `[Count!!]` there. Map records, which keep every entry, match `==false` and `==0` as written.
 
 ## Recursive descent
 
@@ -397,7 +401,7 @@ keys, ok = query.Keys(root, "Orders.0")
 // StructValue → ["ID", "Customer", "Items", "PlacedAt"]
 
 keys, ok = query.Keys(root, "Meta")
-// MapValue (map[string]string) → ["env", "region", "version"]
+// MapValue (map[string]string) → ["env", "region", "version"], in stream order
 ```
 
 Returns `(nil, false)` for scalar, opaque, and nil nodes that have no navigable children.
