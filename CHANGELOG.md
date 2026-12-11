@@ -4,58 +4,748 @@ All notable changes to gobspect are tracked here. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## v0.4.0
+
+A correctness and hardening release, prompted by a bug hunt over the whole
+module. gobspect now decodes every stream the standard library writes,
+including the nested interface values it used to reject. Time and memory stay
+bounded on hostile input in the decoder, in the opaque decoders and in every
+renderer, and names and text from the stream are escaped wherever they are
+printed. Opaque decoding validates content and treats gob's type names as
+hints, so pointer fields of `time.Time`, `big.Int`, decimals and UUIDs now
+decode too. Comparison, diffing and sorting share one structural total order
+configured by `Comparer`. The query language has defined filter semantics and
+a strict parser, and gq streams its output and rejects flags it would ignore.
+Many APIs changed; each break is listed below with a migration note. There are
+no deprecated aliases.
+
+### Breaking changes
+
+#### Decoding and streams
+
+- **Errors are `*DecodeError`.** Old: nested errors with one `gob:` prefix per
+  level, such as `gob: decoding field "X" of "T": ...`. New: every error a
+  `Stream` returns (from `Values`, `Collect`, `Messages`, `Schema` and
+  `Stats`) is a `*gobspect.DecodeError` with `Message`, `Offset`, `Path` and
+  `Err`, reading `gob: message N at offset O[, path P]: cause`. `Offset` is
+  where decoding stopped rather than where the value began, and `Message` is
+  the message being read at that point, which can be an interface
+  continuation. *Migration:* read the position with
+  `errors.AsType[*gobspect.DecodeError]`, match the cause with `errors.Is`,
+  and use `DecodeError.Path` instead of parsing the old text.
+- **Truncation matches `io.ErrUnexpectedEOF`.** Old: a stream cut off partway
+  through a message could end with a bare `io.EOF`, indistinguishable from a
+  clean end. New: once a message's first byte has been read, running out of
+  input (in the length prefix, the body, an item, an interface name or a
+  missing continuation message) matches `io.ErrUnexpectedEOF`, and no stream
+  error matches `io.EOF`. A stream that ends cleanly between messages still
+  ends the iteration without an error. *Migration:* drop `errors.Is(err,
+  io.EOF)` checks on stream errors; test for `io.ErrUnexpectedEOF` to detect
+  truncation.
+- **Reusing a `Stream` returns `ErrStreamConsumed`.** Old: `Values`,
+  `Messages` and `Stats` panicked on a stream that had already been read. New:
+  they return, or yield as their first and only element,
+  `gobspect.ErrStreamConsumed`. `Collect` and `Schema` still finish a decoding
+  pass, but return `ErrStreamConsumed` after `Messages`, whose frames-only
+  pass registers no type definitions. *Migration:* create a new `Stream` for
+  each pass.
+- **Fatal errors are sticky.** Old: after a framing, I/O, read-limit or
+  type-definition error, a further `Collect` or `Schema` read on from wherever
+  the failure left the reader. New: every later call returns the same
+  `*DecodeError`, and a message whose type ID cannot be read is fatal too. A
+  value that fails to decode inside an intact message is still not fatal.
+  *Migration:* open a new `Stream` instead of retrying one that failed.
+- **Strict framing.** Old: a type-definition message could carry several
+  definitions and a trailing value, and a wireType that set no variant, or
+  several, was reported as one kind and decoded as another. New: a
+  type-definition message holds exactly one definition and nothing else, and a
+  wireType sets exactly one variant, as the standard library requires.
+  *Migration:* none for streams `encoding/gob` wrote.
+- **`Stream.Types` and `Stream.TypeByID` return deep copies.** Old: callers
+  could change the stream's type registry through the returned slices and
+  references. New: each call returns a snapshot that later decoding never
+  changes. *Migration:* call `Types` again to see definitions that arrived
+  since.
+- **`Option` is `func(*settings)`.** Old: `func(*Inspector)`. Calls such as
+  `New(WithReadLimit(n))` are unaffected; only code that wrote its own
+  `Option` breaks, and no option can change an `Inspector` after `New`
+  returns.
+
+#### Value AST and type metadata
+
+- **`TypeKind` constants are renamed, and the zero value is invalid.** Old →
+  new: `KindStruct` → `TypeStruct`, `KindMap` → `TypeMap`, `KindSlice` →
+  `TypeSlice`, `KindArray` → `TypeArray`, `KindGobEncoder` → `TypeGobEncoder`,
+  `KindBinaryMarshaler` → `TypeBinaryMarshaler`, `KindTextMarshaler` →
+  `TypeTextMarshaler`. The numbers changed: the zero value is the new
+  `TypeInvalid`, so an unset kind no longer passes for a struct, and
+  `TypeKind(n).String()` for an undefined `n` is `"TypeKind(n)"` instead of
+  `"unknown"`. *Migration:* rename the constants, and store kinds by name: a
+  `TypeKind` now marshals to text.
+- **`ValueKind(v)` is removed.** New: the `Value` interface has a `Kind()`
+  method returning the new `Kind` enum (`KindStruct`, `KindMap`, ...,
+  `KindOpaque`), whose `String` gives the same names. *Migration:*
+  `gobspect.ValueKind(v)` → `v.Kind().String()`, or compare `v.Kind()` with a
+  `Kind` constant. `Value` is sealed, so no implementation breaks.
+- **`OpaqueValue.Encoding` and `OpaqueInfo.Encoding` are `OpaqueEncoding`.**
+  Old: `string`. New: the `OpaqueEncoding` string type, with constants
+  `EncodingGob`, `EncodingBinary` and `EncodingText`; the values and the JSON
+  output are unchanged. *Migration:* comparisons with untyped string constants
+  still compile; convert with `string(ov.Encoding)` where a `string` is
+  needed.
+- **The metadata types marshal to JSON with lowercase keys.** Old: Go field
+  names (`"Kind": 0`, `"ByType"`). New: `TypeInfo`, `FieldInfo`, `TypeRef`,
+  `Stats` and `TypeStats` use the keys of `Schema.JSON` and the Value JSON
+  (`id`, `name`, `kind`, `fields`, `typeId`, `key`, `elem`, `len`;
+  `totalMessages`, `totalBodyBytes`, `typeDefMessages`, `valueMessages`,
+  `byType`, `valueCount`, `bodyBytes`, `fieldPresence`, `decodedOpaques`,
+  `guessedOpaques`, `undecodedOpaques`, `skipped`), kinds are strings
+  (`"kind": "struct"`), and empty `fields`, `key`, `elem`, `len` and
+  `fieldPresence` are omitted. This changes `gq -types` and `gq -stats -format
+  json`. *Migration:* update consumers: `jq '.ByType[0]'` becomes `jq
+  '.byType[0]'`.
+- **`Stats.ByType` is keyed by each top-level value's wire type.** Old: every
+  top-level scalar was lumped into one `type0 (struct)` entry, and ties
+  between types with equal counts and names fell in map order. New: top-level
+  scalars get their own entries (`int`, `string`, ...) with kind
+  `TypeBuiltin`, a top-level interface value counts under `interface{}` rather
+  than its concrete type, `FieldPresence` counts the fields of top-level
+  struct values through any interface layers, and ties break on `TypeID`.
+  *Migration:* look entries up by `TypeID` or `Name`, and expect an
+  `interface{}` entry for a stream of `any` values.
+- **`query.ProjectionTypeName` moved to `gobspect.ProjectionTypeName`.** The
+  marker describes a `Value`, so it lives with the AST, and `tabular` no
+  longer imports `query`. *Migration:* rename the reference.
+
+#### Opaque types
+
+- **`Inspector.RegisterDecoder` and `Inspector.RegisterUnnamedDecoder` are
+  removed.** New: pass the `WithDecoder(name, fn)` and
+  `WithUnnamedDecoder(fn)` options to `New`. An `Inspector` is immutable once
+  built, and safe for concurrent use; registering a decoder while streams
+  decoded was a data race. *Migration:* `ins := gobspect.New();
+  ins.RegisterDecoder("myapp.Token", fn)` → `ins :=
+  gobspect.New(gobspect.WithDecoder("myapp.Token", fn))`.
+- **`DecoderFunc` takes an `OpaqueInfo`.** Old: `func(raw []byte) (any,
+  error)`. New: `func(info OpaqueInfo, raw []byte) (any, error)`, where
+  `OpaqueInfo` carries the blob's `WireName`, the `InterfaceName` it arrived
+  in, its `TypeID` and its `Encoding`. *Migration:* add the parameter, and
+  make the decoder reject bytes it does not recognize by returning an error
+  (or `nil, nil`): unnamed decoders see the blobs of every unnamed type, and a
+  failure passes the blob on to the next decoder.
+- **`OpaqueValue.Decoded` holds only strings, bools and predeclared integers
+  and floats.** A decoder result of a defined type with one of those
+  underlying types is converted to it, and anything else, such as a map, a
+  struct or a `time.Time`, is stored as its `fmt.Sprint` text. *Migration:*
+  return a string or a primitive from your decoder.
+
+#### Formatting and schemas
+
+- **`WithRedactKeys` matches string map keys by their raw value.** Old: by
+  their quoted rendering, `"\"password\""`. New: `"password"`; bool and
+  numeric keys match their rendering, and interface wrappers around keys are
+  looked through. *Migration:* remove the quotes from configured keys.
+- **`WithRedactTypes` accepts the bare or the qualified spelling of a type
+  name.** `"Time"` and `"time.Time"` both match direct and interface-held
+  `time.Time` values, leading `*`s are ignored, and an opaque value also
+  matches by `DecodedBy`. `TextLength: 0` now keeps the value's rendered
+  width, as documented, instead of always writing ten fill characters.
+  *Migration:* check configured names: a bare name now matches qualified
+  interface names too.
+- **`WithInlineWidth` counts runes**, as documented, not bytes.
+- **`FormatSchema` writes composite types with declared names.** Old: gob's
+  reflect-style names, such as `[]main.Item` and `map[string]*main.Node`. New:
+  `[]Item` and `map[string]Node`. Unnamed struct and opaque types get
+  synthetic declarations, named after a hint such as `zzKey` or as `typeN`,
+  and so do self-referential or very long anonymous types. `query.SchemaAt`
+  results change to match. *Migration:* update golden files and anything that
+  parses schema text.
+
+#### Comparison, diff and sorting
+
+- **`Comparer.Compare` and `CompareValues` are structural.** Old: composites,
+  and opaques, compared by their `Format` text, and numbers of different kinds
+  through `float64`, so the order was wrong and not transitive. New: a total
+  order over kinds (nil < bool < number < complex < string < bytes < opaque <
+  struct < map < slice < array); ints, uints and floats by exact value, with
+  `NaN` first; opaques through `CompareOpaque` (`big.Int` 9 < 10, times by
+  instant), otherwise by raw bytes; composites field by field, entry by entry
+  or element by element; concrete values before interface type names, so the
+  values in an `any` field sort by magnitude. *Migration:* re-check any stored
+  ordering or golden output that relied on the old text order.
+- **`Equal` agrees with `Compare`.** `Equal(a, b)` holds exactly when
+  `Compare(a, b) == 0`, which changes it in these ways: struct fields match by
+  name in any order; a value wrapped in an interface on one side only no
+  longer equals the bare value; `-0` differs from `0`, while NaNs are equal
+  whatever their payload; `OpaqueValue.DecodedBy` participates; and map
+  `TypeName`, `KeyType` and `ElemType` and slice `ElemType` participate even
+  when the collection is empty. *Migration:* use
+  `Comparer{IgnoreInterfaceTypeName: true}` where one-sided interface wrapping
+  should not count.
+- **`Comparer.Fold` uses Unicode simple case folding**, the folding
+  `strings.EqualFold` uses, instead of `strings.ToLower`, and reaches strings
+  at any depth, map keys included. `gq -sort-fold` follows.
+- **`CompareValuesFold` is removed.** *Migration:*
+  `gobspect.CompareValuesFold(a, b)` → `gobspect.Comparer{Fold:
+  true}.Compare(a, b)`.
+- **`diff.Diff` agrees with `Comparer.Equal`**: it returns nil exactly when
+  the values are equal. A changed interface type name (`Miles(5)` →
+  `Kilos(5)`) is reported as `Changed`, struct fields match by name, map
+  entries match by comparer-aware key and are listed in key order, and a
+  change of type label (a struct, map or slice type name, an array length) is
+  `Changed`. *Migration:* pass
+  `diff.WithComparer(gobspect.Comparer{IgnoreInterfaceTypeName: true})` to
+  ignore interface type names.
+- **`sortval` keys are query paths with a `Comparer`.** Old → new:
+  `SortKey.Field string` → `SortKey.Path query.Path`, `SortSpec.Fold bool` →
+  `SortSpec.Comparer gobspect.Comparer`, and `ParseSortSpec(keysFlag string,
+  defaultDesc, fold, dropMissing bool)` → `ParseSortSpec(expr string, opts
+  ParseOptions)`. A key that does not parse as a path is an error.
+  *Migration:* `sortval.ParseSortSpec("Name", false, true, false)` →
+  `sortval.ParseSortSpec("Name", sortval.ParseOptions{Comparer:
+  gobspect.Comparer{Fold: true}})`; build a `SortKey` with `query.Parse`.
+
+#### Query
+
+- **Globs no longer use `path.Match`.** `*` matches any run of characters
+  including `/`, so `[URL=*]` matches `"http://x/y"`; `?` matches exactly one
+  rune; `[a-z]` and `[^a-z]` classes and `\` escapes keep their meaning.
+  Patterns compile when the path is parsed, and a malformed one (`[N="[a-"]`,
+  `[N=\]`, an empty or reversed class) is a parse error instead of a pattern
+  that never matches. *Migration:* patterns that relied on `*` stopping at `/`
+  need a narrower pattern.
+- **Filter semantics are defined by position.** A filter run directly after
+  `*` or `..` tests each node the fan-out produced; anywhere else it selects
+  the matching elements of a slice, array or map, or keeps or drops any other
+  node. Every candidate is tested as a record, so `[a][b]` is exactly `[a &&
+  b]`, and map records filter like struct records:
+  `Orders[Status=active][Region=us]` and `Orders.*[Status=shipped]` now work
+  on `[]map[string]T` (both returned nothing before). *Migration:* re-check
+  filters on maps and filters chained after a fan-out.
+- **Stricter path syntax.** `Parse` rejects a `.` before a filter
+  (`Orders.[Status=x]`), a projection directly after a descent (`..SKU,Price`;
+  write `..[SKU!].SKU,Price`), descent names that are not valid names (`..a
+  b`, `..a=b`, `..a]`, `..a,b`) and ordering operators with bool literals
+  (`[F<true]`). Parse error messages and positions changed, and
+  `ParseError.Pos` points at the offending byte. *Migration:* rewrite the
+  rejected forms as shown.
+- **`query.SchemaAt` resolves schemas read from real streams.** Composite
+  types use declared names, pointers are dropped and qualified names fall back
+  to the bare name, so `Items.0.Price`, `Items.*.Price`, `ByKey.a.Price` and
+  `..Kids..Name` resolve instead of failing. A step into an `interface{}`
+  field yields `"interface{}"` instead of an error, an index on a map with
+  non-string keys is an error, matching the runtime, and filter results follow
+  the new filter semantics. *Migration:* expect declared names in results.
+
+#### gq engine and CLI
+
+- **`gq.Aggregate` takes a result sequence.** Old: `Aggregate(stream, match,
+  op, value)`. New: `Aggregate(results iter.Seq2[gobspect.Value, error], op,
+  value)`, so every pipeline stage applies before aggregation. *Migration:*
+  `gq.Aggregate(stream, path, op, value)` → `gq.Aggregate(gq.Pipeline{Path:
+  path, Index: gq.IndexAll}.Results(stream), op, value)`.
+- **`gq.AggregateResult.IsInt` is replaced by `Kind`.** `Kind` is a `NumKind`
+  (`NumFloat`, `NumInt`, `NumUint`), integer results are exact in `Int` or the
+  new `Uint`, and `Float` always holds a float64 approximation. *Migration:*
+  `res.IsInt` → `res.Kind != gq.NumFloat`, or print with `res.String()`.
+- **An out-of-range `Pipeline.Index` is an error.** `Run`, `RunRender` and
+  `RunTabular` return an error matching `gq.ErrIndexOutOfRange` where they
+  returned `matched == false, nil`; `gq -index N` exits 1 and reports the
+  stream's value count. *Migration:* handle `errors.Is(err,
+  gq.ErrIndexOutOfRange)`.
+- **`gq -diff PATH` reads `PATH` as the before side** and the main input as
+  the after side, matching the documented `gq -diff old.gob -f new.gob`. Old
+  output had `+` and `-` inverted.
+- **`gq -diff` follows `diff(1)` exit codes**: 0 identical, 1 different, 2 on
+  any error (errors used to exit 1, like a difference). *Migration:* treat 2
+  as failure in scripts.
+- **gq rejects flags it used to ignore**: `-color` outside pretty values,
+  pretty diffs and go schemas; `-no-headers` and `-hetero` outside csv and
+  tsv; `-bytes` and `-max-bytes` with json and jsonl; `-null-on-miss` without
+  a query expression. `-no-color` stays accepted everywhere. *Migration:* drop
+  the flags that had no effect.
+- **`gq -r` and `gq.RenderOptions.Raw` escape control characters** other than
+  tab, newline and CR, as Go escapes such as `\x1b`.
+
+#### Tabular output
+
+- **`gq -format tsv` and `tabular.TSV` write real TSV.** Old: CSV quoting with
+  a tab delimiter. New: no quoting; a tab, newline, CR or backslash in a cell
+  is written as `\t`, `\n`, `\r` or `\\` (the PostgreSQL text format), and
+  every other control character, DEL, C1 control and invalid UTF-8 byte as
+  `\xNN`, all lossless under `COPY`. Select the dialect with
+  `tabular.WithFormat`; `WithDelimiter` now applies to CSV only. *Migration:*
+  `tabular.WithDelimiter('\t')` → `tabular.WithFormat(tabular.TSV)`, unless
+  you need CSV quoting with tabs.
+- **CSV output escapes control characters.** Every control character other
+  than tab, newline and CR, DEL, C1 controls and invalid UTF-8 bytes are
+  written as Go escapes (`\x1b`, `\u009b`) before quoting, which is not
+  reversible. Header cells are escaped too, in both dialects.
+- **Cells render through `FormatScalar`.** Integer-valued floats get `.0`
+  (`2.0`), `NaN`, `+Inf` and `-Inf` are spelled as in `Format`, an undecoded
+  opaque is `(TypeName) <hex>` instead of `(opaque)`, and an empty `[]byte` is
+  `[]` instead of an empty cell. *Migration:* update consumers that parse
+  these cells.
+
+### Added
+
+#### Decoding and the Value AST
+
+- **`DecodeError`** and **`ErrStreamConsumed`** (see Breaking changes).
+  `DecodeError.Path` names the failing item in Go-like syntax: `.Lines[1]`,
+  `.Meta["k"]`, `.Any.(main.Point)`.
+- **`Value.Kind()` and the `Kind` enum**, with `String`,
+  `MarshalText`/`UnmarshalText` (the names `ToJSON` writes in `"kind"`) and
+  `IsComposite`.
+- **`Children` and `Walk` iterators.** `Children(v)` yields a node's direct
+  children with the `Step` that reaches each; `Walk(v)` visits a whole tree
+  depth-first, pre-order, with the `Path` from the root. Both keep their own
+  stack, so any depth works, allow an early `break`, and yield a Go nil child
+  as `NilValue`. `Step` and `Path` render in `DecodeError.Path` syntax.
+- **`MapValue.KeyTypeID`, `MapValue.ElemTypeID`, `SliceValue.ElemTypeID` and
+  `ArrayValue.ElemTypeID`**: the wire type IDs behind the `KeyType` and
+  `ElemType` labels, which `Stream.TypeByID` resolves. `ToJSON` writes them as
+  `keyTypeId` and `elemTypeId`.
+- **`OpaqueEncoding`** with `EncodingGob`, `EncodingBinary` and
+  `EncodingText`.
+- **`TypeInvalid` and `TypeBuiltin`** `TypeKind` values, and
+  `TypeKind.MarshalText`/`UnmarshalText`. `TypeBuiltin` marks the types gob
+  predefines, which `Stats` reports for top-level scalars.
+- **`gobspect.ProjectionTypeName`**, the `TypeName` of a query projection's
+  synthetic struct.
+
+#### Opaque types
+
+- **`WithDecoder(name, fn)`, `WithUnnamedDecoder(fn)` and
+  `WithoutBuiltins()`** options to `New`. `WithDecoder` matches the
+  `gob.Register` name of the enclosing interface value first, then the bare
+  wire name.
+- **`OpaqueInfo`**, what a `DecoderFunc` is told about a blob: `WireName`,
+  `InterfaceName`, `TypeID` and `Encoding`.
+- **`OpaqueValue.DecodedBy`, `Guessed` and `DecodeErr`**: which decoder
+  produced `Decoded` (`time.Time`, `math/big.Int`, the `WithDecoder` name,
+  `unnamed[i]`, `encoding.TextMarshaler`, ...), whether a built-in was chosen
+  from the blob's content because gob sent no name, and the error of a decoder
+  that a name selected, or that the caller registered, when none succeeded.
+  `ToJSON` writes them as `decodedBy`, `guessed` and `decodeErr` when they are
+  set.
+- **Content sniffing for unnamed blobs.** gob sends no name for a pointer
+  (`*time.Time` and `*big.Int` fields, a top-level `Encode(&v)`), nor, once
+  the writing process has encoded a type through a top-level pointer, for any
+  later value of it. Such blobs are now recognized as `time.Time`,
+  `decimal.Decimal`, `big.Float`, `big.Int`, `big.Rat` or a UUID by validating
+  their content, and marked `Guessed`. `net/netip` types are matched by name
+  only.
+- **Built-ins are found by the interface's `gob.Register` name** (`time.Time`,
+  `*big.Int`, `github.com/google/uuid.UUID`, `*uuid.UUID`, ...), so `big.Int`,
+  `big.Rat` and `big.Float` struct fields (wire names `Int`, `Rat`, `Float`)
+  and every interface-wrapped built-in now decode.
+- **`CompareOpaque(a, b OpaqueValue) (cmp int, ok bool)`** orders two values
+  decoded by the same built-in by the value they encode, working from `Raw`:
+  `big.Int`, `big.Rat`, `big.Float` and `decimal.Decimal` numerically, and
+  `time.Time` by instant, then zone offset.
+- **`Stats.GuessedOpaques`** (`guessedOpaques` in JSON): how many decoded
+  opaques were recognized by content.
+
+#### Formatting and JSON
+
+- **`FormatScalar(v, opts...) (string, bool)`**, the scalar renderer behind
+  `Format`, now shared by `tabular`, `diff` and `gq`.
+- **`CanonicalKey(v) string`**, an injective binary key for structural
+  identity: names byte for byte, floats by bit pattern, payloads untruncated,
+  map entries in any order; stream type IDs and `OpaqueValue.Decoded`
+  excluded. `Format` uses it to order map entries whose keys render alike.
+- **`WithUnquotedStrings(bool)`** writes strings and decoded opaque text bare
+  and unescaped, for writers that escape cells themselves.
+- **`ToJSONTo(w, v, opts...)`** streams JSON to an `io.Writer`, and
+  **`WithJSONIndent(prefix, indent)`** makes indentation an option.
+- **`WithLargeIntsAsStrings(true)`** writes integers beyond ±(2^53−1) as
+  decimal strings, for JavaScript consumers; numbers stay the default.
+
+#### Comparison, diff and sorting
+
+- **`Comparer.Key(v) string`**, a comparer-aware canonical key, equal for two
+  values exactly when `Comparer.Equal` holds, for hashing and matching in
+  linear time.
+- **`diff.Option` and `diff.WithComparer(gobspect.Comparer)`.** `Diff` and
+  `DiffStreams` take `...Option`, and the comparer's `IgnoreInterfaceTypeName`
+  and `Fold` apply at every depth.
+- **`diff.DiffSeq(a, b, opts...)`**, a streaming diff of two
+  `iter.Seq2[gobspect.Value, error]` sequences that pulls one value from each
+  side at a time, and **`diff.WriteStream`** and **`diff.WriteStreamJSON`**,
+  which write its deltas as they arrive, byte-identical to `FormatStream` and
+  `StreamToJSON`/`StreamToJSONIndent`.
+- **`sortval.ParseOptions`** (`Desc`, `Comparer`, `DropMissing`).
+
+#### gq engine and CLI
+
+- **`gq.Pipeline.Results(stream)`** returns the pipeline's results (index →
+  query → sort → offset → limit) as an `iter.Seq2[gobspect.Value, error]`.
+- **`gq.ErrIndexOutOfRange`**, and **`gq.NumKind`** (`NumFloat`, `NumInt`,
+  `NumUint`) with `AggregateResult.Kind` and `AggregateResult.Uint`.
+- **`gq -sort` keys may be paths**: `Address.Zip` selects a nested field and
+  `.` the match itself, so scalar results such as `.Items.*.Price` sort.
+  Commas and colons inside filters or quotes belong to the key.
+- **`gq -csv-safe`** (csv and tsv only) turns on the formula guard.
+- **`gq -large-ints strings`** (json and jsonl only) writes integers beyond
+  ±(2^53−1) as decimal strings.
+
+#### Tabular output and decompression
+
+- **`tabular.Format`** with `tabular.CSV` and `tabular.TSV`, selected with
+  **`tabular.WithFormat`**.
+- **`tabular.WithFormulaGuard(bool)`**, an opt-in guard against CSV injection
+  that prefixes `'` to cells, headers included, starting with `=`, `+`, `-`,
+  `@`, tab or CR; plain decimal numbers are left alone.
+- **`decompress.WithMaxZipSize`**, **`decompress.DefaultMaxZipSize`** (1 GiB)
+  and **`decompress.ErrZipTooLarge`**: a zip archive that must be buffered is
+  capped. gq sets the cap to `-read-limit` plus 1 MiB when `-read-limit` is
+  set.
+
+#### Testing
+
+- **`FuzzDecodeDifferential`**, a structure-aware differential fuzz target: it
+  generates nested `any`, map, slice, struct and linked-list values, encodes
+  one to three per stream with `encoding/gob`, and requires gobspect, in
+  strict and skip mode, to decode every value with a matching shape.
+- **`FuzzDecode`** asserts that a decoding pass allocates at most 256 × the
+  input size plus 2 MiB, and is seeded with the hostile streams from
+  `hardening_test.go`. **`FuzzPresent`** renders decoded values and schemas
+  under every option bundle with a per-input time budget, and checks plain
+  output for raw control characters.
+- **`testdata/gen`**, a nested module that regenerates every fixture
+  deterministically (`go generate` in the root) and tests the built-in
+  decoders against the real `uuid`, `decimal`, `big` and `time` types in every
+  shape gob gives them, each in a fresh process.
+- `BenchmarkStreamValues` and `BenchmarkStreamStats` over a 100,000-record
+  stream.
 
 ### Changed
 
-- **Documentation snippet topic ids renamed** for cross-language consistency on
-  the codepuke site. A topic renders every language's variant in one tabbed
-  block, so the four ports (gobspect, gobts, pygob, gobdotnet) must agree on
-  each id. All four had independently picked their own; the ids were reconciled
-  on 2026-08-20 with ties broken toward gobts. Renamed in
-  `example_stdlib_test.go` (and the matching `:::examples` reference in
-  `docs/03-wire-format.md`):
-  - `encode-nested-struct` → `nested-struct`
-  - `encode-interface` → `interface-values`
-  - `encode-time` → `time-values`
+#### Decoding
 
-  gobspect's API-only topics (`query-*`, `to-json`, `diff-values`,
-  `redact-output`, `format-options`, `stream-values`, `stream-types`,
-  `schema-extract`, `register-decoder`, `gobencoder-type`) are unchanged — they
-  render as single-tab blocks and collide with nothing. `gobencoder-type` was
-  specifically reviewed against gobts's `custom-marshaler` and kept separate:
-  it shows a Go type implementing `GobEncoder`/`GobDecode`, not codec
-  registration.
+- **Decoding is about 2.6× faster and allocates about a third less.** Message
+  bodies are decoded from a `[]byte` cursor instead of through
+  `io.ByteReader`, strings and byte slices are copied out in one step, and a
+  struct's field slice is sized from its definition. On 100,000 realistic
+  records (18 MB), `Values` went from 56 to 147 MB/s and from 6.3M to 4.3M
+  allocations, and `Stats` from 48 to 98 MB/s. Decoded strings, `[]byte`
+  values and opaque `Raw` bytes never alias the message buffer.
+- **Every `Stream` accessor runs one message loop**; `Values`, `Messages`,
+  `Collect`, `Schema` and `Stats` are projections of it.
+- **`Stream.Schema` drains the stream without retaining values**, so memory no
+  longer grows with the number of values.
+- **Under `WithSkipCorruptValues`**, framing errors and failures in a
+  type-definition message reached through an interface continuation are fatal,
+  as top-level type-definition errors already were. `SkipCount` and
+  `Stats.Skipped` count each skipped value once, however many continuation
+  messages it spanned.
+- **`Stats` is cheaper**: opaques are counted as they decode, and field
+  presence reuses per-type state instead of a map per value.
 
-  No library code, exported API, or wire behaviour changed. Note that
-  `content/manifest.json` in codepuke pins gobspect at commit `129def3` with
-  the old ids, so it needs a re-sync.
+#### Opaque types
 
-  Still divergent, tracked but not fixed: fixture data on the shared multi-tab
-  topics. gobspect uses `Dog`/`Pet` for `interface-values` and
-  `2024-03-14T15:09:26Z` for `time-values`, where the sister ports use other
-  values; same-id variants are meant to show the same data. (Fixed by the
-  harmonization entry below.)
+- **Lookup order.** The caller's decoders run before the built-ins, and a
+  failing caller decoder leaves the blob to the built-ins. The order is: the
+  caller's decoders by interface name, then by wire name; the caller's unnamed
+  decoders; the built-in for the interface name, then for the wire name;
+  content sniffing. A qualified interface name for a type that is not a
+  built-in (`myapp.Addr`) no longer lets the bare wire name (`Addr`) route the
+  blob to a built-in.
+- **Every built-in validates strictly and renders what the real type
+  renders**: `time.Time` through `time.Format`, `decimal.Decimal` with
+  trailing fractional zeros removed (`123.40` is now `123.4`, as
+  `Decimal.String` gives), `big.Rat` as `RatString`, and `big.Float` as
+  `Text('f', -1)`.
+- **Rendering budget.** Numbers too large to render cheaply render in a
+  bounded or exact form: a `big.Int`, a `big.Rat` part or a decimal
+  coefficient beyond 2^15 bits as `0x<first 8 bytes>…(~N digits)`; a decimal
+  with an exponent beyond ±1024 as `<coefficient>e<exponent>`; a `big.Float`
+  with a binary exponent beyond ±1100 or a precision beyond 1024 bits (4096
+  when the blob carries the mantissa) as exact hex (`Text('x', -1)`), and
+  beyond 2^15 mantissa bits as `~` plus bounded hex.
+- **`Format` marks a guess.** A value decoded by content sniffing renders with
+  its decoder's name and a question mark, as in `(time.Time?)
+  2024-06-01T12:00:00Z`, so a guess never reads as an identification. Tabular
+  cells leave the marker out.
+- **`WithTimeFormat`** only sets the layout of the built-in `time.Time`
+  decoder; it no longer registers a decoder.
 
-- **Harmonize snippet fixture data with the cross-port contract** in
-  `example_stdlib_test.go`, closing the divergence noted above. Every language
-  variant of a topic now performs the same operation on the same data:
-  `Point{X: 3, Y: 4}` is the running struct, `encode-slice` uses
-  `[]int{1, 2, 3}`, `encode-map` uses `{"one": 1, "two": 2}`, `nested-struct`
-  uses `Line{From: {1,2}, To: {3,4}}` (replacing `Photo`/`Size`),
-  `interface-values` uses `Box{Value: Point{3,4}}` registered as `main.Point`
-  via `gob.RegisterName` (replacing `Pet`/`Animal`/`Dog`, now deleted),
-  `stream-multiple-values` sends `{3,4}` then `{5,6}` through one encoder, and
-  `time-values` uses `2009-11-10T23:00:00Z`. Add three new topics from the
-  contract: `end-of-stream` (the `io.EOF` idiom), `encode-scalars` (anchor
-  value 42), and `zero-fields-omitted` (full vs partial `Point`, comparing
-  encoded sizes). Reference all stdlib topics from `docs/03-wire-format.md`.
-  Skipped by design: `define-schema` (Go's static types make it a
-  non-operation), `semantic-type` (named Go types need nothing special),
-  `custom-marshaler` (covered by the deliberately separate `gobencoder-type`
-  topic), and `uuid-values` (would add a uuid dependency to `go.mod`).
+#### Formatting and JSON
 
-  No library code, exported API, or wire behaviour changed.
+- **`Format` and `FormatTo` render in one streaming pass**, in time and memory
+  linear in the output. A 4000-deep linked list went from 30 s and 220 GB
+  allocated to 0.3 s.
+- **Names and text from the stream are escaped when printed.** Struct type and
+  field names, collection type labels, interface and opaque type prefixes,
+  opaque decoded strings, schema names, `Stats.Format` names, `diff.Format`
+  type and field names, and tabular cells are printed bare when printable and
+  Go-quoted otherwise, so a crafted stream cannot put terminal escape
+  sequences or forged lines into the output. The AST and `TypeDecl.Name` keep
+  the raw text.
+- **`ToJSON` is a streaming encoder.** It no longer builds a `map[string]any`
+  per node or probe-marshals opaque decoded values; apart from the fixes below
+  and the new `keyTypeId` and `elemTypeId` keys, its output is byte-identical.
+  Its error result is always nil. `gq -format json` and `jsonl` stream through
+  `ToJSONTo`.
+- **A hand-built opaque `Decoded` that is not a string, bool or number** is
+  written by `ToJSON` as its `fmt.Sprint` text, as normalization would make
+  it.
+- **`Stats.Format`** reports `opaque values: N decoded (M guessed), K
+  undecoded`.
+- **`diff.Format`** writes a composite leaf on one line without collapsing
+  runs of spaces inside its strings.
+
+#### Comparison, diff and sorting
+
+- **`sortval.SortMatches`** resolves each row's keys once and looks through
+  every interface layer, not just one.
+- **`gq -diff`** streams both inputs through `diff.DiffSeq` instead of
+  collecting them, writing each delta as it is found.
+
+#### Query
+
+- **`query` treats a Go nil `Value` as `NilValue`** wherever it sits in a
+  hand-built tree, the root included, as `Format`, `ToJSON` and `Walk` do; it
+  used to be skipped as if missing.
+- **Comparison literals.** Only sign-and-digits literals get exact integer
+  handling. Other numbers `strconv.ParseFloat` accepts (hex floats, `Inf`) are
+  compared exactly against integer fields after rounding the literal once,
+  out-of-range literals (`1e400`, 400-digit integers) saturate instead of
+  failing to parse, and `NaN` never compares true.
+- **Projection columns are unwrapped** like every other result, so a column
+  holding an interface value yields the concrete value.
+- **`query.MustAll` panics name the deepest segment reached**, like `MustGet`:
+  `... matched nothing at segment "C"`.
+
+#### gq CLI
+
+- **gq writes all output through one buffered writer** with a single flush
+  point; printing the 1,500-order demo file went from 40,500 write syscalls to
+  10.
+- **`cmd/gq` is split** into `config.go` (flags and table-driven validation)
+  and `modes.go` (one function per mode). Enumerated flag values such as
+  `-schema-format` are validated before any input is read.
+- **`gq.Pipeline` is built from iterator stages**; `Run`, `RunRender` and
+  `RunTabular` are thin wrappers, and the duplicated sorted and unsorted loops
+  are gone.
+
+#### Decompression
+
+- **`decompress.Reader(r, opts...)` takes options.** A seekable source (an
+  `io.ReaderAt` and `io.Seeker`, such as a regular file) is read in place
+  instead of being buffered.
+
+#### Documentation
+
+- **Snippet topic ids renamed** for cross-language consistency on
+  codepuke.com, where one topic renders every port's variant (gobspect, gobts,
+  pygob, gobdotnet) in one tabbed block: `encode-nested-struct` →
+  `nested-struct`, `encode-interface` → `interface-values`, `encode-time` →
+  `time-values`, in `example_stdlib_test.go` and `docs/03-wire-format.md`.
+  gobspect's API-only topics are unchanged. codepuke.com must re-sync to pick
+  up the new ids.
+- **Snippet fixture data matches the cross-port contract**: `Point{X: 3, Y:
+  4}` is the running struct, `encode-slice` uses `[]int{1, 2, 3}`,
+  `encode-map` `{"one": 1, "two": 2}`, `nested-struct` a `Line` of two
+  `Point`s, `interface-values` a `Box` holding a `Point` registered as
+  `main.Point`, `stream-multiple-values` two points through one encoder, and
+  `time-values` `2009-11-10T23:00:00Z`. New topics: `end-of-stream`,
+  `encode-scalars` and `zero-fields-omitted`. Skipped by design:
+  `define-schema`, `semantic-type`, `custom-marshaler` (covered by
+  `gobencoder-type`) and `uuid-values` (it would add a uuid dependency).
+- **Every page describes the current API**: the README, `docs/`, the gq README
+  and `cmd/gq/docs/`, the package READMEs, the package doc comments,
+  `CLAUDE.md` and `CONTRIBUTING.md`. The gq query-language page now covers
+  glob classes, `*` crossing `/`, how `[a][b]|[c]` binds and gob's omitted
+  zero fields, and every shell example quotes its wildcard queries.
+
+### Fixed
+
+#### Decoding
+
+- **Nested interface values failed on valid stdlib streams.** A value such as
+  `map[string]any{"a": map[string]any{"b": []any{1}}}` errored, or in skip
+  mode came out as zero values with a nil error. Interface values are now
+  decoded in place on the shared message reader, with the value length treated
+  as advisory and the delimiter after each inline type definition skipped, as
+  the standard library does. This also removes a quadratic copy per interface
+  level.
+- **Error wrapping was quadratic in nesting depth.** The depth-limit error was
+  about 300 KB, with 10,002 `gob:` prefixes, and cost gigabytes to build; it
+  is now one short line, built in constant memory per level.
+- **Truncated data could surface as a bare `io.EOF`** and be mistaken for a
+  clean end of stream.
+- **Allocation followed the counts a stream announced.** Container
+  pre-allocation multiplied with nesting depth (650 MB from a 30 KB stream);
+  it is now capped at 64 elements per container and drawn from a per-value
+  budget of one element per message byte. A struct type definition announcing
+  up to 65,536 fields allocated them all before reading any, and a 5-byte
+  length prefix allocated a 64 MiB body before reading it; field lists are now
+  capped at the bytes remaining, and message bodies over 1 MiB are read in 1
+  MiB chunks that grow as bytes arrive.
+- **A rejected type definition could stay in the registry** used for value
+  decoding while missing from `Stream.Types`.
+- **After a fatal error, a further `Collect` or `Schema` resumed reading**
+  from wherever the failure left the reader, decoding garbage or skipping a
+  type definition.
+- **`Values`, `Messages` and `Stats` panicked when a `Stream` was reused.**
+- **`Stats` miscounted.** It counted only the first message of a value whose
+  interface fields pulled in continuation messages, lumped every top-level
+  scalar into one `type0 (struct)` entry, ignored the fields of structs inside
+  top-level interfaces, and ordered `ByType` nondeterministically for types
+  with equal counts and names.
+
+#### Opaque types
+
+- **Unnamed blobs starting `0x02` or `0x03` were rendered as big integers**,
+  whatever they were: a `*time.Time` with a sub-minute zone offset (any
+  pre-1900 Local Mean Time) became a 28-digit integer, about 1 in 125
+  `*uuid.UUID`s became an integer or a rational, and an empty blob became `0`.
+- **A `big.Float` blob could burn seconds to minutes of CPU** (a 49-byte
+  stream took more than 8 s), and a 16 MiB `big.Int` over a minute; both now
+  decode in milliseconds.
+- **`time.Time` rendering matches `time.Time.Format`**: negative years
+  (`-0001`, was `-001`), offsets between −60 s and 0 (`+00:00`, was `-00:00`),
+  and instants near the int64 limits.
+- **Decimals with an exponent beyond ±10000** (`1e10001`) were rejected; they
+  now render.
+- **Non-canonical blobs are rejected.** Non-canonical `big.Rat` blobs rendered
+  as `-0` or `5/0`; they are now rejected, as are non-canonical `big.Int`s, a
+  `big.Float` with an invalid rounding mode (which made `GobDecode` panic
+  later) and inconsistent `time.Time` zone fields.
+- **A `big.Int` of 16 MiB or more whose magnitude started `01 00 00 00`** was
+  decoded as a `big.Rat`.
+- **Decoder errors were discarded**; they are now reported in
+  `OpaqueValue.DecodeErr`.
+- **`WithRedactTypes` missed opaque values gob left unnamed**, such as a
+  `*time.Time` field; it now also matches `DecodedBy`.
+
+#### Formatting and JSON
+
+- **`Format` was exponential** on maps whose keys render on several lines,
+  since each key was re-rendered per nesting level, and on redacted subtrees,
+  which `WithRedactKeys` and `WithRedactTypes` rendered in full to measure.
+  Colored output of nested maps was quadratic.
+- **`FormatSchema` was exponential** on anonymous types that refer to
+  themselves or share sub-types (a 41-byte stream hung it), and dropped
+  unnamed struct types (map keys and elements, array elements, the elements of
+  slices of pointers), leaving fields typed by bare IDs.
+- **Names from the stream could carry terminal escape sequences and forged
+  lines** into `Format`, `FormatSchema`, `Stats.Format`, `diff.Format` and
+  tabular output.
+- **`Format` rendered NaN and infinities** as `NaN.0`, `+Inf.0` and `-Inf.0`.
+- **`Format` ordered map entries whose keys render alike** (NaN keys, keys
+  equal up to the `WithMaxBytes` cut, opaque keys with equal decoded text) by
+  wire order, so equal maps could render differently.
+- **A Go nil `Value`** (alone or inside an `InterfaceValue`) rendered as
+  `?(unknown <nil>)`; it now renders as `nil`. `ToJSON` failed on one; it now
+  writes a `nil` node.
+- **`ToJSON` failed on values nested deeper than about 3400 levels**; it now
+  handles anything the decoder accepts, up to its 10,000-level limit.
+- **`ToJSON` replaced invalid UTF-8 in names with U+FFFD.** Type names, field
+  names, key and element labels, `decodedBy`, `decodeErr` and `encoding` that
+  are not valid UTF-8 are now base64 with a `<key>Encoding: "base64"` marker,
+  and an invalid-UTF-8 string `decoded` gets `decodedEncoding: "base64"`, so a
+  decoded string that merely looks like base64 is never ambiguous.
+- **A NaN or infinite opaque `decoded` ignored `WithNonFiniteAsNull`.**
+
+#### Comparison, diff and sorting
+
+- **Ordering was wrong and not transitive**: opaques compared by decoded text
+  (`big.Int` 9 > 10, a time 5 s > 5.5 s), composites by `Format` text, numbers
+  of different kinds through `float64`, and `Equal` and `Compare` disagreed on
+  −0, on empty slices with different element types and on interface wrapping.
+- **`gq -sort` on an `any` field** ordered 1, 100.0, 50, 2.5 as 2.5, 100, 1,
+  50, grouping by interface type name before value.
+- **`Comparer{Fold: true}` did not fold strings nested in composites.**
+- **Map `Equal` was O(n²)**, and diff called it at every level; both are
+  linear now, through a hash join on `Comparer.Key`.
+- **`diff.Diff` ignored a change in an interface's concrete type**, so
+  `Holder{Miles(5)}` → `Holder{Kilos(5)}` was no difference and `gq -diff`
+  exited 0.
+- **`diff` and `sortval` peeled only one interface layer.**
+- **`diff` matched map keys by their rendered text**, which truncates bytes
+  and conflates opaques; map deltas came out in Go map order, and repeated or
+  NaN keys could be dropped.
+- **`diff.ToJSON` and `StreamToJSON` rounded integers past 2^53** through
+  `float64`; numbers are now exact (`18446744073709551615`).
+
+#### Query
+
+- **`query` unwraps nested interface values at every step**, not just one
+  layer: navigation, filters, `..Name` descents, `[F=x]` string matches, map
+  keys, and every `/` step of a projection column (`MustGet(item,
+  "SKU,Meta/Owner")` with `Meta any`). A nil interface behaves as `NilValue`.
+- **Integer segments keep their text**, so `"02134"`, `"-1"` and `"-0"` reach
+  the string map keys spelled that way, and `Path.String()` reproduces them.
+- **Quoted filter patterns may contain `!]` and `!!]`**; `[Note="x!]y"]` was
+  mis-split.
+- **Hex-float and `NaN` literals** are no longer treated as overflowed
+  integers.
+- **Chained descents (`..A..B`)** yield each node once instead of once per
+  enclosing match, in linear time instead of C(depth, k).
+- **Duplicate projection columns report both components**: `duplicate
+  projection column "Zip": "Billing/Zip" and "Shipping/Zip" both end in it`.
+- **`query/README.md` examples** `Orders[Discount!].Items` and
+  `Orders[Status=?*].Customer` returned nothing, and the README claimed `Get`
+  returns the shallowest match (it returns the first in pre-order). Every
+  README example is now covered by a test.
+
+#### gq CLI and engine
+
+- **`-diff` printed `+` and `-` inverted** relative to its documented
+  direction.
+- **Write errors on stdout** now exit 1 for `-count`, `-sum`, `-min`, `-max`,
+  `-avg` and csv/tsv output, and are reported once (a failed csv run printed
+  the error twice). A decode error is no longer lost when the final table
+  flush also fails.
+- **A broken pipe exits 0**, as documented, instead of 141 (SIGPIPE). With
+  `-diff` output over 64 KiB, it exits 1 when the streams differ, not 0.
+- **`-schema` and `-types` no longer retain every decoded value**; an 800 KB
+  `.gz` reached 911 MB RSS.
+- **`-diff` held both streams in memory** and printed nothing if either failed
+  to decode at the end.
+- **`-types` prints `[]`** instead of `null` for a stream with no type
+  definitions.
+- **`-diff -format jsonl` prints one compact line.**
+- **`-null-on-miss` with csv or tsv** prints nothing instead of a `null` row.
+- **Aggregation min and max degraded to `float64`** once the int64 sum
+  overflowed (six IDs from 1600000000000000001 to …006 reported max = min =
+  1600000000000000000); integer sums, minima and maxima are exact across the
+  whole int64 and uint64 range.
+- **The `gq.Pipeline` doc** no longer claims the zero value matches every
+  value: `Index` 0 selects the first value only.
+- **Docs**: the root README's gq examples (`gq --schema data.gob`, `gq
+  .Orders.*.ID orders.gob`) did not work; `-sort-fold` was documented as
+  Unicode case folding but lowercased; `-bytes literal` was documented as raw
+  bytes; `-skip-errors` claimed only type-definition errors stay fatal, when
+  framing and truncation errors do too.
+
+#### Tabular output and decompression
+
+- **`tabular` peels interface wrappers through every layer**
+  (`gobspect.Unwrap`), not just one.
+- **The partition separator's write error** is no longer dropped.
+- **A zip archive on a pipe could exhaust memory** before `-read-limit`
+  applied; buffering is now capped.
+- **The docs claimed `Values` never reads past an early `break`.** Decoding
+  stops at once, but a reader that is not an `io.ByteReader` is wrapped in a
+  `bufio.Reader`, which reads ahead; the docs now say so, and how to avoid it.
+
+### Removed
+
+- **`Inspector.RegisterDecoder` and `Inspector.RegisterUnnamedDecoder`**: use
+  the `WithDecoder` and `WithUnnamedDecoder` options.
+- **`ValueKind(v)`**: use `v.Kind()`.
+- **`CompareValuesFold`**: use `Comparer{Fold: true}.Compare`.
+- **`query.ProjectionTypeName`**: use `gobspect.ProjectionTypeName`.
+- **The `uuid.UUID`, `decimal.Decimal`, `shopspring/decimal.Decimal` and
+  `netip.*` decoder alias keys**, which no stream ever carried.
+- **`testdata/generate.go`**, replaced by the `testdata/gen` module.
+- **The eager duplicate evaluator in `query`**; `Get`, `All`, `Keys`,
+  `MustGet` and `MustAll` all run on the single lazy walker. No exported API
+  changed.
 
 ## v0.3.1
 
@@ -409,10 +1099,10 @@ input" contract against several crafted-stream attacks:
 
 - **`time.Time` sub-minute negative-offset round-trip** now recovers the
   original zone offset. The stdlib's `time.UnmarshalBinary` reads byte 15 of
-  the version-2 payload as `uint8`, losing the sign for values like `0xFE`
-  (see BUG_REPORT.md). Our clean-room decoder reads it as `int8` and
-  returns the correct offset — the decoder deliberately diverges from the
-  stdlib bug.
+  the version-2 payload as `uint8`, losing the sign for values like `0xFE`.
+  Our clean-room decoder reads it as `int8` and returns the correct offset —
+  the decoder deliberately diverges from the stdlib bug, which was fixed
+  upstream in Go 1.27.
 
 ### Test / infrastructure
 
