@@ -5,9 +5,11 @@ package gobspect_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/gob"
 	"fmt"
 	"log"
+	"time"
 
 	gobspect "github.com/codepuke/gobspect"
 )
@@ -119,6 +121,7 @@ func Example_schemaExtract() {
 
 // Example_formatOptions demonstrates adjusting Format output with options.
 func Example_formatOptions() {
+	// snippet:start format-options
 	type Blob struct {
 		Name string
 		Data []byte
@@ -133,7 +136,6 @@ func Example_formatOptions() {
 	}
 	v := values[0]
 
-	// snippet:start format-options
 	// Default rendering.
 	fmt.Println(gobspect.Format(v))
 
@@ -291,5 +293,63 @@ func Example_registerDecoder() {
 	// Output:
 	// Envelope{
 	//   Token: (myapp.sessionToken) session:tok-12345
+	// }
+}
+
+// authToken is a GobEncoder type that Example_decoderFunc decodes: "sess",
+// a creation time in Unix seconds, big-endian, and a 12-byte ID.
+type authToken struct{ raw []byte }
+
+func (t authToken) GobEncode() ([]byte, error) { return t.raw, nil }
+func (t *authToken) GobDecode(b []byte) error {
+	t.raw = append([]byte(nil), b...)
+	return nil
+}
+
+// Example_decoderFunc demonstrates a decoder that validates its input and
+// is registered both by name and for unnamed blobs.
+func Example_decoderFunc() {
+	gob.RegisterName("myapp/auth.Session", authToken{})
+	raw := append([]byte("sess"), binary.BigEndian.AppendUint64(nil, 1717243200)...)
+	raw = append(raw, "0123456789ab"...)
+
+	// A pointer field arrives unnamed; an interface value carries the name
+	// it was registered under.
+	type Login struct {
+		Token *authToken
+		Extra any
+	}
+	var buf bytes.Buffer
+	gob.NewEncoder(&buf).Encode(Login{Token: &authToken{raw}, Extra: authToken{raw}})
+
+	// snippet:start decoder-func
+	// decodeSession accepts only the 24-byte blobs a session encodes to, so
+	// anything else falls through to the next decoder.
+	decodeSession := func(info gobspect.OpaqueInfo, raw []byte) (any, error) {
+		if len(raw) != 24 || !bytes.HasPrefix(raw, []byte("sess")) {
+			return nil, fmt.Errorf("not a session: %d bytes", len(raw))
+		}
+		created := time.Unix(int64(binary.BigEndian.Uint64(raw[4:12])), 0).UTC()
+		return fmt.Sprintf("session %x created %s", raw[12:], created.Format(time.RFC3339)), nil
+	}
+
+	ins := gobspect.New(
+		// By name: the gob.Register name of an interface value, or a bare wire name.
+		gobspect.WithDecoder("myapp/auth.Session", decodeSession),
+		// For blobs gob sends unnamed, such as pointers.
+		gobspect.WithUnnamedDecoder(decodeSession),
+	)
+	// snippet:end
+
+	values, err := ins.Stream(&buf).Collect()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(gobspect.Format(values[0]))
+
+	// Output:
+	// Login{
+	//   Token: session 303132333435363738396162 created 2024-06-01T12:00:00Z
+	//   Extra: (myapp/auth.Session) session 303132333435363738396162 created 2024-06-01T12:00:00Z
 	// }
 }
