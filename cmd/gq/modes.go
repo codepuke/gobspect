@@ -44,10 +44,15 @@ func execute(c *config, stdin io.Reader, out *bufio.Writer, color bool) error {
 }
 
 // open opens path, or stdin when path is empty, behind transparent
-// decompression. The returned func releases both.
+// decompression. The returned func releases both. A stdin that is a
+// terminal is a usage error: nobody types a gob stream, so gq would only
+// sit waiting.
 func (c *config) open(path string, stdin io.Reader) (io.Reader, func(), error) {
 	opts := zipOptions(c.readLimit)
 	if path == "" {
+		if isCharDevice(stdin) {
+			return nil, nil, usageErrorf("no input: pass -f FILE or pipe a gob stream")
+		}
 		r, err := decompress.Reader(stdin, opts...)
 		if err != nil {
 			return nil, nil, err
@@ -64,6 +69,17 @@ func (c *config) open(path string, stdin io.Reader) (io.Reader, func(), error) {
 		return nil, nil, err
 	}
 	return r, func() { r.Close(); f.Close() }, nil
+}
+
+// isCharDevice reports whether r is a file that is a character device, such
+// as a terminal. /dev/null is one too, and is no more a gob stream.
+func isCharDevice(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 // zipSlack is the headroom -read-limit grants a buffered zip archive over

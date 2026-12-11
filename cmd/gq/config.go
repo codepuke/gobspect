@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 
@@ -134,32 +135,35 @@ func newFlagSet(c *config) *flag.FlagSet {
 	return fs
 }
 
-// parseConfig parses and validates args. Usage problems come back as an
-// *exitError with code 2, already reported where flag parsing reports them;
-// -h/-help prints usage to stdout and comes back as a silent exit 0.
+// usageLine is the one-line synopsis printed by -h and after a malformed
+// command line.
+const usageLine = "usage: gq [flags] [query]"
+
+// parseConfig parses and validates args. Flags may come before or after the
+// query, as in jq; "--" ends them. Usage problems come back as an
+// *exitError with code 2; a malformed command line is reported here, with
+// the usage line and a pointer to -h. -h/-help prints the full usage to
+// stdout and comes back as a silent exit 0.
 func parseConfig(args []string, stdout, stderr io.Writer) (*config, error) {
 	c := &config{}
 	fs := newFlagSet(c)
-	fs.SetOutput(stderr)
-	// Usage is printed here rather than by the flag package, so that -h goes
-	// to stdout with exit 0 while parse errors go to stderr with exit 2.
+	// Errors and usage are printed here rather than by the flag package, so
+	// that -h goes to stdout with exit 0, while a parse error goes to stderr
+	// with the gq prefix, the usage line and exit 2.
+	fs.SetOutput(io.Discard)
 	fs.Usage = func() {}
-	usage := func(w io.Writer) {
-		fmt.Fprintln(w, "usage: gq [flags] [query]")
-		fmt.Fprintln(w, "")
-		fmt.Fprintln(w, "flags:")
-		fs.SetOutput(w)
-		fs.PrintDefaults()
-		fs.SetOutput(stderr)
+	usageError := func(err error) error {
+		fmt.Fprintf(stderr, "gq: %v\n%s\nrun 'gq -h' for help\n", err, usageLine)
+		return &exitError{code: exitUsage}
 	}
 
-	if err := fs.Parse(args); err != nil {
+	flagArgs, positional := splitArgs(fs, args)
+	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			usage(stdout)
+			printHelp(stdout, fs)
 			return nil, &exitError{code: exitOK}
 		}
-		usage(stderr)
-		return nil, &exitError{code: exitUsage}
+		return nil, usageError(err)
 	}
 
 	// Record which flags were set explicitly: conflict validation must not
@@ -171,14 +175,15 @@ func parseConfig(args []string, stdout, stderr io.Writer) (*config, error) {
 		delete(c.set, "f")
 	}
 
-	switch rest := fs.Args(); len(rest) {
+	switch len(positional) {
 	case 0:
 	case 1:
-		c.query = rest[0]
+		c.query = positional[0]
 	default:
-		fmt.Fprintln(stderr, "gq: too many arguments")
-		usage(stderr)
-		return nil, &exitError{code: exitUsage}
+		if slices.ContainsFunc(positional, isFile) {
+			return nil, usageErrorf("pass the input with -f: gq -f FILE 'QUERY'")
+		}
+		return nil, usageError(errors.New("too many arguments"))
 	}
 	c.query = query.NormalizeQuery(c.query)
 
@@ -195,6 +200,63 @@ func parseConfig(args []string, stdout, stderr io.Writer) (*config, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// printHelp writes the full usage, flag by flag, to w.
+func printHelp(w io.Writer, fs *flag.FlagSet) {
+	fmt.Fprintln(w, usageLine)
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Reads a gob stream from -f FILE or stdin. Flags may come before or after")
+	fmt.Fprintln(w, "the query; \"--\" ends them.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "flags:")
+	fs.SetOutput(w)
+	defer fs.SetOutput(io.Discard)
+	fs.PrintDefaults()
+}
+
+// splitArgs separates args into flags, with their values, and positional
+// arguments, so that flags may follow the query. It reads args as the flag
+// package does: an argument of one or two dashes and a name is a flag, a
+// flag that takes a value and has no "=" takes the next argument whatever
+// it looks like, and "--" ends the flags. Unknown flags are kept for
+// [flag.FlagSet.Parse] to reject.
+func splitArgs(fs *flag.FlagSet, args []string) (flags, positional []string) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return flags, append(positional, args[i+1:]...)
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			positional = append(positional, arg)
+			continue
+		}
+		flags = append(flags, arg)
+		name := strings.TrimPrefix(arg[1:], "-")
+		if strings.Contains(name, "=") {
+			continue
+		}
+		if f := fs.Lookup(name); f != nil && !isBoolFlag(f) && i+1 < len(args) {
+			i++
+			flags = append(flags, args[i])
+		}
+	}
+	return flags, positional
+}
+
+// isBoolFlag reports whether f is a boolean flag, which takes no value
+// argument.
+func isBoolFlag(f *flag.Flag) bool {
+	b, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && b.IsBoolFlag()
+}
+
+// isFile reports whether path names an existing file other than a
+// directory. Only a command line that is already wrong is checked, to say
+// how to fix it: a lone positional argument is always the query.
+func isFile(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir()
 }
 
 // checkValues validates each flag's value on its own.

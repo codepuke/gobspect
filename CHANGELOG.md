@@ -4,6 +4,33 @@ All notable changes to gobspect are tracked here. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.4.1
+
+Documentation and gq usability. The library is unchanged. Every gq change
+is additive: each command line that behaves differently was a usage error
+before.
+
+### Changed
+
+- **gq accepts flags after the query, as jq does.** `gq -f data.gob .ID
+  -format json` used to fail with "too many arguments"; flags may now come
+  before or after the query. `--` ends the flags, so every argument after
+  it is positional: `gq -f data.gob -- -Name` queries a field named
+  `-Name`.
+- **A file given as a second argument gets a hint.** `gq .ID data.gob`, or
+  `gq data.gob .ID`, prints `gq: pass the input with -f: gq -f FILE
+  'QUERY'` (exit 2) when the extra argument names an existing file. A lone
+  argument is still always the query.
+- **Usage errors are three lines, not the whole flag list.** An unknown
+  flag, a missing flag value or too many arguments prints the error with
+  the `gq:` prefix, the usage line and `run 'gq -h' for help` on stderr,
+  exit 2. `gq -h` prints the full flag list on stdout, as before, and now
+  says that flags may follow the query.
+- **No input is an error instead of a hang.** Without `-f`, a stdin that is
+  a terminal (any character device, `/dev/null` included) prints
+  `gq: no input: pass -f FILE or pipe a gob stream` and exits 2, instead
+  of waiting for a stream nobody will type.
+
 ## v0.4.0
 
 A correctness and hardening release, prompted by a bug hunt over the whole

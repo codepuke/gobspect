@@ -541,17 +541,22 @@ func TestRun_HelpExitsZero(t *testing.T) {
 
 	assert.Equal(t, 0, exitCode)
 	assert.Contains(t, stdout.String(), "usage: gq [flags] [query]")
+	assert.Contains(t, stdout.String(), "Flags may come before or after")
+	assert.Contains(t, stdout.String(), "-read-limit")
 	assert.Empty(t, stderr.String())
 }
 
-// TestRun_BadFlagExitsTwo verifies that an unknown flag prints usage to
-// stderr and exits 2.
+// TestRun_BadFlagExitsTwo verifies that an unknown flag prints the error,
+// the usage line and a pointer to -h on stderr, not the whole flag list,
+// and exits 2.
 func TestRun_BadFlagExitsTwo(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	exitCode := run([]string{"-definitely-not-a-flag"}, strings.NewReader(""), &stdout, &stderr)
 
 	assert.Equal(t, 2, exitCode)
-	assert.Contains(t, stderr.String(), "usage: gq [flags] [query]")
+	assert.Equal(t, "gq: flag provided but not defined: -definitely-not-a-flag\n"+
+		"usage: gq [flags] [query]\n"+
+		"run 'gq -h' for help\n", stderr.String())
 	assert.Empty(t, stdout.String())
 }
 

@@ -9,7 +9,11 @@
 // -file or stdin.
 // Two or more positional arguments is an error.
 //
-// Use -f / -file to specify an input file. Without it, stdin is used.
+// Flags may come before or after the query, as in jq; "--" ends them, so
+// every argument after it is positional.
+//
+// Use -f / -file to specify an input file. Without it, stdin is used, unless
+// stdin is a terminal, which is a usage error.
 //
 // Query expressions use the gobspect/query path syntax (dot-separated field
 // names, integer indices, wildcards, filters). An empty or "." expression is
@@ -24,6 +28,7 @@
 //	cat data.gob | gq '.Items.*'
 //	gq -schema -f data.gob
 //	gq -format json -f data.gob .Name
+//	gq -f data.gob .Name -format json   # flags may follow the query
 package main
 
 import (
