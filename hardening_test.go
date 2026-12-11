@@ -120,6 +120,59 @@ func TestHostile_DepthLimitErrorIsSmall(t *testing.T) {
 	assert.Less(t, alloc, uint64(8<<20), "decoding allocated %d bytes", alloc)
 }
 
+// selfMapStream is selfSliceStream for a map type whose key type is itself:
+// map[self]int, each level announcing count entries but holding one key.
+func selfMapStream(depth int, count uint64) []byte {
+	common := structBody(fieldEntry(1, gobStr("m")), fieldEntry(2, gobInt(65)))
+	mapT := structBody(fieldEntry(1, common), fieldEntry(2, gobInt(65)), fieldEntry(3, gobInt(2)))
+	typeDef := append(gobInt(-65), structBody(fieldEntry(4, mapT))...)
+
+	value := append(gobInt(65), gobUint(0)...)
+	for range depth {
+		value = append(value, gobUint(count)...)
+	}
+	value = append(value, gobUint(0)...)
+	return append(frame(typeDef), frame(value)...)
+}
+
+// TestHostile_AllocationBounded feeds streams whose wire-supplied counts and
+// lengths promise far more than the input holds, and checks that decoding
+// allocates in proportion to the input rather than to the promises.
+func TestHostile_AllocationBounded(t *testing.T) {
+	// A struct type announcing 65536 fields, with no field entries.
+	common := structBody(fieldEntry(1, gobStr("S")), fieldEntry(2, gobInt(65)))
+	structT := append(gobUint(1), common...)
+	structT = append(structT, gobUint(1)...)
+	structT = append(structT, gobUint(1<<16)...)
+	manyFields := frame(append(gobInt(-65), append(gobUint(3), structT...)...))
+
+	depth := maxDecodeDepth - 10
+	tests := []struct {
+		name   string
+		stream []byte
+		limit  uint64
+	}{
+		// Each level used to pre-allocate min(count, 4096) elements, and
+		// the levels multiplied: ~650 MB for a 30 KB input.
+		{"nested slices announcing 4096", selfSliceStream(depth, 4096), 8 << 20},
+		{"nested slices announcing 64", selfSliceStream(depth, 64), 8 << 20},
+		{"nested maps announcing 64", selfMapStream(depth, 64), 8 << 20},
+		// The field list was allocated at the announced size up front.
+		{"struct type announcing 65536 fields", manyFields, 256 << 10},
+		// A 5-byte length prefix announcing a 64 MiB body, then nothing:
+		// the body buffer used to be allocated in full before reading.
+		{"message length 64 MiB", gobUint(1 << 26), 2 << 20},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var err error
+			alloc := allocDuring(func() { err = decodeStreamErr(t, tt.stream) })
+			require.Error(t, err)
+			assert.Less(t, alloc, tt.limit, "decoding %d input bytes allocated %d bytes", len(tt.stream), alloc)
+		})
+	}
+}
+
 // TestHostile_HugeSliceCount ensures a slice announcing 2^30 elements does not
 // eagerly allocate a 16 GiB backing array; the count is bounded by the bytes
 // actually available in the message.

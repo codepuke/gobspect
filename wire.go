@@ -367,13 +367,16 @@ func decodeWireStructType(r io.ByteReader) (*wireStructType, error) {
 				sr.err = fmt.Errorf("struct field count %d exceeds limit", count)
 				break
 			}
-			t.Fields = make([]wireFieldType, count)
-			for i := range t.Fields {
-				t.Fields[i], err = decodeWireFieldType(r)
+			// Every field entry takes at least one byte, so a count beyond
+			// the bytes left is a lie; don't allocate for it.
+			t.Fields = make([]wireFieldType, 0, min(count, uint64(max(srcRemaining(r), 0))))
+			for range count {
+				f, err := decodeWireFieldType(r)
 				if err != nil {
 					sr.err = err
 					break
 				}
+				t.Fields = append(t.Fields, f)
 			}
 		default:
 			sr.skipUnknownField()

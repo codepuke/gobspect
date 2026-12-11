@@ -221,7 +221,7 @@ gobspect enforces hard bounds while decoding, matching or tightening the standar
 | Interface concrete type name | 1,024 bytes |
 | Value nesting depth | 10,000 levels |
 
-Wire-supplied lengths are also validated against the bytes actually remaining in the message before any allocation, so a fabricated length cannot force a large up-front allocation. Independently of these per-item bounds, `WithReadLimit` caps the total bytes read from a stream.
+Wire-supplied lengths are also validated against the bytes actually remaining in the message before any allocation, so a fabricated length cannot force a large up-front allocation. Counts that can't be checked that way are not trusted for allocation either. A slice, array, or map pre-allocates at most 64 elements, drawn from a budget of one element per byte of the value's message that all nesting levels share, and then grows as elements actually arrive. A message body is read in 1 MiB chunks, so a length prefix promising 64 MiB costs at most 1 MiB until the bytes turn up. Independently of these per-item bounds, `WithReadLimit` caps the total bytes read from a stream.
 
 ## How This Maps to gobspect
 

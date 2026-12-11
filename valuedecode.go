@@ -74,11 +74,32 @@ type valueDecoder struct {
 	sd       *streamDecoder
 	registry map[int]wireTypeDef
 	depth    int
+	// allocBudget is how many more container elements the value being
+	// decoded may pre-allocate; see capFor.
+	allocBudget int
+}
+
+// maxPrealloc caps how many elements one container pre-allocates from its
+// wire-supplied count. Past it, append grows the container as elements
+// actually arrive.
+const maxPrealloc = 64
+
+// capFor returns the capacity to pre-allocate for a container announcing
+// count elements. The count comes off the wire, so it is capped at
+// maxPrealloc and also drawn from a budget shared by the whole value: every
+// element occupies at least one byte of the message, so a value never needs
+// more pre-allocated elements than its message has bytes, and nesting cannot
+// multiply a lying count's allocation.
+func (vd *valueDecoder) capFor(count uint64) int {
+	c := int(min(count, maxPrealloc, uint64(max(vd.allocBudget, 0))))
+	vd.allocBudget -= c
+	return c
 }
 
 // decodeValueMessage decodes the top-level value of a value message whose
 // type ID has already been read from mr, and rejects bytes left after it.
 func (vd *valueDecoder) decodeValueMessage(typeID int64, mr *messageReader) (Value, error) {
+	vd.allocBudget = mr.Len()
 	v, err := vd.decodeTopLevelValue(int(typeID), mr)
 	if err == nil && mr.Len() > 0 {
 		err = fmt.Errorf("%d trailing bytes after value", mr.Len())
@@ -286,9 +307,7 @@ func (vd *valueDecoder) decodeSliceValue(typeID int, def *wireSliceType, r *mess
 		TypeName:  def.Common.Name,
 		GobTypeID: typeID,
 		ElemType:  vd.typeLabel(def.Elem),
-		// The count comes off the wire; grow with append so a hostile count
-		// cannot force a giant allocation before any element bytes exist.
-		Elems: make([]Value, 0, min(count, 4096)),
+		Elems:     make([]Value, 0, vd.capFor(count)),
 	}
 	for i := range count {
 		el, err := vd.decodeFieldValue(def.Elem, r)
@@ -314,8 +333,7 @@ func (vd *valueDecoder) decodeMapValue(typeID int, def *wireMapType, r *messageR
 		GobTypeID: typeID,
 		KeyType:   vd.typeLabel(def.Key),
 		ElemType:  vd.typeLabel(def.Elem),
-		// Wire-supplied count: grow with append, as in decodeSliceValue.
-		Entries: make([]MapEntry, 0, min(count, 4096)),
+		Entries:   make([]MapEntry, 0, vd.capFor(count)),
 	}
 	for i := range count {
 		key, err := vd.decodeFieldValue(def.Key, r)
@@ -346,9 +364,7 @@ func (vd *valueDecoder) decodeArrayValue(typeID int, def *wireArrayType, r *mess
 		GobTypeID: typeID,
 		ElemType:  vd.typeLabel(def.Elem),
 		Len:       def.Len,
-		// The count comes off the wire; grow with append so a hostile count
-		// cannot force a giant allocation before any element bytes exist.
-		Elems: make([]Value, 0, min(count, 4096)),
+		Elems:     make([]Value, 0, vd.capFor(count)),
 	}
 	for i := range count {
 		el, err := vd.decodeFieldValue(def.Elem, r)

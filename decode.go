@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 )
 
 // countingReader wraps a byteReadReader and tracks the total number of bytes
@@ -167,6 +168,11 @@ const firstUserTypeID = 64
 // maxMessageLen is the largest message body the decoder accepts.
 const maxMessageLen = 1 << 26
 
+// msgChunk bounds the up-front allocation for a message body. The length
+// prefix comes off the wire, so a longer body is read a chunk at a time and
+// its buffer grows only as bytes actually arrive.
+const msgChunk = 1 << 20
+
 // typeDefID converts the negated raw wire ID of a type definition to an int
 // type ID, guarding against the negation overflowing on math.MinInt64.
 func typeDefID(rawID int64) (int, error) {
@@ -196,8 +202,8 @@ func (sd *streamDecoder) readMessage(mr *messageReader) error {
 	if err != nil {
 		return sd.framingError(fmt.Errorf("reading message length: %w", err))
 	}
-	body := make([]byte, n)
-	if _, err := io.ReadFull(sd.r, body); err != nil {
+	body, err := readBody(sd.r, int(n))
+	if err != nil {
 		if err == io.EOF { // nothing of the body arrived
 			err = io.ErrUnexpectedEOF
 		}
@@ -213,6 +219,31 @@ func (sd *streamDecoder) readMessage(mr *messageReader) error {
 func (sd *streamDecoder) framingError(err error) *DecodeError {
 	sd.fatal = true
 	return &DecodeError{Message: sd.msgIdx, Offset: sd.r.bytesRead(), Err: err}
+}
+
+// readBody reads an n-byte message body. Bodies up to msgChunk are read into
+// one exact allocation; longer ones grow chunk by chunk, so a fabricated
+// length on a short stream costs at most msgChunk bytes. Like the stdlib's
+// saferio.ReadData.
+func readBody(r io.Reader, n int) ([]byte, error) {
+	if n <= msgChunk {
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+	buf := make([]byte, 0, msgChunk)
+	for len(buf) < n {
+		next := min(n-len(buf), msgChunk)
+		buf = slices.Grow(buf, next)
+		m, err := io.ReadFull(r, buf[len(buf):len(buf)+next])
+		buf = buf[:len(buf)+m]
+		if err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
 }
 
 // nextMessage reads the next stream message and its signed type ID: negative
