@@ -50,6 +50,7 @@ type config struct {
 	csvSafe      bool
 	hetero       string
 	nonfinite    string
+	largeInts    string
 	bytes        string
 	maxBytes     int
 	timeFormat   string
@@ -127,6 +128,7 @@ func newFlagSet(c *config) *flag.FlagSet {
 	fs.StringVar(&c.max, "max", "", "path to a numeric field to take the maximum over and exit")
 	fs.StringVar(&c.avg, "avg", "", "path to a numeric field to average over the matches and exit")
 	fs.StringVar(&c.nonfinite, "nonfinite", "strings", "JSON rendering of NaN/±Inf floats: strings or null")
+	fs.StringVar(&c.largeInts, "large-ints", "numbers", "JSON rendering of integers beyond ±(2^53-1), which JavaScript rounds: numbers or strings")
 	fs.Int64Var(&c.readLimit, "read-limit", 0, "max decompressed bytes to read from the input (0 = no limit)")
 
 	return fs
@@ -212,6 +214,9 @@ func (c *config) checkValues() error {
 	}
 	if c.nonfinite != "strings" && c.nonfinite != "null" {
 		return usageErrorf("unknown -nonfinite value %q; use strings or null", c.nonfinite)
+	}
+	if c.largeInts != "numbers" && c.largeInts != "strings" {
+		return usageErrorf("unknown -large-ints value %q; use numbers or strings", c.largeInts)
 	}
 	switch {
 	case c.limit < 0:
@@ -310,6 +315,7 @@ var flagScopes = map[string]map[mode][]string{
 	"r":                 {modeValues: {"pretty"}},
 	"compact":           {modeValues: {"json"}},
 	"nonfinite":         {modeValues: {"json", "jsonl"}},
+	"large-ints":        {modeValues: {"json", "jsonl"}},
 	"no-headers":        {modeValues: tabularFormats},
 	"csv-safe":          {modeValues: tabularFormats},
 	"hetero":            {modeValues: tabularFormats},
@@ -450,5 +456,6 @@ var allFlagNames = []string{
 	"bytes", "max-bytes", "color", "no-color", "r", "compact", "null-on-miss",
 	"time-format", "no-headers", "hetero", "limit", "offset", "sort",
 	"sort-desc", "sort-fold", "sort-drop-missing", "skip-errors", "diff",
-	"count", "sum", "min", "max", "avg", "nonfinite", "read-limit", "csv-safe",
+	"count", "sum", "min", "max", "avg", "nonfinite", "large-ints", "read-limit",
+	"csv-safe",
 }

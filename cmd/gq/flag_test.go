@@ -174,6 +174,24 @@ func TestFlagValidation(t *testing.T) {
 			wantStderr: []string{"gq: -nonfinite has no effect with -format pretty"},
 		},
 		{
+			name:       "bad large-ints value",
+			args:       []string{"-large-ints", "bigint", "-format", "json", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{`gq: unknown -large-ints value "bigint"; use numbers or strings`},
+		},
+		{
+			name:       "large-ints with csv format",
+			args:       []string{"-large-ints", "strings", "-format", "csv", "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -large-ints has no effect with -format csv"},
+		},
+		{
+			name:       "large-ints with diff",
+			args:       []string{"-large-ints", "strings", "-diff", tmpFile.Name(), "-f", tmpFile.Name()},
+			wantExit:   2,
+			wantStderr: []string{"gq: -large-ints has no effect with -diff"},
+		},
+		{
 			name:       "color with csv",
 			args:       []string{"-color", "-format", "csv", "-f", tmpFile.Name()},
 			wantExit:   2,

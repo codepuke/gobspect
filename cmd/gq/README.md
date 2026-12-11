@@ -85,6 +85,7 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 | `-max PATH` | `""` | Maximum of a numeric path over the matches |
 | `-avg PATH` | `""` | Average of a numeric path over the matches |
 | `-nonfinite` | `strings` | JSON rendering of non-finite floats (NaN, ±Inf): `strings` (`"NaN"`, `"+Inf"`, `"-Inf"`) or `null`; `json`/`jsonl` only |
+| `-large-ints` | `numbers` | JSON rendering of integers beyond ±(2^53−1), which JavaScript rounds: `numbers` or `strings` (decimal strings such as `"18446744073709551615"`); `json`/`jsonl` only |
 | `-read-limit N` | 0 | Maximum decompressed bytes to read from the input; 0 = no limit. Errors out instead of decoding past the cap — set it when inspecting untrusted files (a small compressed input can expand enormously) |
 
 Color is enabled automatically when stdout is a terminal and disabled when piping or redirecting.

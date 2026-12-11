@@ -23,7 +23,7 @@ gq -format jsonl -f data.gob .Orders.*
 gq -format csv -f data.gob '.Items.*'
 ```
 
-Some flags only make sense with a particular format, and gq rejects combinations where a flag would be silently ignored — you get a usage error (exit 2) instead of surprising output. For example, `-compact` outside `-format json` is an error (JSON Lines is always compact, so `-compact` with `jsonl` is rejected too), `-r` and `-color` require `pretty`, `-nonfinite` requires `json` or `jsonl`, `-no-headers` and `-hetero` require `csv` or `tsv`, and `-bytes`/`-max-bytes` are rejected with `json` and `jsonl`, which always write byte slices as complete base64.
+Some flags only make sense with a particular format, and gq rejects combinations where a flag would be silently ignored — you get a usage error (exit 2) instead of surprising output. For example, `-compact` outside `-format json` is an error (JSON Lines is always compact, so `-compact` with `jsonl` is rejected too), `-r` and `-color` require `pretty`, `-nonfinite` and `-large-ints` require `json` or `jsonl`, `-no-headers` and `-hetero` require `csv` or `tsv`, and `-bytes`/`-max-bytes` are rejected with `json` and `jsonl`, which always write byte slices as complete base64.
 
 `-format` itself is restricted in the special modes:
 
@@ -110,6 +110,17 @@ JSON has no literal for NaN or infinity. The `-nonfinite` flag controls how gq r
 
 ```sh
 gq -format json -nonfinite null -f measurements.gob
+```
+
+### Large integers
+
+gq writes every integer as a JSON number, exact to the last digit, which Go, jq, and Python read without loss. JavaScript's `JSON.parse` does not: it rounds integers beyond ±(2^53−1), so an ID such as `9007199254740993` silently becomes `9007199254740992`. The `-large-ints` flag controls how gq renders integers outside that range in `json` and `jsonl` output:
+
+- `numbers` (default) — every integer is a JSON number
+- `strings` — an integer beyond ±(2^53−1) becomes a decimal string, such as `"18446744073709551615"`; smaller integers stay numbers
+
+```sh
+gq -format jsonl -large-ints strings -f events.gob | node ingest.js
 ```
 
 ## CSV and TSV

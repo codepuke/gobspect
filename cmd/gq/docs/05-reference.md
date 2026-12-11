@@ -57,6 +57,7 @@ Covered in depth on the Output Formats page.
 | `-csv-safe` | false | Prefix a single quote to cells a spreadsheet would run as formulas (CSV injection); `csv`/`tsv` only |
 | `-hetero` | `first` | Heterogeneous-type handling for `csv`/`tsv`: `first`, `reject`, `union`, or `partition` |
 | `-nonfinite` | `strings` | JSON rendering of non-finite floats (NaN, ±Inf): `strings` (`"NaN"`, `"+Inf"`, `"-Inf"`) or `null`; `json`/`jsonl` only |
+| `-large-ints` | `numbers` | JSON rendering of integers beyond ±(2^53−1), which JavaScript rounds: `numbers` or `strings` (decimal strings such as `"18446744073709551615"`); `json`/`jsonl` only |
 
 ### Rendering
 
@@ -122,7 +123,7 @@ So `-format csv` with `-stats`, `-sort` with `-schema`, `-color` with `-types`, 
 
 - `-compact` requires `-format json` (`jsonl` is always compact and rejects `-compact` explicitly).
 - `-r` and `-color` require `-format pretty`.
-- `-nonfinite` requires `-format json` or `jsonl`.
+- `-nonfinite` and `-large-ints` require `-format json` or `jsonl`.
 - `-no-headers`, `-hetero`, and `-csv-safe` require `-format csv` or `tsv`.
 - `-bytes` and `-max-bytes` require `-format pretty`, `csv`, or `tsv`: JSON always writes byte slices as complete base64.
 - `-sort-desc`, `-sort-fold`, and `-sort-drop-missing` require `-sort`.

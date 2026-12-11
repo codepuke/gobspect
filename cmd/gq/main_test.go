@@ -647,6 +647,50 @@ func TestRun_NonFiniteJSON(t *testing.T) {
 	assert.Contains(t, stdout.String(), `"v": null`)
 }
 
+// TestRun_LargeIntsJSON verifies integers beyond ±(2^53-1) are JSON numbers
+// by default and decimal strings under -large-ints strings, in json and
+// jsonl alike, while integers JavaScript holds exactly stay numbers.
+func TestRun_LargeIntsJSON(t *testing.T) {
+	type ids struct {
+		Small int64
+		Big   int64
+		Huge  uint64
+	}
+	v := ids{Small: 42, Big: math.MinInt64, Huge: math.MaxUint64}
+
+	tests := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{
+			name: "default numbers",
+			args: []string{"-format", "jsonl", "-large-ints", "numbers"},
+			want: []string{`"v":42`, `"v":-9223372036854775808`, `"v":18446744073709551615`},
+		},
+		{
+			name: "strings jsonl",
+			args: []string{"-format", "jsonl", "-large-ints", "strings"},
+			want: []string{`"v":42`, `"v":"-9223372036854775808"`, `"v":"18446744073709551615"`},
+		},
+		{
+			name: "strings json",
+			args: []string{"-format", "json", "-large-ints", "strings"},
+			want: []string{`"v": 42`, `"v": "-9223372036854775808"`, `"v": "18446744073709551615"`},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			exitCode := run(tt.args, gobEncodeValues(t, v), &stdout, &stderr)
+			require.Equal(t, 0, exitCode, "stderr: %s", stderr.String())
+			for _, w := range tt.want {
+				assert.Contains(t, stdout.String(), w)
+			}
+		})
+	}
+}
+
 // TestRun_TSVIsNotQuotedCSV verifies -format tsv writes real TSV: no CSV
 // quoting, and tabs, newlines and backslashes inside a cell escaped.
 func TestRun_TSVIsNotQuotedCSV(t *testing.T) {

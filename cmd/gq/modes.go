@@ -136,6 +136,9 @@ func runValues(c *config, stream *gobspect.Stream, out *bufio.Writer, color bool
 		if c.nonfinite == "null" {
 			jsonOpts = append(jsonOpts, gobspect.WithNonFiniteAsNull(true))
 		}
+		if c.largeInts == "strings" {
+			jsonOpts = append(jsonOpts, gobspect.WithLargeIntsAsStrings(true))
+		}
 		matched, err = pipeline.RunRender(stream, out, gq.RenderOptions{
 			Format:  format,
 			Raw:     c.raw,
