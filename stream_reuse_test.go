@@ -190,7 +190,7 @@ func TestStream_ReadLimitIsSticky(t *testing.T) {
 	data := encodeStream(t, streamPoint{1, 2}, streamPoint{3, 4}, streamPoint{5, 6}).Bytes()
 	s := gobspect.New(gobspect.WithReadLimit(int64(len(data) - 3))).Stream(bytes.NewReader(data))
 	_, err := s.Collect()
-	require.ErrorContains(t, err, "MaxBytes")
+	require.ErrorIs(t, err, gobspect.ErrReadLimit)
 	vals, again := s.Collect()
 	assert.Same(t, err, again)
 	assert.Empty(t, vals)

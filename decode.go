@@ -2,6 +2,7 @@ package gobspect
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -14,8 +15,8 @@ type byteReadReader interface {
 }
 
 // countingReader wraps a byteReadReader and tracks the total number of bytes
-// read. When limit > 0, ReadByte and Read also return an error once the total
-// crosses limit.
+// read. When limit > 0, ReadByte and Read also return a readLimitError once
+// the total crosses limit.
 type countingReader struct {
 	r     byteReadReader
 	n     int64
@@ -32,7 +33,7 @@ func (cr *countingReader) ReadByte() (byte, error) {
 			// decode path (readUint, the only one) checks err before using b,
 			// so neither behavior causes correctness problems — but returning
 			// b makes the contract uniform.
-			return b, fmt.Errorf("stream exceeds MaxBytes limit of %d", cr.limit)
+			return b, readLimitError{cr.limit}
 		}
 	}
 	return b, err
@@ -42,7 +43,7 @@ func (cr *countingReader) Read(p []byte) (int, error) {
 	n, err := cr.r.Read(p)
 	cr.n += int64(n)
 	if err == nil && cr.limit > 0 && cr.n > cr.limit {
-		return n, fmt.Errorf("stream exceeds MaxBytes limit of %d", cr.limit)
+		return n, readLimitError{cr.limit}
 	}
 	return n, err
 }
@@ -82,7 +83,9 @@ type settings struct {
 	skipCorruptValues bool
 }
 
-// WithReadLimit sets the maximum total bytes read from a stream. Zero means no limit.
+// WithReadLimit sets the maximum total bytes read from a stream. Zero means
+// no limit. A stream that would pass it fails with a fatal error matching
+// [ErrReadLimit], before the message that would pass it is read.
 func WithReadLimit(n int64) Option {
 	return func(s *settings) { s.maxBytes = n }
 }
@@ -310,17 +313,19 @@ func (d *decoder) readMessage(c *cursor) (MessageInfo, error) {
 		err = fmt.Errorf("message length %d exceeds sanity limit", n)
 	}
 	if err == nil && d.r.limit > 0 && int64(n) > d.r.limit-d.r.n {
-		err = fmt.Errorf("message length %d exceeds MaxBytes limit of %d", n, d.r.limit)
+		// The body would take the stream past the limit: fail now rather
+		// than after reading up to the limit's worth of it.
+		err = readLimitError{d.r.limit}
 	}
 	if err != nil {
-		return MessageInfo{}, d.framingError(fmt.Errorf("reading message length: %w", err))
+		return MessageInfo{}, d.framingError(withContext("reading message length", err))
 	}
 	body, err := readBody(d.r, int(n))
 	if err != nil {
 		if err == io.EOF { // nothing of the body arrived
 			err = io.ErrUnexpectedEOF
 		}
-		return MessageInfo{}, d.framingError(fmt.Errorf("reading message body: %w", err))
+		return MessageInfo{}, d.framingError(withContext("reading message body", err))
 	}
 	*c = cursor{buf: body, index: d.msgIdx, start: d.r.bytesRead() - int64(n)}
 	info := MessageInfo{Index: d.msgIdx, Offset: start, BodyLen: len(body), Body: body}
@@ -335,6 +340,16 @@ func (d *decoder) readMessage(c *cursor) (MessageInfo, error) {
 		d.onMessage(info)
 	}
 	return info, nil
+}
+
+// withContext wraps err with what was being read, unless it reports the
+// read limit: that is a property of the stream, not of the message, and
+// reads the same wherever it is reached.
+func withContext(what string, err error) error {
+	if errors.Is(err, ErrReadLimit) {
+		return err
+	}
+	return fmt.Errorf("%s: %w", what, err)
 }
 
 // framingError marks the stream fatal and positions err at the message being

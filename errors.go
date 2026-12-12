@@ -14,6 +14,24 @@ import (
 // Schema after Messages. Create a new Stream to read the data again.
 var ErrStreamConsumed = errors.New("gobspect: stream already consumed")
 
+// ErrReadLimit is matched, with [errors.Is], by the error a [Stream] returns
+// when reading the stream would pass the limit [WithReadLimit] sets. The
+// error reads "stream passes the read limit of N bytes", and the
+// [DecodeError] around it gives the message and offset where reading stopped.
+// It is fatal, like every framing error.
+var ErrReadLimit = errors.New("stream passes the read limit")
+
+// readLimitError is the cause of the DecodeError for a stream that passes
+// the read limit. It matches ErrReadLimit, and says what the limit is.
+type readLimitError struct{ limit int64 }
+
+func (e readLimitError) Error() string {
+	return "stream passes the read limit of " + strconv.FormatInt(e.limit, 10) + " bytes"
+}
+
+// Is reports whether target is ErrReadLimit.
+func (e readLimitError) Is(target error) bool { return target == ErrReadLimit }
+
 // DecodeError reports a failure to decode a gob stream. Every error a
 // [Stream] returns, apart from [ErrStreamConsumed], is a *DecodeError. Use [errors.As] to read its position,
 // and [errors.Is] to match its cause: a stream that ends partway through a

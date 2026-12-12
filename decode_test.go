@@ -3,6 +3,8 @@ package gobspect_test
 import (
 	"bytes"
 	"encoding/gob"
+	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"testing"
@@ -214,19 +216,52 @@ func TestDecodeTypes_EmptyStream(t *testing.T) {
 }
 
 // ————————————————————————————————————————————————————————————————————————————
-// MaxBytes enforcement
+// WithReadLimit enforcement
 
-func TestMaxBytes_LimitExceeded(t *testing.T) {
-	// Encode a non-trivial value, then decode with MaxBytes set smaller than the stream.
+func TestReadLimit_LimitExceeded(t *testing.T) {
+	// Encode a non-trivial value, then decode with a read limit smaller than the stream.
 	buf := gobEncode(t, NamedPoint{Name: "hello world", Pt: Point{X: 100, Y: 200}})
 	ins := gobspect.New(gobspect.WithReadLimit(5))
 	_, err := ins.Stream(buf).Collect()
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "MaxBytes")
+	assert.ErrorIs(t, err, gobspect.ErrReadLimit)
+	assert.ErrorContains(t, err, ": stream passes the read limit of 5 bytes")
 }
 
-func TestMaxBytes_Zero_Unlimited(t *testing.T) {
-	// MaxBytes:0 (default) imposes no limit.
+// TestReadLimit_ErrorText checks that a message body announced past the
+// read limit reports the limit, rather than blaming the message that
+// happened to cross it, and matches ErrReadLimit.
+func TestReadLimit_ErrorText(t *testing.T) {
+	t.Parallel()
+	data := gobEncode(t, NamedPoint{Name: "hello world", Pt: Point{X: 100, Y: 200}}).Bytes()
+	for _, limit := range []int64{1, 3, int64(len(data) - 1)} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			t.Parallel()
+			_, err := gobspect.New(gobspect.WithReadLimit(limit)).Stream(bytes.NewReader(data)).Collect()
+			require.ErrorIs(t, err, gobspect.ErrReadLimit)
+			de, ok := errors.AsType[*gobspect.DecodeError](err)
+			require.True(t, ok)
+			assert.Equal(t, fmt.Sprintf("stream passes the read limit of %d bytes", limit), de.Err.Error())
+		})
+	}
+}
+
+// TestReadLimit_ReaderErrorText checks the same for the limit as the reader
+// enforces it, a byte at a time, when it falls just before the length prefix
+// of the second message.
+func TestReadLimit_ReaderErrorText(t *testing.T) {
+	t.Parallel()
+	data := gobEncodeMultiple(t, Point{X: 1, Y: 2}, Point{X: 3, Y: 4}).Bytes()
+	first := int64(gobEncode(t, Point{X: 1, Y: 2}).Len())
+	_, err := gobspect.New(gobspect.WithReadLimit(first)).Stream(bytes.NewReader(data)).Collect()
+	require.ErrorIs(t, err, gobspect.ErrReadLimit)
+	de, ok := errors.AsType[*gobspect.DecodeError](err)
+	require.True(t, ok)
+	assert.Equal(t, fmt.Sprintf("stream passes the read limit of %d bytes", first), de.Err.Error())
+}
+
+func TestReadLimit_Zero_Unlimited(t *testing.T) {
+	// A read limit of 0 (the default) imposes no limit.
 	buf := gobEncode(t, NamedPoint{Name: "hello world", Pt: Point{X: 100, Y: 200}})
 	ins := gobspect.New(gobspect.WithReadLimit(0))
 	vals, err := ins.Stream(buf).Collect()
@@ -234,7 +269,7 @@ func TestMaxBytes_Zero_Unlimited(t *testing.T) {
 	require.Len(t, vals, 1)
 }
 
-func TestMaxBytes_ReadByteBoundary(t *testing.T) {
+func TestReadLimit_ReadByteBoundary(t *testing.T) {
 	// Build a two-value stream using a single encoder so both values share one
 	// type-definition message.  The byte layout is:
 	//   [type-def msg][value1 msg][value2 msg]
@@ -251,21 +286,21 @@ func TestMaxBytes_ReadByteBoundary(t *testing.T) {
 	require.Equal(t, single.Bytes(), multiBytes[:boundary],
 		"single-value and multi-value streams must share a common prefix")
 
-	// With MaxBytes == boundary the countingReader has consumed exactly
+	// With a limit of boundary the countingReader has consumed exactly
 	// `boundary` bytes after value1.  The next ReadByte call (for value2's
 	// length prefix) increments cr.n to boundary+1, exceeding the limit.
 	// The error must surface cleanly via ReadByte, not be silently swallowed.
 	ins := gobspect.New(gobspect.WithReadLimit(boundary))
 	vals, err := ins.Stream(bytes.NewReader(multiBytes)).Collect()
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "MaxBytes",
-		"limit error must name MaxBytes so callers can identify it")
+	assert.ErrorIs(t, err, gobspect.ErrReadLimit,
+		"the limit error must match ErrReadLimit so callers can identify it")
 	// value1 was fully decoded before the limit was hit.
 	require.Len(t, vals, 1)
 }
 
-func TestMaxBytes_PartialResults(t *testing.T) {
-	// Encode two values; MaxBytes triggers during the second. The first value
+func TestReadLimit_PartialResults(t *testing.T) {
+	// Encode two values; the read limit triggers during the second. The first value
 	// should still be returned with the error.
 	buf := gobEncodeMultiple(t, Point{X: 1, Y: 2}, NamedPoint{Name: "toolong", Pt: Point{3, 4}})
 	totalLen := buf.Len()
@@ -274,7 +309,7 @@ func TestMaxBytes_PartialResults(t *testing.T) {
 	s := ins.Stream(buf)
 	values, err := s.Collect()
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "MaxBytes")
+	assert.ErrorIs(t, err, gobspect.ErrReadLimit)
 	// At least the first value was decoded before the limit was hit.
 	assert.NotEmpty(t, values, "expected partial results before limit")
 }
