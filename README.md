@@ -183,7 +183,7 @@ vals, err := gobspect.New().Stream(r).Collect()
 if err != nil { ... }
 ```
 
-Pair it with `gobspect.WithReadLimit` when the input is untrusted: the limit caps decompressed bytes, so a decompression bomb errors out instead of exhausting memory. A zip archive must hold exactly one file. It is read in place when the source is seekable, such as an `*os.File`; from a pipe it has to be buffered in memory, up to `decompress.DefaultMaxZipSize` (1 GiB), and a larger archive fails with an error matching `decompress.ErrZipTooLarge`. Pass `decompress.WithMaxZipSize(n)` to `Reader` to change the cap. For a format the package does not know, wrap the reader with your own decompressor first — `Inspector.Stream` accepts any `io.Reader`.
+Pair it with `gobspect.WithReadLimit` when the input is untrusted: the limit caps decompressed bytes, so a decompression bomb errors out instead of exhausting memory. A zip archive must hold exactly one file. It is read in place when the source is seekable, such as an `*os.File`; from a pipe it has to be buffered in memory, up to `decompress.DefaultMaxZipSize` (1 GiB), and a larger archive fails with an error matching `decompress.ErrZipTooLarge`. Pass `decompress.WithMaxZipSize(n)` to `Reader` to change the cap. An xz block that declares a dictionary larger than 64 MiB, the dictionary of `xz -9`, is refused rather than allocated; decompress such a file with `xz -d` first. For a format the package does not know, wrap the reader with your own decompressor first — `Inspector.Stream` accepts any `io.Reader`.
 
 ### Register a custom opaque decoder
 

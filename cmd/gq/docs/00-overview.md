@@ -181,6 +181,8 @@ Both commands print `1500`. One compression layer is removed; a gzipped file ins
 
 A zip archive keeps its directory at the end, so it needs random access. A file passed to `-f` (or redirected with `<`) is read in place. A zip piped into stdin has to be buffered in memory first; `gq` caps that buffer at 1 GiB, or at the `-read-limit` value plus 1 MiB of headroom for the archive's own metadata when `-read-limit` is set.
 
+An xz file declares the dictionary its decoder needs, and `gq` refuses one that declares more than 64 MiB, the dictionary of `xz -9` and so of every preset. A file made with a larger custom dictionary is reported as an error; decompress it with `xz -d` first.
+
 When inspecting untrusted files, set `-read-limit N` to cap the number of decompressed bytes read — a small compressed input can expand enormously (a "zip bomb"). `gq` errors out instead of decoding past the cap; the default of 0 means no limit. For a file you did not produce, here `untrusted.gob.zst`:
 
 ```sh

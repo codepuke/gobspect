@@ -6,6 +6,12 @@
 // Recognized formats: gzip, zstd, xz, bzip2, and zip. Anything else passes
 // through unchanged, so wrapping an uncompressed gob stream is harmless.
 //
+// An xz block declares the dictionary its decoder needs, and that size is a
+// ceiling: the decoder's buffer grows with the content, not with the header.
+// Reader refuses a block that declares more than 64 MiB, the dictionary of
+// xz -9 and so of every preset, with an error naming both sizes. To read a
+// file made with a larger custom dictionary, decompress it with xz -d first.
+//
 // The format set is fixed deliberately. A registration hook would be unusable
 // from prebuilt binaries like gq, and a library consumer needing an exotic
 // format can wrap their own decompressor around the reader before handing it
@@ -38,6 +44,13 @@ var (
 
 // maxMagicLen is the longest prefix any recognized format needs (xz, 6 bytes).
 const maxMagicLen = 6
+
+// maxXzDict is the largest dictionary an xz block may declare: 64 MiB, the
+// dictionary of xz -9, which covers every preset. The decoder's buffer
+// starts small and doubles as content arrives, up to the declared size, so
+// a block costs memory in proportion to what it produces, at most about 1.5
+// times this cap during the last doubling.
+const maxXzDict = 64 << 20
 
 // DefaultMaxZipSize is the default cap on how many bytes of a zip archive
 // [Reader] buffers in memory: 1 GiB. See [WithMaxZipSize].
@@ -118,7 +131,7 @@ func Reader(r io.Reader, opts ...Option) (io.ReadCloser, error) {
 		return readCloser{r: zr, closers: []io.Closer{zstdCloser{zr}}}, nil
 
 	case bytes.HasPrefix(head, magicXz):
-		xr, err := xz.NewReader(br)
+		xr, err := xz.ReaderConfig{DictCap: maxXzDict}.NewReader(br)
 		if err != nil {
 			return nil, fmt.Errorf("opening xz stream: %w", err)
 		}

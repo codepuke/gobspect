@@ -118,7 +118,9 @@ decompressed regardless of its extension, matching the stdin behavior. One
 compression layer is removed; `-read-limit` bounds the decompressed bytes read.
 A zip archive piped into stdin must be buffered in memory (its directory sits
 at the end); that buffer is capped at 1 GiB, or at `-read-limit` plus 1 MiB
-when `-read-limit` is set. A zip passed with `-f` is read in place.
+when `-read-limit` is set. A zip passed with `-f` is read in place. An xz
+block that declares a dictionary larger than 64 MiB (`xz -9` uses 64 MiB) is
+refused; decompress such a file with `xz -d` first.
 
 ## Query syntax
 

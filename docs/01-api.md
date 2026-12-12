@@ -486,7 +486,7 @@ Six subpackages build on the core AST.
 
 **`github.com/codepuke/gobspect/tabular`** — writes `Value` nodes as CSV or TSV rows, with column order derived from the stream's type definitions and modes for heterogeneous row shapes. `WithFormat(tabular.TSV)` writes real TSV, with no quoting and tab, newline, CR and backslash escaped as `\t`, `\n`, `\r` and `\\`; `WithFormulaGuard` neutralizes cells a spreadsheet would run as formulas.
 
-**`github.com/codepuke/gobspect/decompress`** — transparent decompression by sniffing leading magic bytes: gzip, zstd, xz, bzip2, and zip. Anything else passes through unchanged, so wrapping an uncompressed stream is harmless. A zip archive that must be buffered in memory, because it arrives on a pipe rather than in a seekable file, is capped at `DefaultMaxZipSize` (1 GiB) unless `WithMaxZipSize` says otherwise.
+**`github.com/codepuke/gobspect/decompress`** — transparent decompression by sniffing leading magic bytes: gzip, zstd, xz, bzip2, and zip. Anything else passes through unchanged, so wrapping an uncompressed stream is harmless. A zip archive that must be buffered in memory, because it arrives on a pipe rather than in a seekable file, is capped at `DefaultMaxZipSize` (1 GiB) unless `WithMaxZipSize` says otherwise. An xz block that declares a dictionary larger than 64 MiB, the dictionary of `xz -9`, is refused before anything is allocated; decompress such a file with `xz -d` first.
 
 **`github.com/codepuke/gobspect/gq`** — the query-run engine behind the `gq` command as a library: pipeline (query matching, indexing, sorting, offset/limit), rendering (pretty, json, jsonl), and numeric aggregation (count, sum, min, max, avg). Built for embedding gq's exact semantics in other frontends.
 
