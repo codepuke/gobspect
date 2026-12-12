@@ -312,7 +312,7 @@ Summarises a stream without emitting individual values. Handy for sizing a file,
 
 ```text
 $ gq -stats -f demo_data.gob
-messages: 1505 (values: 1500, type defs: 5)
+messages: 1505 (value messages: 1500, type defs: 5)
 body bytes: 174840
 opaque values: 1500 decoded, 0 undecoded
 

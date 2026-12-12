@@ -3,6 +3,7 @@ package gobspect_test
 import (
 	"bytes"
 	"encoding/gob"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -245,7 +246,27 @@ func TestStats_FieldPresenceCountsSentFields(t *testing.T) {
 
 	var sb strings.Builder
 	require.NoError(t, st.Format(&sb))
-	assert.Contains(t, sb.String(), "messages: 4 (values: 3, type defs: 1)\n")
+	assert.Contains(t, sb.String(), "messages: 4 (value messages: 3, type defs: 1)\n")
+}
+
+// TestStats_FormatCountsValueMessages checks that the text summary labels
+// ValueMessages as messages, not values: a value whose interface field
+// pulls in continuation messages spans several of them. The line used to
+// read "values: 2" for a stream of one value.
+func TestStats_FormatCountsValueMessages(t *testing.T) {
+	t.Parallel()
+	data := encodeStream(t, CreatureHolder{Pet: Hound{Name: "Rex"}}).Bytes()
+	st, err := gobspect.New().Stream(bytes.NewReader(data)).Stats()
+	require.NoError(t, err)
+	require.Len(t, st.ByType, 1)
+	require.Equal(t, 1, st.ByType[0].ValueCount)
+	require.Greater(t, st.ValueMessages, 1, "the value spans several messages")
+
+	var sb strings.Builder
+	require.NoError(t, st.Format(&sb))
+	want := fmt.Sprintf("messages: %d (value messages: %d, type defs: %d)\n",
+		st.TotalMessages, st.ValueMessages, st.TypeDefMessages)
+	assert.True(t, strings.HasPrefix(sb.String(), want), "got %q", sb.String())
 }
 
 // statsStamped holds an opaque pointer field. gob sends a pointer field's

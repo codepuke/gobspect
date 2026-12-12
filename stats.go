@@ -256,7 +256,7 @@ func (s *Stream) repeatsFieldNames(fp *fieldPresence, id int) bool {
 // then opaque coverage.
 func (s *Stats) Format(w io.Writer) error {
 	var b strings.Builder
-	fmt.Fprintf(&b, "messages: %d (values: %d, type defs: %d)\n",
+	fmt.Fprintf(&b, "messages: %d (value messages: %d, type defs: %d)\n",
 		s.TotalMessages, s.ValueMessages, s.TypeDefMessages)
 	fmt.Fprintf(&b, "body bytes: %d\n", s.TotalBodyBytes)
 	if s.Skipped > 0 {
