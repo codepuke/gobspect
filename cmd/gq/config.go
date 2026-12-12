@@ -70,6 +70,7 @@ type config struct {
 
 	// Derived by parseConfig.
 	set         map[string]bool // flags passed explicitly, "f" folded into "file"
+	fileFlag    string          // "-f" or "-file", as passed, for messages
 	query       string          // normalized query expression
 	path        query.Path
 	mode        mode
@@ -170,9 +171,11 @@ func parseConfig(args []string, stdout, stderr io.Writer) (*config, error) {
 	// mistake a default value for a user choice.
 	c.set = map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { c.set[f.Name] = true })
+	c.fileFlag = "-file"
 	if c.set["f"] {
 		c.set["file"] = true
 		delete(c.set, "f")
+		c.fileFlag = "-f"
 	}
 
 	switch len(positional) {
@@ -268,10 +271,12 @@ func (c *config) checkValues() error {
 	if c.schemaFormat = strings.ToLower(c.schemaFormat); c.schemaFormat != "go" && c.schemaFormat != "json" {
 		return usageErrorf("unknown -schema-format value %q; use go or json", c.schemaFormat)
 	}
-	if c.heteroMode, ok = tabular.ParseHeterogeneousMode(c.hetero); !ok {
+	// The parsers read "" as the default; on the command line it is a
+	// mistake, like any other value they do not know.
+	if c.heteroMode, ok = tabular.ParseHeterogeneousMode(c.hetero); !ok || c.hetero == "" {
 		return usageErrorf("unknown -hetero value %q; use first, reject, union, or partition", c.hetero)
 	}
-	if c.bytesFormat, ok = gobspect.ParseBytesFormat(c.bytes); !ok {
+	if c.bytesFormat, ok = gobspect.ParseBytesFormat(c.bytes); !ok || c.bytes == "" {
 		return usageErrorf("unknown -bytes value %q; use hex, base64, or literal", c.bytes)
 	}
 	if c.nonfinite != "strings" && c.nonfinite != "null" {
@@ -280,8 +285,16 @@ func (c *config) checkValues() error {
 	if c.largeInts != "numbers" && c.largeInts != "strings" {
 		return usageErrorf("unknown -large-ints value %q; use numbers or strings", c.largeInts)
 	}
-	if c.set["diff"] && c.diffPath == "" {
+	// An empty value would quietly mean the flag was left out: stdin for
+	// -file, the default layout for -time-format. An empty -sort fails in
+	// parseExpressions; an empty aggregation path is the result itself.
+	switch {
+	case c.set["file"] && c.file == "":
+		return usageErrorf("%s needs a file name; leave it out to read stdin", c.fileFlag)
+	case c.set["diff"] && c.diffPath == "":
 		return usageErrorf("-diff needs a file name")
+	case c.set["time-format"] && c.timeFormat == "":
+		return usageErrorf("-time-format needs a layout, such as 2006-01-02")
 	}
 	switch {
 	case c.limit < 0:
@@ -496,7 +509,7 @@ func (c *config) parseExpressions() error {
 	if c.path, err = query.Parse(c.query); err != nil {
 		return usageErrorf("invalid query expression %q: %v", c.query, err)
 	}
-	if c.sort != "" {
+	if c.set["sort"] {
 		c.sortSpec, err = sortval.ParseSortSpec(c.sort, sortval.ParseOptions{
 			Desc:        c.sortDesc,
 			Comparer:    gobspect.Comparer{Fold: c.sortFold},

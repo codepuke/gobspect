@@ -141,6 +141,8 @@ So `-format csv` with `-stats`, `-sort` with `-schema`, `-color` with `-types`, 
 - `-null-on-miss` requires a query expression: without one there is nothing to miss.
 - `-schema-format` requires `-schema`.
 
+**Empty values.** An empty value never stands in for a flag's default: `-f ''`, `-diff ''`, `-sort ''`, `-time-format ''`, and an empty value for a flag that takes one of a list of words (`-format ''`, `-bytes ''`, ...) are usage errors, so an unset shell variable cannot quietly turn `-f "$FILE"` into a read of stdin. The aggregation flags are the exception: an empty path is the match itself, so `gq -sum '' -f demo_data.gob '.Items.*.Price'` sums the prices.
+
 ## Robustness and untrusted input
 
 **Partially corrupt streams.** By default, the first value that fails to decode aborts the run with exit 1. With `-skip-errors`, `gq` skips the failing value and continues with the rest of the stream — useful for salvaging the intact records of a partially corrupted file. Some errors remain fatal even with `-skip-errors`:
