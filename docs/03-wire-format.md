@@ -218,10 +218,15 @@ gobspect enforces hard bounds while decoding, matching or tightening the standar
 | Struct field count per type definition | 65,536 |
 | Slice, array, or map element count | 2³⁰ |
 | String, `[]byte`, or opaque blob length | 2³⁰ bytes |
+| Type name or field name in a type definition | 65,536 bytes |
 | Interface concrete type name | 1,024 bytes |
 | Value nesting depth | 10,000 levels by default; see `WithMaxDepth` |
 
 Wire-supplied lengths are also validated against the bytes actually remaining in the message before any allocation, so a fabricated length cannot force a large up-front allocation. Counts that can't be checked that way are not trusted for allocation either. A slice, array, or map pre-allocates at most 64 elements, drawn from a budget of one element per byte of the value's message that all nesting levels share, and then grows as elements actually arrive. A message body is read in 1 MiB chunks, so a length prefix promising 64 MiB costs at most 1 MiB until the bytes turn up. Independently of these per-item bounds, `WithReadLimit` caps the total bytes read from a stream.
+
+The name limit is far above any name a real program writes. The longest come from anonymous struct types, which gob names by their reflect form with the struct tags included: an ordinary struct field of a tagged anonymous struct type sends a name of over a kilobyte, which is why the limit is not the interface name's 1,024 bytes.
+
+These limits bound decoding, not rendering. Rendered output can exceed the input by up to one name's length per value, since every value repeats its type's name; indentation already does the same, adding about twice the depth to every line, so a 40 KB stream nested 9,000 levels deep renders to about 5 GB of indented JSON. The renderers take time linear in their output and write it as they go, so a caller rendering untrusted input should render through a writer that stops at a size it can afford (`FormatTo`, `ToJSONTo`, `Schema.FormatTo`), rather than to a string.
 
 ## How This Maps to gobspect
 

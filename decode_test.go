@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -604,4 +606,47 @@ func TestWireTypeDefName_GobEncoderT(t *testing.T) {
 	// big.Int's CommonType.Name is "" when encoded directly (not through an interface).
 	// The elem name may be "" here; what matters is that the GobEncoderT branch ran.
 	_ = bis.Elem.Name
+}
+
+// longTaggedConfig has a field of anonymous struct type with struct tags.
+// gob names such a type by reflect's String form, tags included, so an
+// ordinary configuration struct sends a type name of well over a kilobyte.
+type longTaggedConfig struct {
+	Server struct {
+		Host         string        `json:"host" yaml:"host" env:"SERVER_HOST" default:"localhost"`
+		Port         int           `json:"port" yaml:"port" env:"SERVER_PORT" default:"8080"`
+		ReadTimeout  time.Duration `json:"read_timeout" yaml:"read_timeout" env:"SERVER_READ_TIMEOUT"`
+		WriteTimeout time.Duration `json:"write_timeout" yaml:"write_timeout" env:"SERVER_WRITE_TIMEOUT"`
+		IdleTimeout  time.Duration `json:"idle_timeout" yaml:"idle_timeout" env:"SERVER_IDLE_TIMEOUT"`
+		TLSCertFile  string        `json:"tls_cert_file" yaml:"tls_cert_file" env:"SERVER_TLS_CERT_FILE"`
+		TLSKeyFile   string        `json:"tls_key_file" yaml:"tls_key_file" env:"SERVER_TLS_KEY_FILE"`
+		MaxBodyBytes int64         `json:"max_body_bytes" yaml:"max_body_bytes" env:"SERVER_MAX_BODY_BYTES"`
+		BasePath     string        `json:"base_path" yaml:"base_path" env:"SERVER_BASE_PATH" default:"/"`
+		CORSOrigins  []string      `json:"cors_origins" yaml:"cors_origins" env:"SERVER_CORS_ORIGINS"`
+		LogRequests  bool          `json:"log_requests" yaml:"log_requests" env:"SERVER_LOG_REQUESTS"`
+		TrustProxy   bool          `json:"trust_proxy" yaml:"trust_proxy" env:"SERVER_TRUST_PROXY"`
+	}
+}
+
+// TestDecode_LongAnonymousStructTypeName decodes a stream the standard
+// library writes and reads back, whose anonymous struct type has a name
+// longer than a kilobyte. It guards the type-name limit against being
+// lowered to a size real streams exceed.
+func TestDecode_LongAnonymousStructTypeName(t *testing.T) {
+	t.Parallel()
+	var cfg longTaggedConfig
+	cfg.Server.Host = "example.com"
+	cfg.Server.Port = 443
+	cfg.Server.BasePath = "/api"
+	wantName := reflect.TypeOf(cfg.Server).String()
+	require.Greater(t, len(wantName), 1024, "the type name must be longer than a kilobyte")
+
+	s := gobspect.New().Stream(gobEncode(t, cfg))
+	vals, err := s.Collect()
+	require.NoError(t, err)
+	require.Len(t, vals, 1)
+	server := vals[0].(gobspect.StructValue).Fields[0].Value.(gobspect.StructValue)
+	assert.Equal(t, wantName, server.TypeName)
+	assert.Len(t, server.Fields, 3)
+	assert.True(t, slices.ContainsFunc(s.Types(), func(ti gobspect.TypeInfo) bool { return ti.Name == wantName }))
 }

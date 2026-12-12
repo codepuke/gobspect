@@ -377,7 +377,9 @@ ins := gobspect.New(gobspect.WithReadLimit(4 * 1024 * 1024)) // 4 MiB
 
 `WithReadLimit` caps the total bytes read across the entire stream. Zero means no limit. A stream that would pass it fails with a fatal error, `stream passes the read limit of N bytes`, that matches `gobspect.ErrReadLimit` under `errors.Is`.
 
-Hard limits are always enforced regardless of options: 64 MiB per message, 65536 struct fields, 2^30 elements in slices, maps, and arrays, and 10,000 levels of value nesting (`WithMaxDepth` raises it, at a cost in goroutine stack). Memory follows the bytes actually present rather than the counts a stream announces, so a short hostile stream cannot make the decoder allocate gigabytes.
+Hard limits are always enforced regardless of options: 64 MiB per message, 65536 struct fields, 2^30 elements in slices, maps, and arrays, 64 KiB per type or field name, and 10,000 levels of value nesting (`WithMaxDepth` raises it, at a cost in goroutine stack). Memory follows the bytes actually present rather than the counts a stream announces, so a short hostile stream cannot make the decoder allocate gigabytes.
+
+The limits bound decoding, not rendering. Rendered output can exceed the input by up to one name's length per value, and indentation adds about twice the depth to every line: a 40 KB stream nested 9,000 levels deep renders to about 5 GB of indented JSON. Rendering takes time linear in its output, so when the input is untrusted, render with `FormatTo` or `ToJSONTo` into a writer that stops at a size you can afford.
 
 ## Error handling
 
