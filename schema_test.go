@@ -1,6 +1,8 @@
 package gobspect_test
 
 import (
+	"bytes"
+	"encoding/gob"
 	"strings"
 	"testing"
 
@@ -9,9 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The type tables below are written by hand, mirroring what gob sends for
-// real Go types; encoding new Go types here would shift the process-wide gob
-// type IDs other tests rely on.
+// Most type tables below are written by hand, mirroring what gob sends for
+// real Go types, so that expected output can name types by their IDs. gob
+// assigns IDs process-wide, so the tests that encode real Go types assert
+// nothing that depends on them.
 
 // holderTypes is the type table gob sends for
 //
@@ -178,4 +181,153 @@ func TestSchema_TypeByName(t *testing.T) {
 
 	_, ok = schema.TypeByName("Missing")
 	assert.False(t, ok)
+}
+
+// genericTypes is the type table gob sends for
+//
+//	type Box[T any] struct{ V T; Note string }
+//	type Envelope[T any] struct{ Kind string; Payload T }
+//	type List[T any] []T
+//	type Page[K comparable, V any] struct{ Items map[K]V; Next string }
+//	type Holder struct {
+//		L List[any]
+//		P Page[string, any]
+//		S Box[struct{ X int }]
+//	}
+//
+// with a Box[any] and an Envelope[any] encoded on their own. gob names a
+// generic instantiation after its type arguments, spaces included.
+func genericTypes() []gobspect.TypeInfo {
+	ref := func(id int) *gobspect.TypeRef { return &gobspect.TypeRef{ID: id} }
+	return []gobspect.TypeInfo{
+		{ID: 64, Name: "Box[interface {}]", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{
+			{Name: "V", TypeID: 8}, {Name: "Note", TypeID: 6},
+		}},
+		{ID: 65, Name: "Envelope[interface {}]", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{
+			{Name: "Kind", TypeID: 6}, {Name: "Payload", TypeID: 8},
+		}},
+		{ID: 66, Name: "Holder", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{
+			{Name: "L", TypeID: 67}, {Name: "P", TypeID: 68}, {Name: "S", TypeID: 70},
+		}},
+		{ID: 67, Name: "List[interface {}]", Kind: gobspect.TypeSlice, Elem: ref(8)},
+		{ID: 68, Name: "Page[string,interface {}]", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{
+			{Name: "Items", TypeID: 69}, {Name: "Next", TypeID: 6},
+		}},
+		{ID: 69, Name: "map[string]interface {}", Kind: gobspect.TypeMap, Key: ref(6), Elem: ref(8)},
+		{ID: 70, Name: "Box[struct { X int }]", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{
+			{Name: "V", TypeID: 71}, {Name: "Note", TypeID: 6},
+		}},
+		{ID: 71, Name: "struct { X int }", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "X", TypeID: 2}}},
+	}
+}
+
+// TestFormatSchema_GenericNamesWithSpaces checks that generic
+// instantiations whose names contain a space are declared like any other
+// named type, referenced or not, and referred to by name. They used to be
+// mistaken for anonymous struct literals and dropped.
+func TestFormatSchema_GenericNamesWithSpaces(t *testing.T) {
+	t.Parallel()
+	got := gobspect.FormatSchema(genericTypes()).String()
+	assert.Equal(t, strings.Join([]string{
+		"type Box[interface {}] struct {",
+		"  V     interface{}",
+		"  Note  string",
+		"}",
+		"",
+		"type Box[struct { X int }] struct {",
+		"  V     struct { X int }",
+		"  Note  string",
+		"}",
+		"",
+		"type Envelope[interface {}] struct {",
+		"  Kind     string",
+		"  Payload  interface{}",
+		"}",
+		"",
+		"type Holder struct {",
+		"  L  List[interface {}]",
+		"  P  Page[string,interface {}]",
+		"  S  Box[struct { X int }]",
+		"}",
+		"",
+		"type List[interface {}] []interface{}",
+		"",
+		"type Page[string,interface {}] struct {",
+		"  Items  map[string]interface{}",
+		"  Next   string",
+		"}",
+	}, "\n"), got)
+}
+
+// TestIsMechanicalTypeName checks which names the schema takes for
+// reflect's names of anonymous types, written inline, rather than names of
+// declared types: exactly those that begin like a type literal.
+func TestIsMechanicalTypeName(t *testing.T) {
+	t.Parallel()
+	anonymous := []string{
+		"[]main.Item", "[4]int", "map[string]int", "*main.Node", "struct { X int }",
+		"struct {}", "interface {}", "interface { M() }", "func(int) string", "chan int",
+		"<-chan int",
+	}
+	named := []string{
+		"Item", "Box[interface {}]", "Envelope[interface {}]", "Page[string,interface {}]",
+		"Box[struct { X int }]", "List[interface {}]", "Pair[int,string]", "chanFoo", "funcs", "structure",
+	}
+	for _, name := range anonymous {
+		assert.True(t, gobspect.IsMechanicalTypeName(name), name)
+	}
+	for _, name := range named {
+		assert.False(t, gobspect.IsMechanicalTypeName(name), name)
+	}
+}
+
+// Generic types for TestSchema_GenericInstantiations.
+type (
+	schemaBox[T any] struct {
+		V    T
+		Note string
+	}
+	schemaEnvelope[T any] struct {
+		Kind    string
+		Payload T
+	}
+	schemaList[T any]               []T
+	schemaPage[K comparable, V any] struct{ Items map[K]V }
+	schemaGenericHolder             struct {
+		L schemaList[any]
+		P schemaPage[string, any]
+		S schemaBox[struct{ X int }]
+	}
+)
+
+// TestSchema_GenericInstantiations encodes generic types with a real
+// encoder and checks that every instantiation is declared under its gob
+// name, including one nothing else refers to, and that fields refer to
+// them by name.
+func TestSchema_GenericInstantiations(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	enc := gob.NewEncoder(&buf)
+	for _, v := range []any{
+		schemaBox[any]{V: 1, Note: "n"},
+		schemaEnvelope[any]{Kind: "k", Payload: 1},
+		schemaGenericHolder{L: schemaList[any]{"x"}, P: schemaPage[string, any]{Items: map[string]any{"a": 1}}},
+	} {
+		require.NoError(t, enc.Encode(v))
+	}
+	schema, err := gobspect.New().Stream(&buf).Schema()
+	require.NoError(t, err)
+	for _, name := range []string{
+		"schemaBox[interface {}]", "schemaEnvelope[interface {}]", "schemaList[interface {}]",
+		"schemaPage[string,interface {}]", "schemaBox[struct { X int }]",
+	} {
+		_, ok := schema.TypeByName(name)
+		assert.True(t, ok, "%s is declared", name)
+	}
+	holder, ok := schema.TypeByName("schemaGenericHolder")
+	require.True(t, ok)
+	require.Len(t, holder.Fields, 3)
+	assert.Equal(t, "schemaList[interface {}]", holder.Fields[0].Type)
+	assert.Equal(t, "schemaPage[string,interface {}]", holder.Fields[1].Type)
+	assert.Equal(t, "schemaBox[struct { X int }]", holder.Fields[2].Type)
 }
