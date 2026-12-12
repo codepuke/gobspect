@@ -393,6 +393,51 @@ func TestRun_DiffJSONL(t *testing.T) {
 	assert.Contains(t, out, `"before":`)
 }
 
+// TestRun_DiffEmptyPath verifies that an empty -diff path, as an unset
+// shell variable gives, is a usage error rather than a crash, whether the
+// input is a file or stdin.
+func TestRun_DiffEmptyPath(t *testing.T) {
+	t.Parallel()
+	path := writeTempGob(t, testPerson{Name: "Alice"})
+
+	tests := []struct {
+		name  string
+		args  []string
+		stdin bool
+	}{
+		{name: "separate argument", args: []string{"-diff", "", "-f", path}},
+		{name: "equals form", args: []string{"-diff=", "-f", path}},
+		{name: "input on stdin", args: []string{"-diff", ""}, stdin: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var stdin io.Reader = strings.NewReader("")
+			if tt.stdin {
+				stdin = gobEncodeValues(t, testPerson{Name: "Alice"})
+			}
+			var stdout, stderr bytes.Buffer
+			exitCode := run(tt.args, stdin, &stdout, &stderr)
+
+			assert.Equal(t, exitUsage, exitCode)
+			assert.Equal(t, "gq: -diff needs a file name\n", stderr.String())
+			assert.Empty(t, stdout.String())
+		})
+	}
+}
+
+// TestRun_NilStdin verifies that a run without -f and without a stdin
+// reports an error instead of crashing.
+func TestRun_NilStdin(t *testing.T) {
+	t.Parallel()
+	var stdout, stderr bytes.Buffer
+	exitCode := run([]string{"-count"}, nil, &stdout, &stderr)
+
+	assert.Equal(t, exitFailure, exitCode)
+	assert.Equal(t, "gq: no input: stdin is not available\n", stderr.String())
+	assert.Empty(t, stdout.String())
+}
+
 // TestRun_DiffExitCodes pins the diff(1) convention: 0 identical, 1
 // different, 2 on any error, so a failure is never mistaken for a
 // difference.

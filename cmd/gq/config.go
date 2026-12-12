@@ -280,6 +280,9 @@ func (c *config) checkValues() error {
 	if c.largeInts != "numbers" && c.largeInts != "strings" {
 		return usageErrorf("unknown -large-ints value %q; use numbers or strings", c.largeInts)
 	}
+	if c.set["diff"] && c.diffPath == "" {
+		return usageErrorf("-diff needs a file name")
+	}
 	switch {
 	case c.limit < 0:
 		return usageErrorf("-limit must be non-negative")

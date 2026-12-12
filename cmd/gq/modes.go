@@ -20,7 +20,7 @@ import (
 // execute opens the input and runs the selected mode, writing to out. color
 // reports whether color output is on.
 func execute(c *config, stdin io.Reader, out *bufio.Writer, color bool) error {
-	in, closeIn, err := c.open(c.file, stdin)
+	in, closeIn, err := c.openInput(stdin)
 	if err != nil {
 		return err
 	}
@@ -43,27 +43,35 @@ func execute(c *config, stdin io.Reader, out *bufio.Writer, color bool) error {
 	}
 }
 
-// open opens path, or stdin when path is empty, behind transparent
-// decompression. The returned func releases both. A stdin that is a
-// terminal is a usage error: nobody types a gob stream, so gq would only
-// sit waiting.
-func (c *config) open(path string, stdin io.Reader) (io.Reader, func(), error) {
-	opts := zipOptions(c.readLimit)
-	if path == "" {
-		if waitsForTyping(stdin) {
-			return nil, nil, usageErrorf("no input: pass -f FILE or pipe a gob stream")
-		}
-		r, err := decompress.Reader(stdin, opts...)
-		if err != nil {
-			return nil, nil, err
-		}
-		return r, func() { r.Close() }, nil
+// openInput opens the input, the -f file or else stdin, behind transparent
+// decompression. The returned func releases it. A stdin that is a terminal
+// is a usage error: nobody types a gob stream, so gq would only sit
+// waiting.
+func (c *config) openInput(stdin io.Reader) (io.Reader, func(), error) {
+	if c.file != "" {
+		return c.openFile(c.file)
 	}
+	if stdin == nil {
+		return nil, nil, errors.New("no input: stdin is not available")
+	}
+	if waitsForTyping(stdin) {
+		return nil, nil, usageErrorf("no input: pass -f FILE or pipe a gob stream")
+	}
+	r, err := decompress.Reader(stdin, zipOptions(c.readLimit)...)
+	if err != nil {
+		return nil, nil, err
+	}
+	return r, func() { r.Close() }, nil
+}
+
+// openFile opens the file at path behind transparent decompression. The
+// returned func releases both.
+func (c *config) openFile(path string) (io.Reader, func(), error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	r, err := decompress.Reader(f, opts...)
+	r, err := decompress.Reader(f, zipOptions(c.readLimit)...)
 	if err != nil {
 		f.Close()
 		return nil, nil, err
@@ -268,7 +276,7 @@ func runStats(c *config, stream *gobspect.Stream, out *bufio.Writer) error {
 // differing position is written as soon as it is found, so neither stream
 // is held in memory. A decode error therefore ends the output partway.
 func runDiff(c *config, ins *gobspect.Inspector, in io.Reader, out *bufio.Writer, color bool) error {
-	before, closeBefore, err := c.open(c.diffPath, nil)
+	before, closeBefore, err := c.openFile(c.diffPath)
 	if err != nil {
 		return fmt.Errorf("opening diff target: %w", err)
 	}
