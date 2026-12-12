@@ -6,6 +6,11 @@
 // Recognized formats: gzip, zstd, xz, bzip2, and zip. Anything else passes
 // through unchanged, so wrapping an uncompressed gob stream is harmless.
 //
+// A gzip or bzip2 file may hold several members, which are read as one
+// stream, and may end in zero bytes, the padding a tape or block device
+// adds, which read as the end of the stream, as GNU gzip and bzip2 read
+// them. Any other data after the last member is an error.
+//
 // An xz block declares the dictionary its decoder needs, and that size is a
 // ceiling: the decoder's buffer grows with the content, not with the header.
 // Reader refuses a block that declares more than 64 MiB, the dictionary of
@@ -27,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/ulikunitz/xz"
@@ -121,7 +127,8 @@ func Reader(r io.Reader, opts ...Option) (io.ReadCloser, error) {
 		if err != nil {
 			return nil, fmt.Errorf("opening gzip stream: %w", err)
 		}
-		return readCloser{r: gz, closers: []io.Closer{gz}}, nil
+		gz.Multistream(false)
+		return readCloser{r: &gzipMembers{z: gz, br: br}, closers: []io.Closer{gz}}, nil
 
 	case bytes.HasPrefix(head, magicZstd):
 		zr, err := zstd.NewReader(br)
@@ -138,7 +145,8 @@ func Reader(r io.Reader, opts ...Option) (io.ReadCloser, error) {
 		return io.NopCloser(xr), nil
 
 	case bytes.HasPrefix(head, magicBzip2):
-		return io.NopCloser(bzip2.NewReader(br)), nil
+		src := &lastBytes{br: br}
+		return io.NopCloser(&bzip2Streams{r: bzip2.NewReader(src), src: src}), nil
 
 	case bytes.HasPrefix(head, magicZip), bytes.HasPrefix(head, magicZipEmpty):
 		if ra, ok := r.(io.ReaderAt); ok && start >= 0 {
@@ -190,6 +198,120 @@ func zipEntry(ra io.ReaderAt, off, size int64) (io.ReadCloser, error) {
 		return nil, fmt.Errorf("opening zip entry %q: %w", entries[0].Name, err)
 	}
 	return rc, nil
+}
+
+// gzipMembers reads a gzip file member by member. After each member comes
+// another member, zero padding up to the end, or an error.
+type gzipMembers struct {
+	z   *gzip.Reader // in single-member mode, positioned in a member of br
+	br  *bufio.Reader
+	err error // sticky: io.EOF at the end, or the error that ended the read
+}
+
+func (g *gzipMembers) Read(p []byte) (int, error) {
+	for g.err == nil {
+		n, err := g.z.Read(p)
+		switch {
+		case err == io.EOF && n == 0:
+			g.err = g.nextMember()
+		case err == io.EOF:
+			return n, nil // the member's end returns 0, io.EOF on the next call
+		default:
+			return n, err
+		}
+	}
+	return 0, g.err
+}
+
+// nextMember starts the member that follows the one just read, or returns
+// io.EOF if only zero bytes remain.
+func (g *gzipMembers) nextMember() error {
+	if head, _ := g.br.Peek(len(magicGzip)); !bytes.Equal(head, magicGzip) {
+		if err := zeroTail(g.br); !errors.Is(err, errTrailingData) {
+			return err
+		}
+		return errors.New("gzip: trailing data after the last member is neither a member nor zero padding")
+	}
+	if err := g.z.Reset(g.br); err != nil {
+		return fmt.Errorf("opening gzip member: %w", err)
+	}
+	g.z.Multistream(false)
+	return nil
+}
+
+// bzip2Streams ends a bzip2 file at zero padding. compress/bzip2 reads
+// concatenated streams itself and expects EOF or the next stream's magic
+// after each; it reads two bytes to check, and fails at any others with
+// errContinuation. When those two bytes and everything after them are zero,
+// the file is padded, and the read ends cleanly.
+type bzip2Streams struct {
+	r   io.Reader // compress/bzip2, reading from src
+	src *lastBytes
+	err error // sticky: compress/bzip2 must not read on past a stream's end
+}
+
+// errContinuation is the error compress/bzip2 returns when the bytes after
+// a stream are neither EOF nor another stream's magic.
+const errContinuation = bzip2.StructuralError("bad magic value in continuation file")
+
+func (b *bzip2Streams) Read(p []byte) (int, error) {
+	if b.err != nil {
+		return 0, b.err
+	}
+	n, err := b.r.Read(p)
+	if err == nil {
+		return n, nil
+	}
+	if se, ok := errors.AsType[bzip2.StructuralError](err); ok && se == errContinuation &&
+		b.src.last == [2]byte{} && zeroTail(b.src.br) == io.EOF {
+		err = io.EOF
+	}
+	b.err = err
+	return n, err
+}
+
+// lastBytes is a byte reader that remembers the last two bytes read.
+// compress/bzip2 reads only through ReadByte when its source has one.
+type lastBytes struct {
+	br   *bufio.Reader
+	last [2]byte
+}
+
+func (l *lastBytes) ReadByte() (byte, error) {
+	c, err := l.br.ReadByte()
+	if err == nil {
+		l.last = [2]byte{l.last[1], c}
+	}
+	return c, err
+}
+
+func (l *lastBytes) Read(p []byte) (int, error) {
+	n, err := l.br.Read(p)
+	switch {
+	case n >= 2:
+		l.last = [2]byte(p[n-2 : n])
+	case n == 1:
+		l.last = [2]byte{l.last[1], p[0]}
+	}
+	return n, err
+}
+
+// errTrailingData is returned by zeroTail for a byte other than zero.
+var errTrailingData = errors.New("trailing data")
+
+// zeroTail reads r to its end. It returns io.EOF if every byte is zero,
+// errTrailingData at the first byte that is not, and any read error.
+func zeroTail(r io.Reader) error {
+	var buf [4096]byte
+	for {
+		n, err := r.Read(buf[:])
+		if slices.ContainsFunc(buf[:n], func(c byte) bool { return c != 0 }) {
+			return errTrailingData
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // readCloser pairs a reader with the closers that release its decompressor

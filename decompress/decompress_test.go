@@ -431,3 +431,70 @@ func TestReaderEndToEndGob(t *testing.T) {
 		})
 	}
 }
+
+// TestReaderZeroPadding verifies that zero bytes after the last gzip member
+// or bzip2 stream, the padding a tape or block device adds, read as the end
+// of the stream, as GNU gzip and bzip2 read them.
+func TestReaderZeroPadding(t *testing.T) {
+	zeros := func(n int) []byte { return make([]byte, n) }
+	cat := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	gz, bz := gzipBytes(t, payload), bzip2Bytes(t, payload)
+
+	tests := []struct {
+		name string
+		in   []byte
+		want []byte
+	}{
+		{name: "gzip, 512 zero bytes", in: cat(gz, zeros(512)), want: payload},
+		{name: "gzip, one zero byte", in: cat(gz, zeros(1)), want: payload},
+		{name: "gzip, two members then zeros", in: cat(gz, gz, zeros(100)), want: cat(payload, payload)},
+		{name: "gzip, empty member then zeros", in: cat(gzipBytes(t, nil), gz, zeros(8)), want: payload},
+		{name: "bzip2, 512 zero bytes", in: cat(bz, zeros(512)), want: payload},
+		{name: "bzip2, two zero bytes", in: cat(bz, zeros(2)), want: payload},
+		{name: "bzip2, two streams then zeros", in: cat(bz, bz, zeros(100)), want: cat(payload, payload)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, err := decompress.Reader(bytes.NewReader(tt.in))
+			require.NoError(t, err)
+			got, err := io.ReadAll(r)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+			assert.NoError(t, r.Close())
+		})
+	}
+}
+
+// TestReaderTrailingGarbage verifies that anything after the last gzip
+// member or bzip2 stream other than zero padding is an error, after the
+// content before it has been read.
+func TestReaderTrailingGarbage(t *testing.T) {
+	cat := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	gz, bz := gzipBytes(t, payload), bzip2Bytes(t, payload)
+
+	tests := []struct {
+		name    string
+		in      []byte
+		wantErr string
+	}{
+		{name: "gzip, text", in: cat(gz, []byte("junk")), wantErr: "gzip: trailing data"},
+		{name: "gzip, zeros then a byte", in: cat(gz, make([]byte, 600), []byte{1}), wantErr: "gzip: trailing data"},
+		{name: "gzip, half a magic", in: cat(gz, []byte{0x1f}), wantErr: "gzip: trailing data"},
+		{name: "gzip, a bad member", in: cat(gz, []byte{0x1f, 0x8b, 0xff, 0xff}), wantErr: "gzip"},
+		{name: "bzip2, text", in: cat(bz, []byte("junk")), wantErr: "bad magic value in continuation file"},
+		{name: "bzip2, zeros then a byte", in: cat(bz, make([]byte, 600), []byte{1}), wantErr: "bad magic value in continuation file"},
+		{name: "bzip2, a byte then zeros", in: cat(bz, []byte{1}, make([]byte, 600)), wantErr: "bad magic value in continuation file"},
+		{name: "bzip2, a zero then a byte then zeros", in: cat(bz, []byte{0, 1}, make([]byte, 600)), wantErr: "bad magic value in continuation file"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, err := decompress.Reader(bytes.NewReader(tt.in))
+			require.NoError(t, err)
+			got, err := io.ReadAll(r)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Equal(t, payload, got, "the content before the trailing data is read")
+			r.Close()
+		})
+	}
+}
