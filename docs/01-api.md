@@ -389,7 +389,7 @@ Each value message is decoded and discarded at once — only type information su
 
 :::examples schema-extract
 
-A `Schema` holds `TypeDecl` entries (name, kind, struct `FieldDecl` lists, target expressions for slices/maps/arrays, and annotations for opaque types) and renders several ways:
+A `Schema` holds `TypeDecl` entries (the declared name, the stream type ID behind it, kind, struct `FieldDecl` lists, target expressions for slices/maps/arrays, and annotations for opaque types) and renders several ways:
 
 ```go
 func (s *Schema) String() string
@@ -400,7 +400,7 @@ func (s *Schema) JSONIndent(prefix, indent string) ([]byte, error)
 func (s *Schema) TypeByName(name string) (*TypeDecl, bool)
 ```
 
-`String` produces a Go-style type declaration block. `SchemaWithColor` and `SchemaWithIndent` are the rendering options; `JSON` emits a machine-readable array of declarations for code generators and compatibility checkers. Names are escaped as `Format` escapes them when rendered, but stored raw in the `Schema`, so `TypeByName` and `query.SchemaAt` look them up exactly as the stream spells them.
+`String` produces a Go-style type declaration block. `SchemaWithColor` and `SchemaWithIndent` are the rendering options; `JSON` emits a machine-readable array of declarations for code generators and compatibility checkers. Names are escaped as `Format` escapes them when rendered, but stored raw in the `Schema`. `TypeByName` and `query.SchemaAt` look a type up by the name it is declared under, which is the stream's spelling of its gob name unless the schema had to give it another (below). A declaration's `ID` (`"id"` in the JSON) is the stream type ID behind it, the `GobTypeID` of its values, so a consumer holding a value can find the declaration it belongs to.
 
 If you already hold a `[]TypeInfo` (from `Stream.Types`), `FormatSchema` converts it directly:
 
@@ -408,7 +408,7 @@ If you already hold a `[]TypeInfo` (from `Stream.Types`), `FormatSchema` convert
 func FormatSchema(types []TypeInfo) *Schema
 ```
 
-Every named type is declared under its gob name. Anonymous composites, which gob names the way `reflect` prints them (`[]main.Item`, `map[string]*main.Node`), and anonymous struct literals are not declared; they are written inline, built from the type graph, so they refer to other types by their declared names (`[]Item`, `map[string]Node`). gob sends some struct and opaque types with no name at all: map key and element types, array element types, and the element types of slices of pointers, whenever the type is first reached that way. Each one gets a synthetic declaration, named after the type as it appears in its parent's reflect name (`zzKey` from `map[main.zzKey]string`) when that name is free, and `typeN`, after its type ID, otherwise. An anonymous composite that refers to itself, or whose inline form would be very long, is declared as `typeN` too. Each expression is computed once, so building a schema takes time proportional to the type table, whatever cycles a crafted stream defines.
+Every named type is declared under its gob name, including a generic instantiation, whose gob name lists its type arguments (`Box[interface {}]`). Different types can share a gob name, such as two `Item` types from different packages: the one with the lowest type ID keeps the name, each other is declared as `Item_71`, after its type ID, or as `typeN` when that name is another type's gob name, and every reference uses the declared name. Anonymous composites, which gob names the way `reflect` prints them (`[]main.Item`, `map[string]*main.Node`), and anonymous struct literals are not declared; they are written inline, built from the type graph, so they refer to other types by their declared names (`[]Item`, `map[string]Node`). gob sends some struct and opaque types with no name at all: map key and element types, array element types, and the element types of slices of pointers, whenever the type is first reached that way. Each one gets a synthetic declaration, named after the type as it appears in its parent's reflect name (`zzKey` from `map[main.zzKey]string`) when that name is free, and `typeN`, after its type ID, otherwise. An anonymous composite that refers to itself, or whose inline form would be very long, is declared as `typeN` too. Each expression is computed once, so building a schema takes time proportional to the type table, whatever cycles a crafted stream defines.
 
 ## Canonical keys
 

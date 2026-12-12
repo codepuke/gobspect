@@ -3,10 +3,13 @@ package gobspect_test
 import (
 	"bytes"
 	"encoding/gob"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/codepuke/gobspect"
+	"github.com/codepuke/gobspect/query"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -330,4 +333,154 @@ func TestSchema_GenericInstantiations(t *testing.T) {
 	assert.Equal(t, "schemaList[interface {}]", holder.Fields[0].Type)
 	assert.Equal(t, "schemaPage[string,interface {}]", holder.Fields[1].Type)
 	assert.Equal(t, "schemaBox[struct { X int }]", holder.Fields[2].Type)
+}
+
+// duplicateNameTypes is the type table gob sends for an Order{Items []Item}
+// and an Invoice{Lines []Item} whose Item types are different types of the
+// same name, declared in different packages or functions.
+func duplicateNameTypes() []gobspect.TypeInfo {
+	ref := func(id int) *gobspect.TypeRef { return &gobspect.TypeRef{ID: id} }
+	return []gobspect.TypeInfo{
+		{ID: 64, Name: "Order", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "Items", TypeID: 66}}},
+		{ID: 65, Name: "Item", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "A", TypeID: 2}}},
+		{ID: 66, Name: "[]main.Item", Kind: gobspect.TypeSlice, Elem: ref(65)},
+		{ID: 70, Name: "Invoice", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "Lines", TypeID: 72}}},
+		{ID: 71, Name: "Item", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "B", TypeID: 6}}},
+		{ID: 72, Name: "[]main.Item", Kind: gobspect.TypeSlice, Elem: ref(71)},
+	}
+}
+
+// TestFormatSchema_DuplicateNames checks that two types with the same gob
+// name get distinct declarations: the lower ID keeps the name, the other is
+// declared as name_ID, and each reference uses the declaration it means.
+// Both used to be declared as "Item", and both fields read []Item.
+func TestFormatSchema_DuplicateNames(t *testing.T) {
+	t.Parallel()
+	schema := gobspect.FormatSchema(duplicateNameTypes())
+	assert.Equal(t, strings.Join([]string{
+		"type Invoice struct {",
+		"  Lines  []Item_71",
+		"}",
+		"",
+		"type Item struct {",
+		"  A  int",
+		"}",
+		"",
+		"type Item_71 struct {",
+		"  B  string",
+		"}",
+		"",
+		"type Order struct {",
+		"  Items  []Item",
+		"}",
+	}, "\n"), schema.String())
+
+	item, ok := schema.TypeByName("Item")
+	require.True(t, ok)
+	assert.Equal(t, 65, item.ID)
+	other, ok := schema.TypeByName("Item_71")
+	require.True(t, ok)
+	assert.Equal(t, 71, other.ID)
+
+	for _, tt := range []struct{ root, path, want string }{
+		{"Order", "Items.0.A", "int"},
+		{"Invoice", "Lines.0.B", "string"},
+		{"Item_71", "B", "string"},
+	} {
+		p, err := query.Parse(tt.path)
+		require.NoError(t, err)
+		got, err := query.SchemaAt(schema, tt.root, p)
+		require.NoError(t, err, "%s %s", tt.root, tt.path)
+		assert.Equal(t, tt.want, got, "%s %s", tt.root, tt.path)
+	}
+	p, err := query.Parse("Lines.0.A")
+	require.NoError(t, err)
+	_, err = query.SchemaAt(schema, "Invoice", p)
+	assert.Error(t, err, "Invoice's Item has no field A")
+}
+
+// TestFormatSchema_DuplicateNameFallback checks that a duplicate whose
+// name_ID is itself a type's gob name falls back to typeN: gob names take
+// precedence.
+func TestFormatSchema_DuplicateNameFallback(t *testing.T) {
+	t.Parallel()
+	types := append(duplicateNameTypes(),
+		gobspect.TypeInfo{ID: 80, Name: "Item_71", Kind: gobspect.TypeStruct})
+	schema := gobspect.FormatSchema(types)
+	invoice, ok := schema.TypeByName("Invoice")
+	require.True(t, ok)
+	assert.Equal(t, "[]type71", invoice.Fields[0].Type)
+	decl, ok := schema.TypeByName("Item_71")
+	require.True(t, ok)
+	assert.Equal(t, 80, decl.ID)
+	decl, ok = schema.TypeByName("type71")
+	require.True(t, ok)
+	assert.Equal(t, 71, decl.ID)
+}
+
+// TestSchema_DuplicateNamesFromEncoder checks the same for a stream a real
+// encoder writes, holding two function-local types named Item.
+func TestSchema_DuplicateNamesFromEncoder(t *testing.T) {
+	t.Parallel()
+	order := func() any {
+		type Item struct{ A int }
+		type Order struct{ Items []Item }
+		return Order{Items: []Item{{1}}}
+	}
+	invoice := func() any {
+		type Item struct{ B string }
+		type Invoice struct{ Lines []Item }
+		return Invoice{Lines: []Item{{"x"}}}
+	}
+	var buf bytes.Buffer
+	enc := gob.NewEncoder(&buf)
+	require.NoError(t, enc.Encode(order()))
+	require.NoError(t, enc.Encode(invoice()))
+	s := gobspect.New().Stream(&buf)
+	schema, err := s.Schema()
+	require.NoError(t, err)
+
+	var ids []int
+	for _, ti := range s.Types() {
+		if ti.Name == "Item" {
+			ids = append(ids, ti.ID)
+		}
+	}
+	require.Len(t, ids, 2)
+	lo, hi := min(ids[0], ids[1]), max(ids[0], ids[1])
+	hiName := fmt.Sprintf("Item_%d", hi)
+
+	item, ok := schema.TypeByName("Item")
+	require.True(t, ok)
+	assert.Equal(t, lo, item.ID)
+	other, ok := schema.TypeByName(hiName)
+	require.True(t, ok)
+	assert.Equal(t, hi, other.ID)
+
+	refs := map[string]string{}
+	for _, d := range schema.Types {
+		for _, f := range d.Fields {
+			refs[d.Name+"."+f.Name] = f.Type
+		}
+	}
+	assert.ElementsMatch(t, []string{"[]Item", "[]" + hiName}, []string{refs["Order.Items"], refs["Invoice.Lines"]})
+	assert.NotEqual(t, refs["Order.Items"], refs["Invoice.Lines"])
+}
+
+// TestSchema_JSONIncludesID checks that each declaration's JSON names the
+// stream type ID behind it.
+func TestSchema_JSONIncludesID(t *testing.T) {
+	t.Parallel()
+	out, err := gobspect.FormatSchema(duplicateNameTypes()).JSON()
+	require.NoError(t, err)
+	var decls []struct {
+		Name string `json:"name"`
+		ID   int    `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(out, &decls))
+	got := map[string]int{}
+	for _, d := range decls {
+		got[d.Name] = d.ID
+	}
+	assert.Equal(t, map[string]int{"Invoice": 70, "Item": 65, "Item_71": 71, "Order": 64}, got)
 }

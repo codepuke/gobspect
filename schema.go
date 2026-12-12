@@ -21,7 +21,13 @@ type Schema struct {
 
 // TypeDecl represents a top-level type declaration in the schema.
 type TypeDecl struct {
-	Name       string
+	// Name is the name the type is declared under: its gob name, or, for a
+	// type gob sent without one or under a name another type has, the
+	// synthetic name [FormatSchema] gave it.
+	Name string
+	// ID is the stream type ID of the declared type, the GobTypeID of its
+	// values, which [Stream.TypeByID] resolves.
+	ID         int
 	Kind       TypeKind
 	Fields     []FieldDecl // Populated if Kind is TypeStruct
 	TargetType string      // Target expression for slices, maps, arrays
@@ -55,7 +61,11 @@ func SchemaWithIndent(indent string) SchemaFormatOption {
 // FormatSchema converts a []TypeInfo slice into an AST-based *Schema with one
 // declaration per type a reader of the schema needs to know about.
 //
-// Every type the stream names is declared under its gob name. Reflect-style
+// Every type the stream names is declared under its gob name. Different
+// types can share a name, such as two Item types from different packages:
+// the one with the lowest type ID keeps the name, and each other is declared
+// as "Item_71", after its type ID, or as "typeN" when that name is a gob
+// name too. Every reference uses the declared name. Reflect-style
 // names of anonymous composites ("[]main.Item", "map[string]*main.Node") and
 // anonymous struct literals are not declared; they are written inline, built
 // from the type graph, so they refer to other types by the names those are
@@ -122,12 +132,13 @@ func (s *Schema) JSONIndent(prefix, indent string) ([]byte, error) {
 }
 
 // schemaJSONPayload builds the ordered map shape we serialize. Each type
-// appears as {name, kind, fields?, target?, annotation?}.
+// appears as {name, id, kind, fields?, target?, annotation?}.
 func schemaJSONPayload(s *Schema) []map[string]any {
 	out := make([]map[string]any, 0, len(s.Types))
 	for _, t := range s.Types {
 		entry := map[string]any{
 			"name": t.Name,
+			"id":   t.ID,
 			"kind": t.Kind.String(),
 		}
 		switch t.Kind {
@@ -151,7 +162,8 @@ func schemaJSONPayload(s *Schema) []map[string]any {
 	return out
 }
 
-// TypeByName locates a top-level type declaration by its name.
+// TypeByName locates a top-level type declaration by the name it is
+// declared under (see [FormatSchema]).
 func (s *Schema) TypeByName(name string) (*TypeDecl, bool) {
 	for i := range s.Types {
 		if s.Types[i].Name == name {
@@ -281,12 +293,21 @@ func (b *schemaBuilder) build() *Schema {
 	slices.SortFunc(named, func(a, c TypeInfo) int {
 		return cmp.Or(strings.Compare(a.Name, c.Name), cmp.Compare(a.ID, c.ID))
 	})
+	// The lowest ID keeps a name several types share. Every gob name is
+	// taken before the others are renamed, so a renamed type never takes
+	// the name of a type that has it on the wire.
+	var renamed []TypeInfo
 	for _, ti := range named {
-		b.declName[ti.ID] = ti.Name
-		if _, dup := b.taken[ti.Name]; !dup {
-			b.taken[ti.Name] = ti.ID
+		if _, dup := b.taken[ti.Name]; dup {
+			renamed = append(renamed, ti)
+			continue
 		}
+		b.declName[ti.ID] = ti.Name
+		b.taken[ti.Name] = ti.ID
 		b.queue = append(b.queue, ti.ID)
+	}
+	for _, ti := range renamed {
+		b.declareAs(ti.ID, ti.Name+"_"+strconv.Itoa(ti.ID))
 	}
 
 	// Name hints come from the reflect names of anonymous composites.
@@ -365,7 +386,7 @@ func (b *schemaBuilder) hint(id int, name string) {
 // decl builds the declaration of the declared type id.
 func (b *schemaBuilder) decl(id int) TypeDecl {
 	ti := b.byID[id]
-	d := TypeDecl{Name: b.declName[id], Kind: ti.Kind}
+	d := TypeDecl{Name: b.declName[id], ID: id, Kind: ti.Kind}
 	switch ti.Kind {
 	case TypeStruct:
 		for _, f := range ti.Fields {
@@ -494,6 +515,12 @@ func (b *schemaBuilder) declare(id int, hint string) string {
 		short, _ := unqualifiedTypeName(hint)
 		candidates = append(candidates, short, hint)
 	}
+	return b.declareAs(id, candidates...)
+}
+
+// declareAs declares the type id under the first of candidates that is
+// free, or else "typeN", and returns the name.
+func (b *schemaBuilder) declareAs(id int, candidates ...string) string {
 	candidates = append(candidates, "type"+strconv.Itoa(id))
 	name := ""
 	for _, c := range candidates {
