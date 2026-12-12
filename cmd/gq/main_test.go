@@ -482,6 +482,38 @@ func TestRun_SumMinMaxAvg(t *testing.T) {
 	}
 }
 
+// TestRun_AggregateFanOutPath verifies that an aggregation path that fans
+// out, through a wildcard or recursive descent, aggregates every value it
+// reaches, as matching those values with the query does.
+func TestRun_AggregateFanOutPath(t *testing.T) {
+	type item struct{ Price int }
+	type order struct{ Items []item }
+	raw := encodeStream(t,
+		order{Items: []item{{1}, {10}}},
+		order{Items: []item{{100}, {1000}}},
+	)
+
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "query fans out", args: []string{"-sum", "Price", ".Items.*"}, want: "1111\n"},
+		{name: "wildcard path", args: []string{"-sum", "Items.*.Price"}, want: "1111\n"},
+		{name: "recursive descent", args: []string{"-sum", "..Price"}, want: "1111\n"},
+		{name: "max", args: []string{"-max", "Items.*.Price"}, want: "1000\n"},
+		{name: "avg divides by the numbers", args: []string{"-avg", "..Price"}, want: "277.75\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			exitCode := run(tt.args, bytes.NewReader(raw.Bytes()), &stdout, &stderr)
+			require.Equal(t, exitOK, exitCode, "stderr: %s", stderr.String())
+			assert.Equal(t, tt.want, stdout.String())
+		})
+	}
+}
+
 // encodeStream mirrors the helper used elsewhere but kept local since main_test
 // already imports encoding/gob.
 func encodeStream(t *testing.T, vals ...any) *bytes.Buffer {

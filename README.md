@@ -477,7 +477,7 @@ if !matched { ... } // nothing matched the query
 
 `Pipeline.Results` returns the results as an `iter.Seq2[gobspect.Value, error]`. `Run` delivers them to any `Sink` func, `RunRender` writes them in gq's `pretty`/`json`/`jsonl` formats, and `RunTabular` feeds a `tabular.Printer`, sorting per struct-type partition automatically when the printer is in partition mode. An `Index` past the end of the stream is an error matching `gq.ErrIndexOutOfRange`.
 
-`gq.Aggregate` reduces a result sequence numerically (`count`, `sum`, `min`, `max`, `avg`), so every pipeline stage applies first. Integers stay exact across the whole `int64` and `uint64` range; the result falls back to `float64` only when a float takes part or a sum outgrows 64 bits:
+`gq.Aggregate` reduces a result sequence numerically (`count`, `sum`, `min`, `max`, `avg`), so every pipeline stage applies first. The value path picks the numbers out of each result, every value it resolves to, so `Items.*.Price` or `..Price` aggregates every match. Integers stay exact across the whole `int64` and `uint64` range; the result falls back to `float64` only when a float takes part or a sum outgrows 64 bits:
 
 ```go
 res, err := gq.Aggregate(pipeline.Results(stream), gq.OpSum, pricePath)

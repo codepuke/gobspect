@@ -304,6 +304,8 @@ gq -sum Quantity -f demo_data.gob '.Items.*'           # 25169
 gq -avg Price -f demo_data.gob '[Status=shipped].Items.*'
 ```
 
+An aggregation path that fans out (`Items.*.Price`, `..Price`) contributes every value it reaches, each node once: `gq -sum '..Price' -f demo_data.gob` prints the same total as `gq -sum Price -f demo_data.gob '.Items.*'`, 223358.07999999897. `-avg` divides by the number of values aggregated.
+
 These are single-pass over the stream and never materialise the full match set in memory. The path given to `-sum`, `-min`, `-max` or `-avg` must reach an integer or a float: a string, a time or an opaque number such as a decimal is a usage error (exit 2).
 
 Gob omits zero-valued fields on the wire, so a match whose aggregation path is absent (an encoded zero) is skipped: `-avg` divides by the count of present values only, and `-min`/`-max` never see the omitted zeros.

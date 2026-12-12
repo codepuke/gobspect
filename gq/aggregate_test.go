@@ -263,6 +263,52 @@ func TestAggregateValuePathMissTolerated(t *testing.T) {
 	assert.Equal(t, int64(2), res.Count, "both top-level values match the identity path")
 }
 
+type fanItem struct{ Price float64 }
+
+type fanOrder struct {
+	Items []fanItem
+	Price float64 // a Price above the items, for recursive descent
+}
+
+// TestAggregateFanOutPath verifies that a value path that fans out, through
+// a wildcard, a filter or recursive descent, aggregates every number it
+// resolves to, each node once, while Count stays the number of results.
+func TestAggregateFanOutPath(t *testing.T) {
+	stream := func() *gobspect.Stream {
+		return streamOf(t,
+			fanOrder{Items: []fanItem{{1}, {10}}},
+			fanOrder{Items: []fanItem{{100}, {1000}}, Price: 0.5},
+			fanOrder{}, // no items, no numbers
+		)
+	}
+
+	tests := []struct {
+		name      string
+		match     string
+		op        gq.AggregateOp
+		valuePath string
+		want      string
+		wantCount int64
+	}{
+		{name: "sum through a wildcard", op: gq.OpSum, valuePath: "Items.*.Price", want: "1111", wantCount: 3},
+		{name: "sum through recursive descent", op: gq.OpSum, valuePath: "..Price", want: "1111.5", wantCount: 3},
+		{name: "sum through a filter", op: gq.OpSum, valuePath: "Items[Price>5].Price", want: "1110", wantCount: 3},
+		{name: "min through a wildcard", op: gq.OpMin, valuePath: "Items.*.Price", want: "1", wantCount: 3},
+		{name: "max through a wildcard", op: gq.OpMax, valuePath: "Items.*.Price", want: "1000", wantCount: 3},
+		{name: "avg divides by the numbers", op: gq.OpAvg, valuePath: "Items.*.Price", want: "277.75", wantCount: 3},
+		{name: "count counts results", op: gq.OpCount, valuePath: "Items.*.Price", want: "3", wantCount: 3},
+		{name: "same as matching the items", match: ".Items.*", op: gq.OpSum, valuePath: "Price", want: "1111", wantCount: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := aggregate(t, stream(), mustPath(t, tt.match), tt.op, mustPath(t, tt.valuePath))
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, res.String())
+			assert.Equal(t, tt.wantCount, res.Count)
+		})
+	}
+}
+
 // TestAggregateNestedInterfaceTarget verifies the numeric target unwraps
 // nested interface layers. The pre-extraction gq copy peeled one layer only —
 // the same defect class fixed in Equal/CompareValues for v0.2.3.

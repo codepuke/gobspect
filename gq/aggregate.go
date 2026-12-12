@@ -89,7 +89,7 @@ const (
 // AggregateResult is the outcome of one [Aggregate] call.
 type AggregateResult struct {
 	Op    AggregateOp
-	Count int64 // results seen; also the result value for OpCount
+	Count int64 // results seen, not numbers; also the result value for OpCount
 
 	// Valid reports whether a numeric result exists. It is false for OpMin,
 	// OpMax, and OpAvg over zero numeric values, in which case String
@@ -126,11 +126,15 @@ func (r AggregateResult) String() string {
 // [Pipeline.Results], so the pipeline's query, index, sort, offset and
 // limit all apply before the reduction.
 //
-// For numeric ops, value selects the number within each result: an empty
-// (zero) Path uses the result itself, and a non-empty Path takes the first
-// resolution only, so the arithmetic stays well-defined; results where the
-// path resolves to nothing are skipped. Interface wrappers around the target
-// are unwrapped through every nested layer.
+// For numeric ops, value selects the numbers within each result: an empty
+// (zero) Path uses the result itself, and a non-empty Path contributes every
+// value it resolves to, as [query.AllPathSeq] finds them. A path that fans
+// out, through a wildcard (Items.*.Price), a filter or recursive descent
+// (..Price), therefore aggregates every match, and each node once. A result
+// where the path resolves to nothing contributes nothing. Count is the
+// number of results, not of numbers: OpAvg divides by the numbers
+// aggregated. Interface wrappers around a target are unwrapped through
+// every nested layer.
 //
 // Integers are reduced exactly across the whole int64 and uint64 range: a
 // sum, minimum or maximum that fits int64 or uint64 is reported exactly,
@@ -152,24 +156,16 @@ func Aggregate(results iter.Seq2[gobspect.Value, error], op AggregateOp, value q
 		if op == OpCount {
 			continue
 		}
-		target := result
-		if !value.IsEmpty() {
-			// Apply the numeric path to the result; take only the first
-			// resolution so arithmetic stays well-defined.
-			r, ok := query.GetPath(result, value)
+		for target := range query.AllPathSeq(result, value) {
+			i, f, isInt, ok := toNumeric(target)
 			if !ok {
-				continue
+				return AggregateResult{}, fmt.Errorf("%w: %s", ErrNonNumeric, kindOf(target))
 			}
-			target = r
-		}
-		i, f, isInt, ok := toNumeric(target)
-		if !ok {
-			return AggregateResult{}, fmt.Errorf("%w: %s", ErrNonNumeric, kindOf(target))
-		}
-		if isInt {
-			acc.pushInt(i)
-		} else {
-			acc.pushFloat(f)
+			if isInt {
+				acc.pushInt(i)
+			} else {
+				acc.pushFloat(f)
+			}
 		}
 	}
 
