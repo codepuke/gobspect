@@ -62,13 +62,16 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-// run executes one gq invocation and returns its exit code. All output goes
-// through a single buffered writer over stdout, flushed once at the end; the
-// first error writing stdout decides the exit code.
+// run executes one gq invocation and returns its exit code. All output,
+// -h's included, goes through a single buffered writer over stdout, flushed
+// once at the end; the first error writing stdout decides the exit code.
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	c, err := parseConfig(args, stdout, stderr)
+	sink := &stdoutTracker{w: stdout}
+	out := bufio.NewWriterSize(sink, 64<<10)
+	c, err := parseConfig(args, out, stderr)
 	if err != nil {
-		return exitStatus(err, nil, exitFailure, stderr)
+		out.Flush() // -h's usage; a failure is recorded in sink.err
+		return exitStatus(err, sink.err, exitFailure, stderr)
 	}
 
 	color := c.color
@@ -78,8 +81,6 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 
-	sink := &stdoutTracker{w: stdout}
-	out := bufio.NewWriterSize(sink, 64<<10)
 	err = execute(c, stdin, out, color)
 	out.Flush() // the single flush point; a failure is recorded in sink.err
 	return exitStatus(err, sink.err, c.failCode(), stderr)

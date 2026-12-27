@@ -623,6 +623,32 @@ func TestRun_HelpExitsZero(t *testing.T) {
 	assert.Empty(t, stderr.String())
 }
 
+// TestRun_HelpWriteError verifies that -h fails when its output cannot be
+// written, as gq -h > /dev/full must, while a closed pipe, as with head(1),
+// is no error.
+func TestRun_HelpWriteError(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		err        error
+		wantExit   int
+		wantStderr string
+	}{
+		{name: "disk full", err: syscall.ENOSPC, wantExit: exitFailure, wantStderr: "gq: no space left on device\n"},
+		{name: "broken pipe", err: syscall.EPIPE, wantExit: exitOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var stderr bytes.Buffer
+			exitCode := run([]string{"-h"}, strings.NewReader(""), &errorWriter{err: tt.err}, &stderr)
+
+			assert.Equal(t, tt.wantExit, exitCode)
+			assert.Equal(t, tt.wantStderr, stderr.String())
+		})
+	}
+}
+
 // TestRun_BadFlagExitsTwo verifies that an unknown flag prints the error,
 // the usage line and a pointer to -h on stderr, not the whole flag list,
 // and exits 2.
