@@ -17,6 +17,7 @@ import (
 const (
 	shapeEnv    = "GOBSPECT_GEN_SHAPE"    // encode one shape to stdout
 	fixturesEnv = "GOBSPECT_GEN_FIXTURES" // write the fixtures to this directory
+	floatsEnv   = "GOBSPECT_GEN_FLOATS"   // encode random big.Floats from this seed to stdout
 )
 
 func TestMain(m *testing.M) {
@@ -26,6 +27,8 @@ func TestMain(m *testing.M) {
 		err = encodeShape(os.Stdout, os.Getenv(shapeEnv))
 	case os.Getenv(fixturesEnv) != "":
 		err = generate(os.Getenv(fixturesEnv))
+	case os.Getenv(floatsEnv) != "":
+		err = encodeFloats(os.Stdout, os.Getenv(floatsEnv))
 	default:
 		os.Exit(m.Run())
 	}

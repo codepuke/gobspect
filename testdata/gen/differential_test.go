@@ -3,10 +3,17 @@ package main
 import (
 	"bytes"
 	"encoding/gob"
+	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"math/rand/v2"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -188,7 +195,6 @@ func TestDifferential_BigFloat(t *testing.T) {
 		big.NewFloat(0), big.NewFloat(math.Copysign(0, -1)), big.NewFloat(math.Inf(1)), big.NewFloat(math.Inf(-1)),
 		big.NewFloat(math.MaxFloat64), big.NewFloat(math.SmallestNonzeroFloat64),
 	}
-	modes := []big.RoundingMode{big.ToNearestEven, big.ToNearestAway, big.ToZero, big.AwayFromZero, big.ToNegativeInf, big.ToPositiveInf}
 	for range 1000 {
 		f := math.Float64frombits(rng.Uint64())
 		if math.IsNaN(f) {
@@ -199,16 +205,7 @@ func TestDifferential_BigFloat(t *testing.T) {
 	// Every float64 renders in decimal, as the documentation promises.
 	checkRendering(t, "math/big.Float", values, ignoreRaw(func(f *big.Float) string { return f.Text('f', -1) }))
 
-	values = values[:0]
-	for range 1000 {
-		// Precisions up to and past the 4096-bit limit, exponents up to and
-		// past ±1100, and mantissas of any length the precision allows.
-		prec := 1 + uint(rng.IntN(4200))
-		mant := randInt(rng, rng.IntN(int(prec/8)+2))
-		f := new(big.Float).SetPrec(prec).SetMode(modes[rng.IntN(len(modes))]).SetInt(mant)
-		f.SetMantExp(f, rng.IntN(2400)-1200-f.MantExp(nil))
-		values = append(values, f)
-	}
+	values = randFloats(rng, 1000)
 	checkRendering(t, "math/big.Float", values, func(f *big.Float, raw []byte) string {
 		if floatInDecimal(f, len(raw)) {
 			return f.Text('f', -1)
@@ -217,10 +214,140 @@ func TestDifferential_BigFloat(t *testing.T) {
 	})
 }
 
+// randFloats returns n random big.Floats: precisions up to and past the
+// 4096-bit limit, exponents up to and past ±1100, mantissas of any length
+// the precision allows, and every rounding mode.
+func randFloats(rng *rand.Rand, n int) []*big.Float {
+	modes := []big.RoundingMode{big.ToNearestEven, big.ToNearestAway, big.ToZero, big.AwayFromZero, big.ToNegativeInf, big.ToPositiveInf}
+	values := make([]*big.Float, 0, n)
+	for range n {
+		prec := 1 + uint(rng.IntN(4200))
+		mant := randInt(rng, rng.IntN(int(prec/8)+2))
+		f := new(big.Float).SetPrec(prec).SetMode(modes[rng.IntN(len(modes))]).SetInt(mant)
+		f.SetMantExp(f, rng.IntN(2400)-1200-f.MantExp(nil))
+		values = append(values, f)
+	}
+	return values
+}
+
+// floatRecord is a big.Float as a 32-bit program writes it, for
+// TestDifferential_BigFloat32Bit, with its own renderings of it.
+type floatRecord struct {
+	V     any        // the value in an interface, named by gob.Register
+	P     *big.Float // the value in a pointer field, unnamed
+	Text  string     // Text('f', -1)
+	Hex   string     // Text('x', -1)
+	Exact string     // Text('p', 0), exact, to rebuild the value
+	Prec  uint
+}
+
+// encodeFloats writes a floatRecord for each of a set of big.Floats, random
+// ones from seed among them, for TestDifferential_BigFloat32Bit. It runs in
+// a child built for GOARCH=386.
+func encodeFloats(w io.Writer, seed string) error {
+	n, err := strconv.ParseUint(seed, 10, 64)
+	if err != nil {
+		return fmt.Errorf("parsing seed: %w", err)
+	}
+	if runtime.GOARCH != "386" {
+		return fmt.Errorf("running on %s, want 386", runtime.GOARCH)
+	}
+	register()
+	rng := rand.New(rand.NewPCG(n, 0))
+	values := []*big.Float{
+		big.NewFloat(0), big.NewFloat(math.Copysign(0, -1)), big.NewFloat(math.Inf(1)), big.NewFloat(math.Inf(-1)),
+		big.NewFloat(1.5).SetPrec(24), big.NewFloat(math.MaxFloat64), big.NewFloat(math.SmallestNonzeroFloat64),
+		new(big.Float).SetPrec(200).Quo(big.NewFloat(1), big.NewFloat(3)),
+	}
+	values = append(values, randFloats(rng, 2000)...)
+	enc := gob.NewEncoder(w)
+	for _, f := range values {
+		rec := floatRecord{V: f, P: f, Text: f.Text('f', -1), Hex: f.Text('x', -1), Exact: f.Text('p', 0), Prec: f.Prec()}
+		if err := enc.Encode(&rec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TestDifferential_BigFloat32Bit builds this test binary for GOARCH=386 and
+// has it encode random big.Floats. On a 32-bit platform a big.Float's
+// mantissa is whole 32-bit words, which big.Float.GobDecode on a 64-bit
+// platform rejects when there is an odd number of them. gobspect must render
+// each value as the 32-bit program's big.Float does, under the rendering
+// budget of the blob padded to whole 64-bit words, whether it is named
+// through an interface or recognized by its content in a pointer field. The
+// test is skipped where a 386 binary cannot be built or run.
+func TestDifferential_BigFloat32Bit(t *testing.T) {
+	t.Parallel()
+	bin := filepath.Join(t.TempDir(), "gen386.test")
+	build := exec.Command("go", "test", "-c", "-o", bin, ".")
+	build.Env = append(os.Environ(), "GOARCH=386", "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Skipf("cannot build for GOARCH=386: %v\n%s", err, out)
+	}
+	seed := rand.Uint64()
+	t.Logf("seed %d", seed)
+	cmd := exec.Command(bin)
+	cmd.Env = append(os.Environ(), floatsEnv+"="+strconv.FormatUint(seed, 10))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Start(); err != nil {
+		t.Skipf("cannot run a GOARCH=386 binary: %v", err)
+	}
+	require.NoError(t, cmd.Wait(), "386 child: %s", stderr.String())
+
+	vals, err := ins.Stream(&stdout).Collect()
+	require.NoError(t, err)
+	require.Greater(t, len(vals), 2000)
+	odd := 0
+	for i, v := range vals {
+		rec := v.(gobspect.StructValue)
+		strs := map[string]string{}
+		var prec uint
+		var opaques []gobspect.OpaqueValue
+		for _, f := range rec.Fields {
+			switch fv := gobspect.Unwrap(f.Value).(type) {
+			case gobspect.StringValue:
+				strs[f.Name] = fv.V
+			case gobspect.UintValue:
+				prec = uint(fv.V)
+			case gobspect.OpaqueValue:
+				opaques = append(opaques, fv)
+			}
+		}
+		require.Len(t, opaques, 2, "record %d", i)
+		require.NotZero(t, prec, "record %d", i)
+		f, _, err := big.ParseFloat(strs["Exact"], 0, prec, big.ToNearestEven)
+		require.NoError(t, err, "record %d: %q", i, strs["Exact"])
+		raw := opaques[0].Raw
+		size := len(raw)
+		if m := len(raw) - 10; m > 0 && m%8 != 0 {
+			odd++
+			size += 4
+		}
+		want := strs["Hex"]
+		if floatInDecimal(f, size) {
+			want = strs["Text"]
+		}
+		if want == "" {
+			want = "0" // a zero-valued string field is not sent
+		}
+		for j, ov := range opaques {
+			assert.Equal(t, raw, ov.Raw, "record %d", i)
+			assert.Equal(t, want, ov.Decoded, "record %d, raw %x: %s", i, ov.Raw, ov.DecodeErr)
+			assert.Equal(t, "math/big.Float", ov.DecodedBy, "record %d", i)
+			assert.Equal(t, j == 1, ov.Guessed, "record %d: only the pointer field is a guess", i)
+		}
+	}
+	assert.Greater(t, odd, 500, "too few blobs with an odd number of 32-bit words to tell")
+}
+
 // floatInDecimal is the rule docs/02-opaque-types.md gives for rendering a
 // big.Float in decimal rather than in hexadecimal: an exponent within ±1100,
 // a precision of at most 4096 bits, and, with f = prec - exp, a work
-// estimate f × max(prec, f) of at most 77,824 per byte of the blob.
+// estimate f × max(prec, f) of at most 77,824 per byte of the blob, its
+// mantissa counted in whole 64-bit words.
 func floatInDecimal(x *big.Float, blobLen int) bool {
 	if x.IsInf() || x.Sign() == 0 {
 		return true
