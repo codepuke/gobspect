@@ -37,6 +37,11 @@ type Pipeline struct {
 	// selects only the first top-level value; use -1 (or [IndexAll]) for the
 	// common match-everything case. An Index past the end of the stream is
 	// an error matching [ErrIndexOutOfRange].
+	//
+	// Index counts stream positions: under [gobspect.WithSkipCorruptValues]
+	// a skipped value keeps its position, so it does not shift the values
+	// after it, and an Index naming it is an error matching
+	// [ErrIndexSkipped].
 	Index int
 
 	// Offset skips the first N results after sorting.
@@ -62,6 +67,11 @@ const IndexAll = -1
 // ErrIndexOutOfRange is wrapped into the error a [Pipeline] reports when its
 // Index names a top-level value past the end of the stream.
 var ErrIndexOutOfRange = errors.New("index out of range")
+
+// ErrIndexSkipped is wrapped into the error a [Pipeline] reports when its
+// Index names a value the stream skipped as corrupt, under
+// [gobspect.WithSkipCorruptValues].
+var ErrIndexSkipped = errors.New("index names a skipped value")
 
 // SinkError wraps an error returned by a [Sink], distinguishing output
 // failures from stream decode failures. Error reports the underlying error's
@@ -99,10 +109,20 @@ func (p Pipeline) results(s *gobspect.Stream, matched *bool) iter.Seq2[gobspect.
 // the selected top-level values, in stream order.
 func (p Pipeline) matches(s *gobspect.Stream, matched *bool) iter.Seq2[gobspect.Value, error] {
 	return func(yield func(gobspect.Value, error) bool) {
-		n := 0 // top-level values seen
+		// n counts stream positions, skipped values included: the values
+		// skipped before each one yielded are the growth of SkipCount.
+		n, skips := 0, s.SkipCount()
+		skipped := func() bool { // counts new skips; reports whether Index is one
+			n, skips = n+s.SkipCount()-skips, s.SkipCount()
+			return p.Index >= 0 && p.Index < n
+		}
 		for v, err := range s.Values() {
 			if err != nil {
 				yield(nil, err)
+				return
+			}
+			if skipped() {
+				yield(nil, fmt.Errorf("%w: value %d is corrupt and was skipped", ErrIndexSkipped, p.Index))
 				return
 			}
 			n++
@@ -119,7 +139,11 @@ func (p Pipeline) matches(s *gobspect.Stream, matched *bool) iter.Seq2[gobspect.
 				return // the selected value is done; leave the rest unread
 			}
 		}
-		if p.Index >= 0 {
+		switch {
+		case p.Index < 0:
+		case skipped():
+			yield(nil, fmt.Errorf("%w: value %d is corrupt and was skipped", ErrIndexSkipped, p.Index))
+		default:
 			yield(nil, fmt.Errorf("%w: index %d, stream has %d values", ErrIndexOutOfRange, p.Index, n))
 		}
 	}

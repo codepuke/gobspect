@@ -368,9 +368,10 @@ func (c *config) selectMode() error {
 // universalFlags have an effect in every mode: input selection, decode
 // behavior, and the mode selectors themselves. -no-color is universal
 // because its promise, no color, holds in every mode; -color is not,
-// because most outputs cannot honor it.
+// because most outputs cannot honor it. -skip-errors would have an effect
+// everywhere, but -diff refuses it (see flagConflicts).
 var universalFlags = []string{
-	"file", "read-limit", "skip-errors", "no-color",
+	"file", "read-limit", "no-color",
 	"diff", "schema", "types", "stats", "count", "sum", "min", "max", "avg",
 }
 
@@ -401,6 +402,13 @@ var flagScopes = map[string]map[mode][]string{
 	"max-bytes":         {modeValues: byteFormats},
 	"color":             {modeValues: {"pretty"}, modeDiff: {"pretty"}, modeSchema: {"go"}},
 	"time-format":       {modeValues: nil, modeDiff: nil},
+	"skip-errors":       {modeValues: nil, modeSchema: nil, modeTypes: nil, modeStats: nil, modeAggregate: nil},
+}
+
+// flagConflicts explains why a flag is refused in a mode where it would
+// have an effect, but the wrong one.
+var flagConflicts = map[string]map[mode]string{
+	"skip-errors": {modeDiff: "a skipped value would shift the pairing"},
 }
 
 // flagNeeds lists flags that only have an effect alongside another choice,
@@ -452,6 +460,9 @@ func (c *config) checkCombinations() error {
 		}
 		scope := flagScopes[name]
 		formatsInScope, ok := scope[c.mode]
+		if why, conflict := flagConflicts[name][c.mode]; !ok && conflict {
+			return usageErrorf("-%s cannot be combined with %s: %s", name, c.modeFlag, why)
+		}
 		if !ok {
 			if modes := slices.Collect(maps.Keys(scope)); c.mode == modeValues && len(modes) == 1 {
 				// A flag that belongs to one special mode, like -schema-format.

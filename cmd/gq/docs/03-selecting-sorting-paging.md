@@ -26,6 +26,8 @@ gq -index 1500 -f demo_data.gob
 gq: index out of range: index 1500, stream has 1500 values
 ```
 
+With `-skip-errors`, a value skipped as corrupt keeps its position, so the values after it keep their numbers, and an `-index` that names the skipped value is an error (exit 1): `gq: index names a skipped value: value 1 is corrupt and was skipped`.
+
 Positions follow **wire order** — the order in which values were written to the stream. That order is not guaranteed to be stable across re-encodings: if the producing program encodes from a Go map or another unordered source, the same data can arrive in a different order next time. Treat `-index` as a way to poke at a specific file, not as a durable identifier for a record.
 
 ## Pagination

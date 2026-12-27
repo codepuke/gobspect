@@ -20,29 +20,33 @@ import (
 )
 
 // execute opens the input and runs the selected mode, writing to out. color
-// reports whether color output is on.
-func execute(c *config, stdin io.Reader, out *bufio.Writer, color bool) error {
+// reports whether color output is on. skipped is the number of corrupt
+// values -skip-errors skipped in the input.
+func execute(c *config, stdin io.Reader, out *bufio.Writer, color bool) (skipped int, err error) {
 	in, closeIn, err := c.openInput(stdin)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer closeIn()
 
 	ins := c.inspector()
-	switch c.mode {
-	case modeDiff:
-		return runDiff(c, ins, in, out, color)
-	case modeSchema:
-		return runSchema(c, ins.Stream(in), out, color)
-	case modeTypes:
-		return runTypes(ins.Stream(in), out)
-	case modeStats:
-		return runStats(c, ins.Stream(in), out)
-	case modeAggregate:
-		return runAggregate(c, ins.Stream(in), out)
-	default:
-		return runValues(c, ins.Stream(in), out, color)
+	if c.mode == modeDiff {
+		return 0, runDiff(c, ins, in, out, color) // -skip-errors is refused with -diff
 	}
+	stream := ins.Stream(in)
+	switch c.mode {
+	case modeSchema:
+		err = runSchema(c, stream, out, color)
+	case modeTypes:
+		err = runTypes(stream, out)
+	case modeStats:
+		err = runStats(c, stream, out)
+	case modeAggregate:
+		err = runAggregate(c, stream, out)
+	default:
+		err = runValues(c, stream, out, color)
+	}
+	return stream.SkipCount(), err
 }
 
 // openInput opens the input, the -f file or else stdin, behind transparent

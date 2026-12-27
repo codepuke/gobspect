@@ -71,7 +71,7 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 | `-schema-format` | `go` | Schema output format: `go` (Go-style declarations) or `json` (machine-readable) |
 | `-types` | false | Print raw type definitions as JSON and exit |
 | `-stats` | false | Print stream-level statistics (message counts, per-type breakdown, field presence) and exit; pairs with `-format json` |
-| `-index N` | -1 | Print only the Nth value (0-based); -1 = all; an index past the end of the stream is an error |
+| `-index N` | -1 | Print only the Nth value (0-based); -1 = all; an index past the end of the stream is an error, and so is one naming a value `-skip-errors` skipped, which keeps its position |
 | `-bytes` | `hex` | Byte slice rendering: `hex`, `base64`, or `literal`; `pretty`/`csv`/`tsv` only |
 | `-max-bytes N` | 64 | Truncation limit for byte slices; 0 = no limit; `pretty`/`csv`/`tsv` only |
 | `-color` | auto | Force color on; `pretty` values, `pretty` diffs, and `go` schemas only |
@@ -89,7 +89,7 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 | `-sort-desc` | `false` | Default direction for entries without an explicit suffix |
 | `-sort-fold` | `false` | Case-insensitive string comparison in sort (Unicode simple case folding) |
 | `-sort-drop-missing` | `false` | Exclude rows missing all sort keys |
-| `-skip-errors` | `false` | Skip values that fail to decode and continue; framing errors (truncation, bad lengths, `-read-limit`) and type-def errors remain fatal |
+| `-skip-errors` | `false` | Skip values that fail to decode and continue, then report the number skipped on stderr; framing errors (truncation, bad lengths, `-read-limit`) and type-def errors remain fatal. Not with `-diff`, whose pairing a skipped value would shift |
 | `-diff PATH` | `""` | Structural diff from the `PATH` file (before) to the input (after), aligned by index; exits 0 when identical, 1 when they differ, 2 on error |
 | `-count` | `false` | After filtering, print the number of matches and exit |
 | `-sum PATH` | `""` | Sum a numeric path over the matches and exit |
@@ -473,7 +473,7 @@ gq -sort Customer -sort-fold -sort-drop-missing -f demo_data.gob
 | Code | Meaning |
 |------|---------|
 | 0 | Success, or broken pipe (stdout closed early) |
-| 1 | Decode error, write error, out-of-range `-index`, or path not found (without `-null-on-miss`) |
+| 1 | Decode error, write error, an `-index` out of range or naming a skipped value, or path not found (without `-null-on-miss`) |
 | 2 | Usage error: bad flags, invalid query expression, too many arguments, no input (no `-f` and stdin is a terminal), or a non-numeric value under `-sum`, `-min`, `-max` or `-avg` |
 
 `-diff` uses the `diff(1)` convention instead: 0 identical, 1 different, 2 on any error.

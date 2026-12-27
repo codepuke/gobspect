@@ -81,9 +81,20 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 
-	err = execute(c, stdin, out, color)
+	skipped, err := execute(c, stdin, out, color)
 	out.Flush() // the single flush point; a failure is recorded in sink.err
+	if skipped > 0 {
+		fmt.Fprintf(stderr, "gq: skipped %d corrupt %s\n", skipped, plural(skipped, "value", "values"))
+	}
 	return exitStatus(err, sink.err, c.failCode(), stderr)
+}
+
+// plural returns one when n is 1 and many otherwise.
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
 }
 
 // exitError ends a run with a specific exit code. A nil err exits without a

@@ -194,7 +194,7 @@ gq -read-limit 104857600 -f untrusted.gob.zst
 | Code | Meaning |
 |------|---------|
 | 0 | Success, or broken pipe (stdout closed early, e.g. by `head`) |
-| 1 | Decode error, write error, out-of-range `-index`, or path not found (without `-null-on-miss`) |
+| 1 | Decode error, write error, an `-index` out of range or naming a skipped value, or path not found (without `-null-on-miss`) |
 | 2 | Usage error: bad flags, invalid query expression, too many arguments, no input (no `-f` and stdin is a terminal), or a non-numeric value under `-sum`, `-min`, `-max` or `-avg` |
 
 `-diff` follows the `diff(1)` convention instead: 0 when the two streams are identical, 1 when any position differs, and 2 on any error. With `-null-on-miss`, a query that matches nothing prints `null` (nothing, in `csv`/`tsv`) and exits 0 instead of 1 — see [Misses and null](01-query-language.md#misses-and-null). The [Flag reference](05-reference.md#exit-codes) has the details.

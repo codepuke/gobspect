@@ -559,6 +559,117 @@ func TestRun_AggregateFanOutPath(t *testing.T) {
 	}
 }
 
+// corruptStream gob-encodes one testPerson per name and breaks each value
+// whose name begins with "corrupt": its string length is made to overrun
+// the message, so that value fails to decode while the framing around it
+// stays intact, and -skip-errors skips it.
+func corruptStream(t *testing.T, names ...string) []byte {
+	t.Helper()
+	vals := make([]any, len(names))
+	for i, n := range names {
+		vals[i] = testPerson{Name: n}
+	}
+	stream := encodeStream(t, vals...).Bytes()
+	for _, n := range names {
+		if !strings.HasPrefix(n, "corrupt") {
+			continue
+		}
+		i := bytes.Index(stream, []byte(n))
+		require.Positive(t, i)
+		require.Equal(t, byte(len(n)), stream[i-1], "the name's length must precede it")
+		stream[i-1] = 0x7f
+	}
+	return stream
+}
+
+// TestRun_SkipErrorsIndex verifies that -index counts stream positions,
+// skipped values included, and that naming a skipped value is an error.
+func TestRun_SkipErrorsIndex(t *testing.T) {
+	t.Parallel()
+	stream := corruptStream(t, "a", "corrupt", "c")
+
+	tests := []struct {
+		name       string
+		index      string
+		wantExit   int
+		wantStdout string
+		wantStderr string
+	}{
+		{name: "after the skipped value", index: "2", wantStdout: "c\n", wantStderr: "gq: skipped 1 corrupt value\n"},
+		{
+			name: "the skipped value", index: "1", wantExit: exitFailure,
+			wantStderr: "gq: skipped 1 corrupt value\ngq: index names a skipped value: value 1 is corrupt and was skipped\n",
+		},
+		{
+			name: "past the end", index: "3", wantExit: exitFailure,
+			wantStderr: "gq: skipped 1 corrupt value\ngq: index out of range: index 3, stream has 3 values\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			exitCode := run([]string{"-skip-errors", "-r", "-index", tt.index, ".Name"}, bytes.NewReader(stream), &stdout, &stderr)
+
+			assert.Equal(t, tt.wantExit, exitCode)
+			assert.Equal(t, tt.wantStdout, stdout.String())
+			assert.Equal(t, tt.wantStderr, stderr.String())
+		})
+	}
+}
+
+// TestRun_SkipErrorsWithDiff verifies that -skip-errors and -diff are a
+// usage error: a skipped value would shift the pairing of the two streams.
+func TestRun_SkipErrorsWithDiff(t *testing.T) {
+	t.Parallel()
+	before := writeTempGob(t, testPerson{Name: "a"})
+	var stdout, stderr bytes.Buffer
+	exitCode := run([]string{"-skip-errors", "-diff", before}, bytes.NewReader(corruptStream(t, "corrupt", "a")), &stdout, &stderr)
+
+	assert.Equal(t, exitUsage, exitCode)
+	assert.Equal(t, "gq: -skip-errors cannot be combined with -diff: a skipped value would shift the pairing\n", stderr.String())
+	assert.Empty(t, stdout.String())
+}
+
+// TestRun_SkipNote verifies that every mode that reads values with
+// -skip-errors reports on stderr how many it skipped, and says nothing when
+// it skipped none.
+func TestRun_SkipNote(t *testing.T) {
+	t.Parallel()
+	one := corruptStream(t, "a", "corrupt", "c")
+	two := corruptStream(t, "corrupt1", "b", "corrupt2")
+	intact := corruptStream(t, "a", "b", "c") // nothing to break
+
+	modes := [][]string{
+		{},
+		{".Name"},
+		{"-format", "csv"},
+		{"-count"},
+		{"-schema"},
+		{"-types"},
+		{"-stats"},
+	}
+	for _, mode := range modes {
+		t.Run(strings.Join(append([]string{"gq"}, mode...), " "), func(t *testing.T) {
+			t.Parallel()
+			args := append([]string{"-skip-errors"}, mode...)
+			for _, tc := range []struct {
+				stream []byte
+				want   string
+			}{
+				{one, "gq: skipped 1 corrupt value\n"},
+				{two, "gq: skipped 2 corrupt values\n"},
+				{intact, ""},
+			} {
+				var stderr bytes.Buffer
+				exitCode := run(args, bytes.NewReader(tc.stream), io.Discard, &stderr)
+				require.Equal(t, exitOK, exitCode, "stderr: %s", stderr.String())
+				assert.Equal(t, tc.want, stderr.String())
+			}
+		})
+	}
+}
+
 // encodeStream mirrors the helper used elsewhere but kept local since main_test
 // already imports encoding/gob.
 func encodeStream(t *testing.T, vals ...any) *bytes.Buffer {

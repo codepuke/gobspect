@@ -378,6 +378,12 @@ func TestFlagTablesCoverEveryFlag(t *testing.T) {
 	for name := range flagNeeds {
 		assert.Contains(t, flagScopes, name, "-%s has needs but no scope", name)
 	}
+	for name, modes := range flagConflicts {
+		for m := range modes {
+			_, inScope := flagScopes[name][m]
+			assert.False(t, inScope, "-%s cannot both conflict with and be scoped to %s", name, modeName(m))
+		}
+	}
 }
 
 // TestRun_EmptyStringFlags verifies what an empty value means for every
