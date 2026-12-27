@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -232,8 +233,9 @@ func TestRun_NoInputOnTerminal(t *testing.T) {
 	})
 }
 
-// TestWaitsForTyping verifies that only a character device other than the
-// null device counts as waiting for typed input.
+// TestWaitsForTyping verifies that the null device, a regular file and a
+// pipe read as streams, not as waiting for typed input. Windows has its own
+// test for a console, in stdin_windows_test.go.
 func TestWaitsForTyping(t *testing.T) {
 	t.Parallel()
 	devNull, err := os.Open(os.DevNull)
@@ -242,6 +244,9 @@ func TestWaitsForTyping(t *testing.T) {
 	regular, err := os.Open(writeTempGob(t, testPerson{Name: "Alice"}))
 	require.NoError(t, err)
 	t.Cleanup(func() { regular.Close() })
+	pr, pw, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { pr.Close(); pw.Close() })
 
 	tests := []struct {
 		name string
@@ -249,6 +254,7 @@ func TestWaitsForTyping(t *testing.T) {
 	}{
 		{name: "null device", r: devNull},
 		{name: "regular file", r: regular},
+		{name: "pipe", r: pr},
 		{name: "not a file", r: strings.NewReader("")},
 	}
 	for _, tt := range tests {
@@ -256,6 +262,22 @@ func TestWaitsForTyping(t *testing.T) {
 			assert.False(t, waitsForTyping(tt.r))
 		})
 	}
+}
+
+// TestWaitsForTypingCharDevice verifies that on Unix a character device
+// other than the null device counts as waiting for typed input, whether or
+// not it is a terminal: reading it would not end.
+func TestWaitsForTypingCharDevice(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("on Windows only a console waits; see stdin_windows_test.go")
+	}
+	t.Parallel()
+	zero, err := os.Open("/dev/zero")
+	if err != nil {
+		t.Skipf("no /dev/zero: %v", err)
+	}
+	t.Cleanup(func() { zero.Close() })
+	assert.True(t, waitsForTyping(zero))
 }
 
 // TestRun_NullDeviceIsEmpty verifies that a stdin redirected from the null

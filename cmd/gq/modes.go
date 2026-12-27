@@ -8,6 +8,7 @@ import (
 	"io"
 	"iter"
 	"os"
+	"runtime"
 	"slices"
 
 	"github.com/codepuke/gobspect"
@@ -15,6 +16,7 @@ import (
 	"github.com/codepuke/gobspect/diff"
 	"github.com/codepuke/gobspect/gq"
 	"github.com/codepuke/gobspect/tabular"
+	"golang.org/x/term"
 )
 
 // execute opens the input and runs the selected mode, writing to out. color
@@ -80,12 +82,20 @@ func (c *config) openFile(path string) (io.Reader, func(), error) {
 }
 
 // waitsForTyping reports whether reading r would wait for someone to type
-// a stream: whether r is a character device, such as a terminal, other than
-// the null device, which reads as an empty stream. It is a variable so that
-// tests can stand in for a terminal.
+// a stream: whether r is a terminal (a console on Windows) or, on Unix, any
+// other character device but the null device, which reads as an empty
+// stream. Windows stat cannot tell a console from NUL, since both are
+// character devices without file IDs, so there only a console counts. It
+// is a variable so that tests can stand in for a terminal.
 var waitsForTyping = func(r io.Reader) bool {
 	f, ok := r.(*os.File)
 	if !ok {
+		return false
+	}
+	if term.IsTerminal(int(f.Fd())) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
 		return false
 	}
 	fi, err := f.Stat()
