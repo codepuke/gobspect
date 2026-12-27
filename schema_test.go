@@ -484,3 +484,23 @@ func TestSchema_JSONIncludesID(t *testing.T) {
 	}
 	assert.Equal(t, map[string]int{"Invoice": 70, "Item": 65, "Item_71": 71, "Order": 64}, got)
 }
+
+// TestFormatSchema_NamedContainerHint checks that a named container gob
+// sends unnamed, such as a List []*Item reached as a map value, does not
+// lend its own name to its element type: only the reflect name of an
+// anonymous container names its parts. The element was declared "List".
+func TestFormatSchema_NamedContainerHint(t *testing.T) {
+	t.Parallel()
+	ref := func(id int) *gobspect.TypeRef { return &gobspect.TypeRef{ID: id} }
+	schema := gobspect.FormatSchema([]gobspect.TypeInfo{
+		{ID: 64, Name: "Root", Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "M", TypeID: 65}}},
+		{ID: 65, Name: "map[string]main.List", Kind: gobspect.TypeMap, Key: ref(6), Elem: ref(66)},
+		{ID: 66, Kind: gobspect.TypeSlice, Elem: ref(67)},
+		{ID: 67, Kind: gobspect.TypeStruct, Fields: []gobspect.FieldInfo{{Name: "N", TypeID: 6}}},
+	})
+	root, ok := schema.TypeByName("Root")
+	require.True(t, ok)
+	assert.Equal(t, "map[string][]type67", root.Fields[0].Type)
+	_, ok = schema.TypeByName("List")
+	assert.False(t, ok)
+}

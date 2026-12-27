@@ -348,18 +348,39 @@ func (b *schemaBuilder) build() *Schema {
 // hintComposite records name hints for the unnamed key and element types of
 // the anonymous composite ti, whose reflect name is name.
 func (b *schemaBuilder) hintComposite(ti TypeInfo, name string) {
-	var keyName, elemName string
-	switch ti.Kind {
+	keyName, elemName := compositeParts(ti.Kind, name)
+	if ti.Key != nil && keyName != "" {
+		b.hint(ti.Key.ID, keyName)
+	}
+	if ti.Elem != nil && elemName != "" {
+		b.hint(ti.Elem.ID, elemName)
+	}
+}
+
+// compositeParts splits name, reflect's name for an anonymous map, slice or
+// array type of the given kind, into the names of its key and element types:
+// "map[main.K]*main.V" gives "main.K" and "*main.V", and "[]main.T" and
+// "[4]main.T" give "" and "main.T". A name that is not of its kind's form,
+// such as a named type's, gives "" for both.
+//
+// gob sends the key and element types of a container unnamed in some
+// shapes (see FormatSchema), and these names are all that is left of them:
+// the schema declares such types after them, and WithRedactTypes matches
+// them by them.
+func compositeParts(kind TypeKind, name string) (key, elem string) {
+	switch kind {
 	case TypeSlice:
-		elemName, _ = strings.CutPrefix(name, "[]")
+		if e, ok := strings.CutPrefix(name, "[]"); ok {
+			return "", e
+		}
 	case TypeArray:
 		if i := strings.IndexByte(name, ']'); strings.HasPrefix(name, "[") && i > 0 {
-			elemName = name[i+1:]
+			return "", name[i+1:]
 		}
 	case TypeMap:
 		rest, ok := strings.CutPrefix(name, "map[")
 		if !ok {
-			return
+			return "", ""
 		}
 		depth := 1
 		for i := 0; i < len(rest); i++ {
@@ -370,19 +391,11 @@ func (b *schemaBuilder) hintComposite(ti TypeInfo, name string) {
 				depth--
 			}
 			if depth == 0 {
-				keyName, elemName = rest[:i], rest[i+1:]
-				break
+				return rest[:i], rest[i+1:]
 			}
 		}
-	default:
-		return
 	}
-	if ti.Key != nil && keyName != "" {
-		b.hint(ti.Key.ID, keyName)
-	}
-	if ti.Elem != nil && elemName != "" {
-		b.hint(ti.Elem.ID, elemName)
-	}
+	return "", ""
 }
 
 // hint records name as the hint for the type id when gob sent it unnamed,

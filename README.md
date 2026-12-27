@@ -296,7 +296,7 @@ out := gobspect.Format(v,
 )
 ```
 
-`WithRedactTypes` redacts all values whose `TypeName` matches, regardless of where they appear; an opaque value also matches by the decoder that recognized it (`DecodedBy`), so `time.Time` catches a time gob left unnamed. It accepts a `RedactTypesConfig` that controls which types to redact and how the fill characters are rendered:
+`WithRedactTypes` redacts all values whose `TypeName` matches, regardless of where they appear: structs, named maps, slices and arrays, interface values and opaque values. An opaque value also matches by the decoder that recognized it (`DecodedBy`), so `time.Time` catches a time gob left unnamed. It accepts a `RedactTypesConfig` that controls which types to redact and how the fill characters are rendered:
 
 ```go
 out := gobspect.Format(v,
@@ -313,6 +313,8 @@ Both options may be combined; a value is redacted if it matches either rule.
 Key matching for struct fields is by exact field name. For map entries with string keys, matching is by the key's raw value (`"password"` matches the key `"password"`); bool and numeric keys match their rendering (`"42"`), and interface wrappers around a key are looked through. Case-sensitive exact match only.
 
 Type matching ignores leading `*`s and accepts either spelling of a type gob names two ways: a value encoded directly carries the bare name (`Time`), while a value in an interface field carries the qualified name it was registered under (`time.Time`). `"Time"` and `"time.Time"` both redact every `time.Time`. A qualified name never matches a differently qualified interface value, but since a direct value carries no package, `"time.Time"` also redacts a direct value of another type named `Time`.
+
+gob sends map keys and values, array elements and the elements of slices of pointers without a type name when their type is first reached that way. Such a value is matched by the name its container's type name gives it: `"Secret"` redacts the values of a `map[string]Secret` and the elements of a `[]*Secret`. The elements of a named container type, such as `type Vault map[string]Secret`, carry no name when gob sends them unnamed; redact the container (`"Vault"`) or use `WithRedactKeys` for those.
 
 With `TextLength: 0`, a single-line value becomes as many fill characters as its rendering has runes, and a multi-line value becomes three.
 
