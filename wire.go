@@ -285,15 +285,33 @@ func (sr *structReader) typeID() int {
 	return int(v)
 }
 
-func (sr *structReader) string() string {
+// maxNameLen caps the type and field names a type definition may carry.
+// Every rendered value repeats its type's name and its fields' names, so the
+// cap bounds how far rendering can amplify a stream. It is far above any
+// name a real program writes: the longest are reflect's names for anonymous
+// struct types, which gob uses as is, struct tags included, and which
+// passes a kilobyte for an ordinary tagged struct of ten fields.
+const maxNameLen = 1 << 16
+
+// name reads a type or field name, what saying which for the error. The
+// length is checked before the name is copied.
+func (sr *structReader) name(what string) string {
 	if sr.err != nil {
 		return ""
 	}
-	v, err := sr.c.string()
+	n, err := sr.c.uint()
+	if err == nil && n > maxNameLen {
+		err = fmt.Errorf("%s of %d bytes exceeds the limit of %d", what, n, maxNameLen)
+	}
+	var b []byte
+	if err == nil {
+		b, err = sr.c.span(n)
+	}
 	if err != nil {
 		sr.err = err
+		return ""
 	}
-	return v
+	return string(b)
 }
 
 func (sr *structReader) skipUnknownField() {
@@ -323,7 +341,7 @@ func decodeCommonType(c *cursor) (wireCommonType, error) {
 	for field := sr.nextField(); field > 0; field = sr.nextField() {
 		switch field {
 		case 1:
-			ct.Name = sr.string()
+			ct.Name = sr.name("type name")
 		case 2:
 			ct.ID = sr.typeID()
 		default:
@@ -403,7 +421,7 @@ func decodeWireFieldType(c *cursor) (wireFieldType, error) {
 	for field := sr.nextField(); field > 0; field = sr.nextField() {
 		switch field {
 		case 1:
-			ft.Name = sr.string()
+			ft.Name = sr.name("field name")
 		case 2:
 			ft.ID = sr.typeID()
 		default:

@@ -312,7 +312,7 @@ Summarises a stream without emitting individual values. Handy for sizing a file,
 
 ```text
 $ gq -stats -f demo_data.gob
-messages: 1505 (values: 1500, type defs: 5)
+messages: 1505 (value messages: 1500, type defs: 5)
 body bytes: 174840
 opaque values: 1500 decoded, 0 undecoded
 
@@ -362,7 +362,7 @@ Pass `-schema-format json` for a machine-readable rendering suitable for downstr
 gq -schema -schema-format json -f demo_data.gob
 ```
 
-The output is a JSON array of type declarations with `name`, `kind`, and kind-specific keys (`fields`, `target`, `annotation`).
+The output is a JSON array of type declarations with `name`, `id` (the stream type ID behind the declaration), `kind`, and kind-specific keys (`fields`, `target`, `annotation`).
 
 ## Pagination
 

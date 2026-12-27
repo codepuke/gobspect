@@ -3,6 +3,7 @@ package gobspect
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -187,11 +188,11 @@ func WithRedactKeys(cfg RedactConfig) FormatOption {
 }
 
 // WithRedactTypes redacts all values whose type name matches one of the names in
-// cfg.Types. Checked against [StructValue.TypeName], [InterfaceValue.TypeName],
-// [OpaqueValue.TypeName] and [OpaqueValue.DecodedBy]. May be combined with
-// [WithRedactKeys]; both rules apply. cfg.Char and cfg.TextLength control the
-// fill character and output length, identical to their meaning in
-// [RedactConfig].
+// cfg.Types. Checked against the TypeName of a [StructValue], [MapValue],
+// [SliceValue], [ArrayValue], [InterfaceValue] or [OpaqueValue], and
+// [OpaqueValue.DecodedBy]. May be combined with [WithRedactKeys]; both rules
+// apply. cfg.Char and cfg.TextLength control the fill character and output
+// length, identical to their meaning in [RedactConfig].
 //
 // gob names one type two ways. A value encoded directly carries only its bare
 // type name ("Time", "Secret"); a value stored in an interface also carries
@@ -212,6 +213,17 @@ func WithRedactKeys(cfg RedactConfig) FormatOption {
 // recognizes by its content; "time.Time" and "Time" redact it all the same.
 // A value recognized as a guess is redacted too: redaction errs on the side
 // of hiding.
+//
+// gob also sends some types with no name at all: the key and element types
+// of maps, the element types of arrays and of slices of pointers, when the
+// type is first reached that way, and then everywhere. Such a value is
+// matched by the name its container's reflect name gives it: an element of
+// a "[]*main.Secret" or a value of a "map[string]main.Secret" is matched as
+// a value named "Secret", as is anything gob names only by that bare name.
+// Only an anonymous container's reflect name names its parts: the elements
+// of a named container that gob sends unnamed, such as the values of a
+// "type Vault map[string]Secret", carry no name, so redact the container's
+// own type ("Vault") or use [WithRedactKeys] for them.
 func WithRedactTypes(cfg RedactTypesConfig) FormatOption {
 	return func(c *formatConfig) { c.redactTypes = &cfg }
 }
@@ -308,9 +320,10 @@ func (c *formatConfig) colored() bool { return c.color != (ColorScheme{}) }
 //
 // Every name taken from the stream (type and field names, map key and
 // element type labels, interface and opaque type prefixes) and every opaque
-// decoded string is written bare when it is printable, and Go-quoted
-// otherwise, so a crafted stream cannot smuggle terminal escape sequences or
-// forged lines into the output. String values are always Go-quoted.
+// decoded string is written bare when it is printable and does not begin
+// with a double quote, and Go-quoted otherwise, so a crafted stream cannot
+// smuggle terminal escape sequences or forged lines into the output, nor a
+// bare name pass for a quoted one. String values are always Go-quoted.
 func FormatTo(w io.Writer, v Value, opts ...FormatOption) error {
 	var (
 		sw io.StringWriter
@@ -565,22 +578,34 @@ type renderer struct {
 	// about to be rendered: the package-qualified name WithRedactTypes
 	// matches alongside the value's own wire name.
 	ifaceName string
+	// partName is the name the reflect name of the container of the value
+	// about to be rendered gives the value's type, such as "*main.Secret"
+	// in "[]*main.Secret". WithRedactTypes matches it when gob sent the
+	// value unnamed.
+	partName string
 }
 
 // value renders v at the given nesting depth.
 func (r *renderer) value(v Value, depth int) {
-	qualified := r.ifaceName
-	r.ifaceName = ""
-	if rt := r.cfg.redactTypes; rt != nil && typeRedacted(rt.Types, v, qualified) {
-		r.fill(v, rt.Char, rt.TextLength, true)
+	qualified, part := r.ifaceName, r.partName
+	r.ifaceName, r.partName = "", ""
+	if rt := r.cfg.redactTypes; rt != nil && typeRedacted(rt.Types, v, qualified, part) {
+		r.fill(v, rt.Char, rt.TextLength, true, part)
 		return
 	}
-	r.unredacted(v, depth)
+	r.unredacted(v, depth, part)
+}
+
+// part renders v, a key or element of a container whose reflect name gives
+// v's type the name part (see compositeParts), at the given nesting depth.
+func (r *renderer) part(v Value, part string, depth int) {
+	r.partName = part
+	r.value(v, depth)
 }
 
 // unredacted renders v without checking v's own type against
-// WithRedactTypes.
-func (r *renderer) unredacted(v Value, depth int) {
+// WithRedactTypes. part is the name v's container gives v's type, if any.
+func (r *renderer) unredacted(v Value, depth int, part string) {
 	c := &r.cfg.color
 	switch v := v.(type) {
 	case nil:
@@ -612,11 +637,14 @@ func (r *renderer) unredacted(v Value, depth int) {
 	case StructValue:
 		r.structValue(v, depth)
 	case MapValue:
-		r.mapValue(v, depth)
+		key, elem := compositeParts(TypeMap, cmp.Or(v.TypeName, part))
+		r.mapValue(v, key, elem, depth)
 	case SliceValue:
-		r.list("[]"+escape.Name(v.ElemType), v.Elems, depth)
+		_, elem := compositeParts(TypeSlice, cmp.Or(v.TypeName, part))
+		r.list("[]"+escape.Name(v.ElemType), v.Elems, elem, depth)
 	case ArrayValue:
-		r.list("["+strconv.Itoa(v.Len)+"]"+escape.Name(v.ElemType), v.Elems, depth)
+		_, elem := compositeParts(TypeArray, cmp.Or(v.TypeName, part))
+		r.list("["+strconv.Itoa(v.Len)+"]"+escape.Name(v.ElemType), v.Elems, elem, depth)
 	}
 }
 
@@ -743,7 +771,7 @@ func (r *renderer) structValue(v StructValue, depth int) {
 		r.out.text(c.FieldName, escape.Name(f.Name))
 		r.out.text(Style{}, ": ")
 		if rk := r.cfg.redactKeys; rk != nil && slices.Contains(rk.Keys, f.Name) {
-			r.fill(f.Value, rk.Char, rk.TextLength, false)
+			r.fill(f.Value, rk.Char, rk.TextLength, false, "")
 		} else {
 			r.value(f.Value, depth+1)
 		}
@@ -756,15 +784,16 @@ func (r *renderer) structValue(v StructValue, depth int) {
 
 // list renders slice or array elements on one line when the whole
 // single-line form fits the inline width, and indented one per line
-// otherwise.
-func (r *renderer) list(header string, elems []Value, depth int) {
+// otherwise. elemName is the name the container's reflect name gives the
+// element type.
+func (r *renderer) list(header string, elems []Value, elemName string, depth int) {
 	c := &r.cfg.color
 	if len(elems) == 0 {
 		r.out.text(c.TypeHeader, header)
 		r.out.text(c.CloseBrace, "{}")
 		return
 	}
-	inline := r.inline || r.fits(func(p *renderer) { p.list(header, elems, depth) })
+	inline := r.inline || r.fits(func(p *renderer) { p.list(header, elems, elemName, depth) })
 	r.out.text(c.TypeHeader, header)
 	r.out.text(c.CloseBrace, "{")
 	if !inline {
@@ -781,7 +810,7 @@ func (r *renderer) list(header string, elems []Value, depth int) {
 		} else if i > 0 {
 			r.out.text(Style{}, ", ")
 		}
-		r.value(e, depth+1)
+		r.part(e, elemName, depth+1)
 		if !inline {
 			r.out.text(Style{}, "\n")
 		}
@@ -795,8 +824,9 @@ func (r *renderer) list(header string, elems []Value, depth int) {
 
 // mapValue renders a MapValue like list, with entries sorted (see
 // WithMapOrder) and each value redacted when its key matches
-// WithRedactKeys.
-func (r *renderer) mapValue(v MapValue, depth int) {
+// WithRedactKeys. keyName and elemName are the names the map's reflect
+// name gives its key and element types.
+func (r *renderer) mapValue(v MapValue, keyName, elemName string, depth int) {
 	c := &r.cfg.color
 	header := "map[" + escape.Name(v.KeyType) + "]" + escape.Name(v.ElemType)
 	if len(v.Entries) == 0 {
@@ -816,15 +846,15 @@ func (r *renderer) mapValue(v MapValue, depth int) {
 			if i > 0 {
 				r.out.text(Style{}, ", ")
 			}
-			r.value(e.Key, depth+1)
+			r.part(e.Key, keyName, depth+1)
 			r.out.text(Style{}, ": ")
-			r.entryValue(e, depth+1)
+			r.entryValue(e, elemName, depth+1)
 		}
 		r.out.text(c.CloseBrace, "}")
 		return
 	}
 
-	inline := r.inline || r.fits(func(p *renderer) { p.mapValue(v, depth) })
+	inline := r.inline || r.fits(func(p *renderer) { p.mapValue(v, keyName, elemName, depth) })
 	r.out.text(c.TypeHeader, header)
 	r.out.text(c.CloseBrace, "{")
 	if !inline {
@@ -838,7 +868,7 @@ func (r *renderer) mapValue(v MapValue, depth int) {
 	r.inline = inline
 	var sorted []*sortedEntry
 	if r.cfg.mapOrder != MapOrderInsertion {
-		sorted = r.sortedEntries(v)
+		sorted = r.sortedEntries(v, keyName)
 	}
 	for i, e := range v.Entries {
 		if r.out.done() {
@@ -851,12 +881,12 @@ func (r *renderer) mapValue(v MapValue, depth int) {
 		}
 		if sorted != nil {
 			e = sorted[i].MapEntry
-			r.writeKey(sorted[i], depth+1)
+			r.writeKey(sorted[i], keyName, depth+1)
 		} else {
-			r.value(e.Key, depth+1)
+			r.part(e.Key, keyName, depth+1)
 		}
 		r.out.text(Style{}, ": ")
-		r.entryValue(e, depth+1)
+		r.entryValue(e, elemName, depth+1)
 		if !inline {
 			r.out.text(Style{}, "\n")
 		}
@@ -869,15 +899,16 @@ func (r *renderer) mapValue(v MapValue, depth int) {
 }
 
 // entryValue renders a map entry's value, or its redaction placeholder when
-// the key matches WithRedactKeys.
-func (r *renderer) entryValue(e MapEntry, depth int) {
+// the key matches WithRedactKeys. elemName is the name the map's reflect
+// name gives the element type.
+func (r *renderer) entryValue(e MapEntry, elemName string, depth int) {
 	if rk := r.cfg.redactKeys; rk != nil {
 		if name, ok := redactKeyName(e.Key); ok && slices.Contains(rk.Keys, name) {
-			r.fill(e.Value, rk.Char, rk.TextLength, false)
+			r.fill(e.Value, rk.Char, rk.TextLength, false, elemName)
 			return
 		}
 	}
-	r.value(e.Value, depth)
+	r.part(e.Value, elemName, depth)
 }
 
 // redactKeyName returns the text WithRedactKeys matches a map key against:
@@ -946,10 +977,11 @@ type sortedEntry struct {
 
 // writeKey writes e's key as it renders depth levels deep: from its sort
 // prefix when that is whole, which renders it exactly, since depth changes
-// a rendering only through its indentation.
-func (r *renderer) writeKey(e *sortedEntry, depth int) {
+// a rendering only through its indentation. keyName is the name the map's
+// reflect name gives the key type.
+func (r *renderer) writeKey(e *sortedEntry, keyName string, depth int) {
 	if !e.whole {
-		r.value(e.Key, depth)
+		r.part(e.Key, keyName, depth)
 		return
 	}
 	var p, st int32
@@ -979,7 +1011,7 @@ func (r *renderer) writeKey(e *sortedEntry, depth int) {
 // it are sorted once: a renderer with keep set remembers their order, which
 // the renderer that later renders the key takes. A key whose prefix is its
 // whole rendering is written from the prefix and not rendered again.
-func (r *renderer) sortedEntries(v MapValue) []*sortedEntry {
+func (r *renderer) sortedEntries(v MapValue, keyName string) []*sortedEntry {
 	id := orderID{&v.Entries[0], len(v.Entries), r.inline}
 	if es, ok := r.st.orders[id]; ok {
 		if !r.keep {
@@ -995,7 +1027,7 @@ func (r *renderer) sortedEntries(v MapValue) []*sortedEntry {
 		ps.next()
 		spans[i] = ps.start
 		kr := renderer{cfg: r.cfg, out: ps, st: r.st, inline: r.inline, keep: true}
-		kr.value(e.Key, 0)
+		kr.part(e.Key, keyName, 0)
 		cut[i] = ps.cut
 	}
 	ps.next()
@@ -1049,13 +1081,14 @@ func (r *renderer) fits(render func(p *renderer)) bool {
 // rendering when that is a single line, and 3 when it spans several lines
 // (see [RedactConfig]). typeMatched is set when v itself matched
 // WithRedactTypes, so the width is taken from v's unredacted rendering.
-func (r *renderer) fill(v Value, char rune, textLength int, typeMatched bool) {
+// part is the name v's container gives v's type, if any.
+func (r *renderer) fill(v Value, char rune, textLength int, typeMatched bool, part string) {
 	if char == 0 {
 		char = '*'
 	}
 	n := textLength
 	if n <= 0 {
-		n = r.lineWidth(v, typeMatched)
+		n = r.lineWidth(v, typeMatched, part)
 	}
 	r.out.text(Style{}, strings.Repeat(string(char), n))
 }
@@ -1063,13 +1096,13 @@ func (r *renderer) fill(v Value, char rune, textLength int, typeMatched bool) {
 // lineWidth returns the rune width of v's rendering when it fits on one
 // line, or 3 when it does not. Measuring stops at the first newline, so
 // this costs at most the width of one line of v.
-func (r *renderer) lineWidth(v Value, skipTypeCheck bool) int {
+func (r *renderer) lineWidth(v Value, skipTypeCheck bool, part string) int {
 	m := &measureSink{}
 	mr := renderer{cfg: r.cfg, out: m, st: r.st, keep: r.keep}
 	if skipTypeCheck {
-		mr.unredacted(v, 0)
+		mr.unredacted(v, 0, part)
 	} else {
-		mr.value(v, 0)
+		mr.part(v, part, 0)
 	}
 	if m.newline {
 		return 3
@@ -1097,16 +1130,33 @@ func (r *renderer) indent(depth int) {
 
 // typeRedacted reports whether v's type name matches one of names; see
 // [WithRedactTypes]. qualified is the TypeName of the interface v was
-// stored in, or "" when v was not read through an interface.
-func typeRedacted(names []string, v Value, qualified string) bool {
+// stored in, or "" when v was not read through an interface. part is the
+// name the reflect name of v's container gives v's type, or "": it stands
+// in for the name of a struct, map, slice, array or opaque value gob sent
+// unnamed, without its package, as a bare wire name.
+func typeRedacted(names []string, v Value, qualified, part string) bool {
 	var wire, decodedBy string
+	named := true
 	switch v := v.(type) {
 	case StructValue:
 		wire = v.TypeName
-	case InterfaceValue:
+	case MapValue:
 		wire = v.TypeName
+	case SliceValue:
+		wire = v.TypeName
+	case ArrayValue:
+		wire = v.TypeName
+	case InterfaceValue:
+		wire, named = v.TypeName, false
 	case OpaqueValue:
 		wire, decodedBy = v.TypeName, v.DecodedBy
+	default:
+		named = false
+	}
+	if wire == "" && named && part != "" {
+		// The package in a reflect name is the package's name, not the
+		// import path a registered name has, so it is left out.
+		wire, _ = unqualifiedTypeName(strings.TrimLeft(part, "*"))
 	}
 	if wire == "" && qualified == "" && decodedBy == "" {
 		return false

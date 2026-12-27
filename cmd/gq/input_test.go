@@ -28,7 +28,7 @@ func TestRun_ReadLimitExceeded(t *testing.T) {
 	exitCode := run([]string{"-read-limit", "64"}, r, &stdout, &stderr)
 
 	assert.Equal(t, 1, exitCode)
-	assert.Contains(t, stderr.String(), "exceeds MaxBytes limit of 64")
+	assert.Contains(t, stderr.String(), "stream passes the read limit of 64 bytes")
 }
 
 // TestRun_ReadLimitZeroIsUnlimited verifies the default of 0 imposes no cap.
@@ -85,7 +85,7 @@ func TestRun_ReadLimitCapsDecompressedBytes(t *testing.T) {
 	exitCode := run([]string{"-read-limit", "1024"}, bytes.NewReader(compressed.Bytes()), &stdout, &stderr)
 
 	assert.Equal(t, 1, exitCode)
-	assert.Contains(t, stderr.String(), "exceeds MaxBytes limit of 1024")
+	assert.Contains(t, stderr.String(), "stream passes the read limit of 1024 bytes")
 }
 
 // — sniffed compression formats ———————————————————————————————————————————————

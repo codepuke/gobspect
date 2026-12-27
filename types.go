@@ -1,6 +1,7 @@
 package gobspect
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -384,6 +385,11 @@ func (k *TypeKind) UnmarshalText(text []byte) error {
 }
 
 // TypeInfo describes a single type definition encountered in a gob stream.
+//
+// TypeInfo, [FieldInfo] and [TypeRef] marshal to JSON under the keys their
+// struct tags give, except that a name that is not valid UTF-8 is written as
+// base64, followed by a "nameEncoding" key with the value "base64", as
+// [ToJSON] writes names. They unmarshal the same form.
 type TypeInfo struct {
 	ID     int         `json:"id"`
 	Name   string      `json:"name"`
@@ -404,6 +410,92 @@ type FieldInfo struct {
 type TypeRef struct {
 	ID   int    `json:"id"`
 	Name string `json:"name"` // resolved name if available in the registry
+}
+
+// typeInfoJSON is the JSON form of a TypeInfo.
+type typeInfoJSON struct {
+	ID           int         `json:"id"`
+	Name         string      `json:"name"`
+	NameEncoding string      `json:"nameEncoding,omitempty"`
+	Kind         TypeKind    `json:"kind"`
+	Fields       []FieldInfo `json:"fields,omitempty"`
+	Key          *TypeRef    `json:"key,omitempty"`
+	Elem         *TypeRef    `json:"elem,omitempty"`
+	Len          int         `json:"len,omitempty"`
+}
+
+// MarshalJSON implements [json.Marshaler]; see [TypeInfo].
+func (ti TypeInfo) MarshalJSON() ([]byte, error) {
+	name, enc := textForJSON(ti.Name)
+	return json.Marshal(typeInfoJSON{ti.ID, name, enc, ti.Kind, ti.Fields, ti.Key, ti.Elem, ti.Len})
+}
+
+// UnmarshalJSON implements [json.Unmarshaler]; see [TypeInfo].
+func (ti *TypeInfo) UnmarshalJSON(data []byte) error {
+	var j typeInfoJSON
+	if err := json.Unmarshal(data, &j); err != nil {
+		return err
+	}
+	name, err := textFromJSON(j.Name, j.NameEncoding)
+	if err != nil {
+		return fmt.Errorf("unmarshaling type name: %w", err)
+	}
+	*ti = TypeInfo{ID: j.ID, Name: name, Kind: j.Kind, Fields: j.Fields, Key: j.Key, Elem: j.Elem, Len: j.Len}
+	return nil
+}
+
+// fieldInfoJSON is the JSON form of a FieldInfo.
+type fieldInfoJSON struct {
+	Name         string `json:"name"`
+	NameEncoding string `json:"nameEncoding,omitempty"`
+	TypeID       int    `json:"typeId"`
+}
+
+// MarshalJSON implements [json.Marshaler]; see [TypeInfo].
+func (f FieldInfo) MarshalJSON() ([]byte, error) {
+	name, enc := textForJSON(f.Name)
+	return json.Marshal(fieldInfoJSON{name, enc, f.TypeID})
+}
+
+// UnmarshalJSON implements [json.Unmarshaler]; see [TypeInfo].
+func (f *FieldInfo) UnmarshalJSON(data []byte) error {
+	var j fieldInfoJSON
+	if err := json.Unmarshal(data, &j); err != nil {
+		return err
+	}
+	name, err := textFromJSON(j.Name, j.NameEncoding)
+	if err != nil {
+		return fmt.Errorf("unmarshaling field name: %w", err)
+	}
+	*f = FieldInfo{Name: name, TypeID: j.TypeID}
+	return nil
+}
+
+// typeRefJSON is the JSON form of a TypeRef.
+type typeRefJSON struct {
+	ID           int    `json:"id"`
+	Name         string `json:"name"`
+	NameEncoding string `json:"nameEncoding,omitempty"`
+}
+
+// MarshalJSON implements [json.Marshaler]; see [TypeInfo].
+func (r TypeRef) MarshalJSON() ([]byte, error) {
+	name, enc := textForJSON(r.Name)
+	return json.Marshal(typeRefJSON{r.ID, name, enc})
+}
+
+// UnmarshalJSON implements [json.Unmarshaler]; see [TypeInfo].
+func (r *TypeRef) UnmarshalJSON(data []byte) error {
+	var j typeRefJSON
+	if err := json.Unmarshal(data, &j); err != nil {
+		return err
+	}
+	name, err := textFromJSON(j.Name, j.NameEncoding)
+	if err != nil {
+		return fmt.Errorf("unmarshaling type reference name: %w", err)
+	}
+	*r = TypeRef{ID: j.ID, Name: name}
+	return nil
 }
 
 // clone returns a deep copy of ti, which shares no memory with it.

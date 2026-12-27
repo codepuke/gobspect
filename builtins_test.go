@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/gob"
+	"encoding/hex"
 	"math"
 	"math/big"
 	"math/rand/v2"
@@ -312,6 +313,14 @@ func floatBlob(flags byte, prec uint32, exp int32, mant ...byte) []byte {
 	return append(b, mant...)
 }
 
+// mustHex decodes the hexadecimal s.
+func mustHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	require.NoError(t, err)
+	return b
+}
+
 // finite is the flags byte of a finite, exact, positive big.Float rounded to
 // nearest even.
 const finite = 1<<3 | 1<<1
@@ -332,10 +341,17 @@ func TestParseBigFloat_Rejects(t *testing.T) {
 		{"form 3", floatBlob(1<<3|3<<1, 64, 1), "form"},
 		{"zero with a body", append(floatBlob(1<<3, 64, 0), 0), "after a zero"},
 		{"finite without a mantissa", floatBlob(finite, 64, 1), "mantissa of 0 bytes"},
-		{"a 32-bit mantissa word", floatBlob(finite, 32, 1, 0x80, 0, 0, 0), "mantissa of 4 bytes"},
+		{"a mantissa of 3 bytes", floatBlob(finite, 32, 1, 0x80, 0, 0), "mantissa of 3 bytes"},
+		{"a mantissa of 6 bytes", floatBlob(finite, 64, 1, 0x80, 0, 0, 0, 0, 0), "mantissa of 6 bytes"},
 		{"unnormalized mantissa", floatBlob(finite, 64, 1, 0x40, 0, 0, 0, 0, 0, 0, 0), "not normalized"},
+		{"unnormalized 32-bit mantissa", floatBlob(finite, 32, 1, 0x40, 0, 0, 0), "not normalized"},
 		{"zero precision", floatBlob(finite, 0, 1, word...), "zero precision"},
+		{"zero precision, 32-bit words", floatBlob(finite, 0, 1, 0x80, 0, 0, 0), "zero precision"},
 		{"more words than the precision needs", floatBlob(finite, 64, 1, slices.Concat(word, word)...), "exceeds precision"},
+		// A 32-bit platform writes at most ceil(prec/32) words: 2 for 64
+		// bits, so 12 bytes is no platform's encoding.
+		{"more 32-bit words than the precision needs", floatBlob(finite, 64, 1, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1), "exceeds precision"},
+		{"a 32-bit word past a precision of 32", floatBlob(finite, 32, 1, 0x80, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1), "exceeds precision"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -343,6 +359,72 @@ func TestParseBigFloat_Rejects(t *testing.T) {
 			_, err := parseBigFloat(tc.raw)
 			require.ErrorContains(t, err, tc.want)
 		})
+	}
+}
+
+// float32Words holds big.Float blobs that big.Float.GobEncode writes on a
+// 32-bit platform (GOARCH=386), whose mantissa is whole 32-bit words, with
+// the value each holds, as that platform renders it with Text('f', -1). On
+// a 64-bit platform, big.Float.GobDecode rejects the first, third and
+// fourth, whose mantissas are an odd number of 32-bit words.
+var float32Words = []struct {
+	blob string // hex
+	f    func() *big.Float
+}{
+	{"010a0000001800000001c0000000", func() *big.Float { return big.NewFloat(1.5).SetPrec(24) }},
+	{"010a0000003500000001c000000000000000", func() *big.Float { return big.NewFloat(1.5) }},
+	{"0112000000c8ffffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab000000",
+		func() *big.Float { return new(big.Float).SetPrec(200).Quo(big.NewFloat(1), big.NewFloat(3)) }},
+	{"01030000006000000000aaaaaaaaaaaaaaaaaaaaaaab",
+		func() *big.Float { return new(big.Float).SetPrec(96).Quo(big.NewFloat(-2), big.NewFloat(3)) }},
+	{"010200000020fffffffe92492492",
+		func() *big.Float { return new(big.Float).SetPrec(32).Quo(big.NewFloat(1), big.NewFloat(7)) }},
+}
+
+// TestRenderBigFloat_32BitWords checks that a blob written on a 32-bit
+// platform renders as the same value written on this one does. Such blobs
+// used to be rejected: "mantissa of 4 bytes, want a positive multiple of 8".
+func TestRenderBigFloat_32BitWords(t *testing.T) {
+	t.Parallel()
+	for _, tc := range float32Words {
+		t.Run(tc.blob, func(t *testing.T) {
+			t.Parallel()
+			raw := mustHex(t, tc.blob)
+			f := tc.f()
+			got := requireRender(t, renderBigFloat, raw)
+			assert.Equal(t, f.Text('f', -1), got)
+			assert.Equal(t, requireRender(t, renderBigFloat, mustGobEncode(t, f)), got)
+
+			parsed, err := parseBigFloat(raw)
+			require.NoError(t, err)
+			assert.Zero(t, parsed.Cmp(f))
+			assert.Equal(t, f.Prec(), parsed.Prec())
+			assert.Equal(t, f.Mode(), parsed.Mode())
+			assert.Equal(t, f.Acc(), parsed.Acc())
+		})
+	}
+}
+
+// TestRenderBigFloat_32BitWordsBudget checks that a 32-bit platform's blob
+// renders as the same value's 64-bit form does at the edge of the rendering
+// budget, which is measured against the blob's length: the 32-bit mantissa
+// counts as padded to whole 64-bit words.
+func TestRenderBigFloat_32BitWordsBudget(t *testing.T) {
+	t.Parallel()
+	for prec := uint32(1); prec <= 256; prec++ {
+		for _, exp := range []int32{-maxFloatExp, -300, 0, 700} {
+			for words := 1; words <= int((prec+31)/32); words += 2 {
+				mant32 := make([]byte, 4*words)
+				mant32[0] = 0x80
+				mant32[len(mant32)-1] |= 1
+				mant64 := append(slices.Clone(mant32), 0, 0, 0, 0)
+				a, err := renderBigFloat(floatBlob(finite, prec, exp, mant32...), "")
+				require.NoError(t, err, "prec %d exp %d words %d", prec, exp, words)
+				b, err := renderBigFloat(floatBlob(finite, prec, exp, mant64...), "")
+				require.NoError(t, err)
+				assert.Equal(t, b, a, "prec %d exp %d words %d", prec, exp, words)
+			}
+		}
 	}
 }
 
@@ -679,6 +761,8 @@ func TestCompareOpaque(t *testing.T) {
 		{"-0 < +0", floatOf(big.NewFloat(math.Copysign(0, -1))), floatOf(big.NewFloat(0))},
 		{"-Inf < -1e300", floatOf(big.NewFloat(math.Inf(-1))), floatOf(big.NewFloat(-1e300))},
 		{"1e300 < +Inf", floatOf(big.NewFloat(1e300)), floatOf(big.NewFloat(math.Inf(1)))},
+		{"32-bit 1.5 < 2.25", ov("math/big.Float", mustHex(t, float32Words[0].blob)), floatOf(big.NewFloat(2.25))},
+		{"-2/3 < 32-bit 1/7", ov("math/big.Float", mustHex(t, float32Words[3].blob)), ov("math/big.Float", mustHex(t, float32Words[4].blob))},
 		{"9 < 1e1 as decimals", decOf("9", 0), decOf("1", 1)},
 		{"0.5 < 5", decOf("5", -1), decOf("5", 0)},
 		{"-1.5 < -1.4", decOf("-15", -1), decOf("-14", -1)},
@@ -708,6 +792,8 @@ func TestCompareOpaque(t *testing.T) {
 	for _, pair := range [][2]OpaqueValue{
 		{decOf("15", -1), decOf("150", -2)},
 		{floatOf(big.NewFloat(1.5)), floatOf(big.NewFloat(1.5).SetPrec(100))},
+		{floatOf(big.NewFloat(1.5).SetPrec(24)), ov("math/big.Float", mustHex(t, float32Words[0].blob))},
+		{floatOf(float32Words[3].f()), ov("math/big.Float", mustHex(t, float32Words[3].blob))},
 		{ov("math/big.Rat", []byte{0x02, 0, 0, 0, 1, 7}), ov("math/big.Rat", []byte{0x02, 0, 0, 0, 1, 7, 1})},
 	} {
 		c1, ok1 := CompareOpaque(pair[0], pair[1])

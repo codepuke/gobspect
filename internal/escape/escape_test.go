@@ -27,12 +27,32 @@ func TestName(t *testing.T) {
 		{"bidi override", "abc\u202edef", `"abc\u202edef"`},
 		{"invalid UTF-8", "a\xffb", `"a\xffb"`},
 		{"quote inside escaped name", "\"\n", `"\"\n"`},
+		{"leading quote", `"x"`, `"\"x\""`},
+		{"printable text of a quoted name", `"\x1b"`, `"\"\\x1b\""`},
+		{"lone quote", `"`, `"\""`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.want, Name(tt.in))
 		})
+	}
+}
+
+// TestName_Injective checks that distinct names never render alike: a bare
+// name never begins with a quote, a quoted one always does, and quoting is
+// injective. The printable six characters "\x1b", quotes included, used to
+// print bare, exactly as the quoted form of ESC prints.
+func TestName_Injective(t *testing.T) {
+	t.Parallel()
+	names := []string{"", "x", `"`, `""`, "\x1b", `"\x1b"`, "\x1b", "\x1b\"", `"x"`, "\"x\"\n", "a\"b", "\xff", `"\xff"`}
+	seen := map[string]string{}
+	for _, n := range names {
+		out := Name(n)
+		if prev, ok := seen[out]; ok && prev != n {
+			t.Errorf("%q and %q both render as %s", prev, n, out)
+		}
+		seen[out] = n
 	}
 }
 

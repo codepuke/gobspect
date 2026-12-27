@@ -617,9 +617,16 @@ func compareFractions(an, ad, bn, bd []byte) int {
 //	[| exp(4, int32) | mantissa]
 //
 // all big-endian; the exponent and mantissa are present only for a finite
-// nonzero value (form 1). The mantissa is whole 64-bit words, most
-// significant first, normalized so its top bit is set, and no longer than
-// the precision needs.
+// nonzero value (form 1). The mantissa is whole words of the writing
+// platform, most significant first, normalized so its top bit is set, and
+// no longer than the precision needs: 64-bit words, or 32-bit words on a
+// 32-bit platform. A mantissa whose length is a multiple of 8 may be either,
+// so it is held to the 64-bit bound, which is never the tighter one.
+//
+// big.Float.GobDecode reads the mantissa as words of the platform it runs
+// on, so on a 64-bit platform it rejects a mantissa of an odd number of
+// 32-bit words. Such a mantissa is padded with a zero word, which leaves
+// its value unchanged, before it is decoded.
 func parseBigFloat(raw []byte) (*big.Float, error) {
 	if len(raw) < 6 {
 		return nil, fmt.Errorf("length %d, want at least 6", len(raw))
@@ -643,14 +650,19 @@ func parseBigFloat(raw []byte) (*big.Float, error) {
 	case 1: // finite
 		m := len(raw) - 10
 		switch {
-		case m < 8 || m%8 != 0:
-			return nil, fmt.Errorf("mantissa of %d bytes, want a positive multiple of 8", max(m, 0))
+		case m < 4 || m%4 != 0:
+			return nil, fmt.Errorf("mantissa of %d bytes, want a positive multiple of 4", max(m, 0))
 		case raw[10]&0x80 == 0:
 			return nil, errors.New("mantissa not normalized")
 		case prec == 0:
 			return nil, errors.New("finite value with zero precision")
-		case uint64(m/8) > (uint64(prec)+63)/64:
-			return nil, fmt.Errorf("mantissa of %d words exceeds precision %d", m/8, prec)
+		case m%8 == 0 && uint64(m/8) > (uint64(prec)+63)/64:
+			return nil, fmt.Errorf("mantissa of %d 64-bit words exceeds precision %d", m/8, prec)
+		case m%8 != 0 && uint64(m/4) > (uint64(prec)+31)/32:
+			return nil, fmt.Errorf("mantissa of %d 32-bit words exceeds precision %d", m/4, prec)
+		}
+		if m%8 != 0 {
+			raw = append(raw[:len(raw):len(raw)], 0, 0, 0, 0)
 		}
 	default:
 		return nil, fmt.Errorf("invalid form %d", form)
@@ -667,6 +679,10 @@ func parseBigFloat(raw []byte) (*big.Float, error) {
 // the value at its precision. Past it, it renders the exact value in
 // hexadecimal as Text('x', -1) does, or, for a mantissa beyond maxExactBits,
 // rounded to 16 hex digits and prefixed with "~".
+//
+// The budget grows with the blob's length, counting a mantissa of 32-bit
+// words as padded to whole 64-bit words, so a value written on a 32-bit
+// platform renders as it does written on a 64-bit one.
 func renderBigFloat(raw []byte, _ string) (string, error) {
 	f, err := parseBigFloat(raw)
 	if err != nil {
@@ -676,9 +692,10 @@ func renderBigFloat(raw []byte, _ string) (string, error) {
 		return f.Text('f', -1), nil
 	}
 	exp, prec := f.MantExp(nil), int(f.Prec())
+	size := len(raw) + (len(raw)-10)%8 // a finite blob, padded as parseBigFloat pads it
 	switch {
 	case exp >= -maxFloatExp && exp <= maxFloatExp && prec <= maxFloatPrec &&
-		floatWork(prec, exp) <= floatWorkPerByte*len(raw):
+		floatWork(prec, exp) <= floatWorkPerByte*size:
 		return f.Text('f', -1), nil
 	case f.MinPrec() <= maxExactBits:
 		return f.Text('x', -1), nil

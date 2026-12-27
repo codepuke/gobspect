@@ -473,3 +473,72 @@ func TestHostile_SchemaSelfReference(t *testing.T) {
 	// Terminates and truncates deep recursion with the ellipsis marker.
 	assert.True(t, strings.Contains(out, "…") || out != "", "schema rendering must terminate")
 }
+
+// namedStructStream defines struct type 65, named typeName, with one int
+// field named fieldName, then sends the value {fieldName: 7}.
+func namedStructStream(typeName, fieldName string) []byte {
+	common := structBody(fieldEntry(1, gobStr(typeName)), fieldEntry(2, gobInt(65)))
+	field := structBody(fieldEntry(1, gobStr(fieldName)), fieldEntry(2, gobInt(2)))
+	structT := structBody(fieldEntry(1, common), fieldEntry(2, append(gobUint(1), field...)))
+	typeDef := append(gobInt(-65), structBody(fieldEntry(3, structT))...)
+	value := append(gobInt(65), gobUint(1)...)
+	value = append(value, gobInt(7)...)
+	value = append(value, gobUint(0)...)
+	return append(frame(typeDef), frame(value)...)
+}
+
+// TestHostile_NameLengthLimit checks the cap on the type and field names a
+// type definition carries. Every value repeats its type's name when it is
+// rendered, so an uncapped name let a 100 KB stream render to gigabytes.
+// The cap is 64 KiB, well above any name a real program writes, so it
+// rejects no stream the standard library accepts.
+func TestHostile_NameLengthLimit(t *testing.T) {
+	t.Parallel()
+	const limit = 1 << 16
+	long := strings.Repeat("N", limit)
+	tests := []struct {
+		name               string
+		typeName, field    string
+		wantErr            string // empty: decodes
+		wantType, wantName string
+	}{
+		{"type name at the limit", long, "X", "", long, "X"},
+		{"field name at the limit", "T", long, "", "T", long},
+		{"type name past the limit", long + "N", "X", "type name of 65537 bytes exceeds the limit of 65536", "", ""},
+		{"field name past the limit", "T", long + "N", "field name of 65537 bytes exceeds the limit of 65536", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := New().Stream(bytes.NewReader(namedStructStream(tt.typeName, tt.field)))
+			vals, err := s.Collect()
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				_, ok := errors.AsType[*DecodeError](err)
+				assert.True(t, ok, "the error is a *DecodeError")
+				assert.Empty(t, vals)
+				assert.Empty(t, s.Types(), "nothing of the definition is registered")
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, vals, 1)
+			sv := vals[0].(StructValue)
+			assert.Equal(t, tt.wantType, sv.TypeName)
+			require.Len(t, sv.Fields, 1)
+			assert.Equal(t, tt.wantName, sv.Fields[0].Name)
+		})
+	}
+}
+
+// TestHostile_NameLengthLimitAllocation checks that a name past the limit
+// is refused on its length prefix, before its bytes are copied.
+func TestHostile_NameLengthLimitAllocation(t *testing.T) {
+	// A body under msgChunk is read in one allocation of its size.
+	stream := namedStructStream(strings.Repeat("N", msgChunk-1024), "X")
+	var err error
+	alloc := allocDuring(func() { err = decodeStreamErr(t, stream) })
+	require.ErrorContains(t, err, "exceeds the limit of 65536")
+	// The message body is read whole first; nothing else comes near its
+	// size.
+	assert.Less(t, alloc, uint64(len(stream))+256<<10, "decoding allocated %d bytes", alloc)
+}

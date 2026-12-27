@@ -244,21 +244,26 @@ func (s *Stream) Collect() ([]Value, error) {
 }
 
 // Schema drains the remainder of the stream and returns a formatted Schema
-// over every type definition encountered. Each value message is decoded and
-// discarded at once, so memory does not grow with the number of values; only
-// type information survives. Returns the partial schema alongside any error.
+// over every type definition encountered. Returns the partial schema
+// alongside any error.
 //
 // Like Collect, Schema may follow a partial Values iteration or Stats; it
 // still covers every type definition since the start of the stream. After
 // Messages it returns [ErrStreamConsumed], and after a fatal error that same
 // error, each alongside the schema of the types seen so far.
 //
-// Value bodies are still decoded in full, because the definitions an
-// interface value needs can arrive in the middle of it.
+// Every value is still decoded and checked, because the definitions an
+// interface value needs can arrive in the middle of it, but no part of it
+// is kept, and no opaque decoder runs: memory does not grow with the number
+// of values or with their size, beyond the message being read. Schema stops
+// at the same error, registers the same types and skips the same values as
+// Collect.
 func (s *Stream) Schema() (*Schema, error) {
 	err := s.begin(modeDecode, false)
 	if err == nil {
+		s.d.discard, s.d.skipOpaque = true, true
 		err = s.drain()
+		s.d.discard, s.d.skipOpaque = false, false
 	}
 	return FormatSchema(s.d.types), err
 }

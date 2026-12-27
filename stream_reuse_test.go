@@ -190,7 +190,7 @@ func TestStream_ReadLimitIsSticky(t *testing.T) {
 	data := encodeStream(t, streamPoint{1, 2}, streamPoint{3, 4}, streamPoint{5, 6}).Bytes()
 	s := gobspect.New(gobspect.WithReadLimit(int64(len(data) - 3))).Stream(bytes.NewReader(data))
 	_, err := s.Collect()
-	require.ErrorContains(t, err, "MaxBytes")
+	require.ErrorIs(t, err, gobspect.ErrReadLimit)
 	vals, again := s.Collect()
 	assert.Same(t, err, again)
 	assert.Empty(t, vals)
@@ -214,4 +214,33 @@ func TestStream_ValueErrorIsNotSticky(t *testing.T) {
 	vals, err = s.Collect()
 	require.NoError(t, err)
 	assert.Len(t, vals, 1)
+}
+
+// TestStream_CollectAfterDrainKeepsValues checks that Schema and Stats
+// decode without keeping values only while they run: after either stops at
+// a value that fails to decode, Collect carries on with whole values.
+func TestStream_CollectAfterDrainKeepsValues(t *testing.T) {
+	t.Parallel()
+	msgs := splitGobMessages(t, encodeStream(t, streamPoint{1, 2}, streamPoint{3, 4}, streamPoint{5, 6}).Bytes())
+	require.Len(t, msgs, 4)
+	msgs[2] = bytes.Clone(msgs[2])
+	msgs[2][len(msgs[2])-1] = 0x7F // out-of-range field delta instead of the terminator
+	data := reassembleStream(msgs)
+	drains := map[string]func(*gobspect.Stream) error{
+		"Schema": func(s *gobspect.Stream) error { _, err := s.Schema(); return err },
+		"Stats":  func(s *gobspect.Stream) error { _, err := s.Stats(); return err },
+	}
+	for name, drain := range drains {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := gobspect.New().Stream(bytes.NewReader(data))
+			require.ErrorContains(t, drain(s), "field delta 127 out of range")
+			vals, err := s.Collect()
+			require.NoError(t, err)
+			require.Len(t, vals, 1)
+			assert.Equal(t, []gobspect.Field{
+				{Name: "X", Value: gobspect.IntValue{V: 5}}, {Name: "Y", Value: gobspect.IntValue{V: 6}},
+			}, vals[0].(gobspect.StructValue).Fields)
+		})
+	}
 }

@@ -21,7 +21,13 @@ type Schema struct {
 
 // TypeDecl represents a top-level type declaration in the schema.
 type TypeDecl struct {
-	Name       string
+	// Name is the name the type is declared under: its gob name, or, for a
+	// type gob sent without one or under a name another type has, the
+	// synthetic name [FormatSchema] gave it.
+	Name string
+	// ID is the stream type ID of the declared type, the GobTypeID of its
+	// values, which [Stream.TypeByID] resolves.
+	ID         int
 	Kind       TypeKind
 	Fields     []FieldDecl // Populated if Kind is TypeStruct
 	TargetType string      // Target expression for slices, maps, arrays
@@ -55,7 +61,11 @@ func SchemaWithIndent(indent string) SchemaFormatOption {
 // FormatSchema converts a []TypeInfo slice into an AST-based *Schema with one
 // declaration per type a reader of the schema needs to know about.
 //
-// Every type the stream names is declared under its gob name. Reflect-style
+// Every type the stream names is declared under its gob name. Different
+// types can share a name, such as two Item types from different packages:
+// the one with the lowest type ID keeps the name, and each other is declared
+// as "Item_71", after its type ID, or as "typeN" when that name is a gob
+// name too. Every reference uses the declared name. Reflect-style
 // names of anonymous composites ("[]main.Item", "map[string]*main.Node") and
 // anonymous struct literals are not declared; they are written inline, built
 // from the type graph, so they refer to other types by the names those are
@@ -110,7 +120,10 @@ func (s *Schema) FormatTo(w io.Writer, opts ...SchemaFormatOption) error {
 // JSON returns a compact machine-readable representation of the schema. The
 // output is an array of type declarations with stable keys; downstream tools
 // (code generators, documentation, compatibility checkers) can consume it
-// without parsing Go-style syntax.
+// without parsing Go-style syntax. A name, type, target or annotation that is
+// not valid UTF-8 is written as base64, followed by a marker key named after
+// it with the value "base64" ("nameEncoding", "typeEncoding",
+// "targetEncoding", "annotationEncoding"), as [ToJSON] writes names.
 func (s *Schema) JSON() ([]byte, error) {
 	return json.Marshal(schemaJSONPayload(s))
 }
@@ -122,36 +135,52 @@ func (s *Schema) JSONIndent(prefix, indent string) ([]byte, error) {
 }
 
 // schemaJSONPayload builds the ordered map shape we serialize. Each type
-// appears as {name, kind, fields?, target?, annotation?}.
+// appears as {name, id, kind, fields?, target?, annotation?}. Each text that
+// is not valid UTF-8 goes in as base64, beside a marker key named after its
+// own, as ToJSON writes names.
 func schemaJSONPayload(s *Schema) []map[string]any {
 	out := make([]map[string]any, 0, len(s.Types))
 	for _, t := range s.Types {
 		entry := map[string]any{
-			"name": t.Name,
+			"id":   t.ID,
 			"kind": t.Kind.String(),
 		}
+		putJSONText(entry, "name", t.Name)
 		switch t.Kind {
 		case TypeStruct:
 			fields := make([]map[string]any, 0, len(t.Fields))
 			for _, f := range t.Fields {
-				m := map[string]any{"name": f.Name, "type": f.Type}
+				m := map[string]any{}
+				putJSONText(m, "name", f.Name)
+				putJSONText(m, "type", f.Type)
 				if f.Annotation != "" {
-					m["annotation"] = f.Annotation
+					putJSONText(m, "annotation", f.Annotation)
 				}
 				fields = append(fields, m)
 			}
 			entry["fields"] = fields
 		case TypeSlice, TypeArray, TypeMap:
-			entry["target"] = t.TargetType
+			putJSONText(entry, "target", t.TargetType)
 		case TypeGobEncoder, TypeBinaryMarshaler, TypeTextMarshaler:
-			entry["annotation"] = t.Annotation
+			putJSONText(entry, "annotation", t.Annotation)
 		}
 		out = append(out, entry)
 	}
 	return out
 }
 
-// TypeByName locates a top-level type declaration by its name.
+// putJSONText sets m[key] to the text s, and, when s is not valid UTF-8,
+// m[key+"Encoding"] to the encoding it is written in.
+func putJSONText(m map[string]any, key, s string) {
+	text, enc := textForJSON(s)
+	m[key] = text
+	if enc != "" {
+		m[key+"Encoding"] = enc
+	}
+}
+
+// TypeByName locates a top-level type declaration by the name it is
+// declared under (see [FormatSchema]).
 func (s *Schema) TypeByName(name string) (*TypeDecl, bool) {
 	for i := range s.Types {
 		if s.Types[i].Name == name {
@@ -281,12 +310,21 @@ func (b *schemaBuilder) build() *Schema {
 	slices.SortFunc(named, func(a, c TypeInfo) int {
 		return cmp.Or(strings.Compare(a.Name, c.Name), cmp.Compare(a.ID, c.ID))
 	})
+	// The lowest ID keeps a name several types share. Every gob name is
+	// taken before the others are renamed, so a renamed type never takes
+	// the name of a type that has it on the wire.
+	var renamed []TypeInfo
 	for _, ti := range named {
-		b.declName[ti.ID] = ti.Name
-		if _, dup := b.taken[ti.Name]; !dup {
-			b.taken[ti.Name] = ti.ID
+		if _, dup := b.taken[ti.Name]; dup {
+			renamed = append(renamed, ti)
+			continue
 		}
+		b.declName[ti.ID] = ti.Name
+		b.taken[ti.Name] = ti.ID
 		b.queue = append(b.queue, ti.ID)
+	}
+	for _, ti := range renamed {
+		b.declareAs(ti.ID, ti.Name+"_"+strconv.Itoa(ti.ID))
 	}
 
 	// Name hints come from the reflect names of anonymous composites.
@@ -310,18 +348,39 @@ func (b *schemaBuilder) build() *Schema {
 // hintComposite records name hints for the unnamed key and element types of
 // the anonymous composite ti, whose reflect name is name.
 func (b *schemaBuilder) hintComposite(ti TypeInfo, name string) {
-	var keyName, elemName string
-	switch ti.Kind {
+	keyName, elemName := compositeParts(ti.Kind, name)
+	if ti.Key != nil && keyName != "" {
+		b.hint(ti.Key.ID, keyName)
+	}
+	if ti.Elem != nil && elemName != "" {
+		b.hint(ti.Elem.ID, elemName)
+	}
+}
+
+// compositeParts splits name, reflect's name for an anonymous map, slice or
+// array type of the given kind, into the names of its key and element types:
+// "map[main.K]*main.V" gives "main.K" and "*main.V", and "[]main.T" and
+// "[4]main.T" give "" and "main.T". A name that is not of its kind's form,
+// such as a named type's, gives "" for both.
+//
+// gob sends the key and element types of a container unnamed in some
+// shapes (see FormatSchema), and these names are all that is left of them:
+// the schema declares such types after them, and WithRedactTypes matches
+// them by them.
+func compositeParts(kind TypeKind, name string) (key, elem string) {
+	switch kind {
 	case TypeSlice:
-		elemName, _ = strings.CutPrefix(name, "[]")
+		if e, ok := strings.CutPrefix(name, "[]"); ok {
+			return "", e
+		}
 	case TypeArray:
 		if i := strings.IndexByte(name, ']'); strings.HasPrefix(name, "[") && i > 0 {
-			elemName = name[i+1:]
+			return "", name[i+1:]
 		}
 	case TypeMap:
 		rest, ok := strings.CutPrefix(name, "map[")
 		if !ok {
-			return
+			return "", ""
 		}
 		depth := 1
 		for i := 0; i < len(rest); i++ {
@@ -332,19 +391,11 @@ func (b *schemaBuilder) hintComposite(ti TypeInfo, name string) {
 				depth--
 			}
 			if depth == 0 {
-				keyName, elemName = rest[:i], rest[i+1:]
-				break
+				return rest[:i], rest[i+1:]
 			}
 		}
-	default:
-		return
 	}
-	if ti.Key != nil && keyName != "" {
-		b.hint(ti.Key.ID, keyName)
-	}
-	if ti.Elem != nil && elemName != "" {
-		b.hint(ti.Elem.ID, elemName)
-	}
+	return "", ""
 }
 
 // hint records name as the hint for the type id when gob sent it unnamed,
@@ -365,7 +416,7 @@ func (b *schemaBuilder) hint(id int, name string) {
 // decl builds the declaration of the declared type id.
 func (b *schemaBuilder) decl(id int) TypeDecl {
 	ti := b.byID[id]
-	d := TypeDecl{Name: b.declName[id], Kind: ti.Kind}
+	d := TypeDecl{Name: b.declName[id], ID: id, Kind: ti.Kind}
 	switch ti.Kind {
 	case TypeStruct:
 		for _, f := range ti.Fields {
@@ -494,6 +545,12 @@ func (b *schemaBuilder) declare(id int, hint string) string {
 		short, _ := unqualifiedTypeName(hint)
 		candidates = append(candidates, short, hint)
 	}
+	return b.declareAs(id, candidates...)
+}
+
+// declareAs declares the type id under the first of candidates that is
+// free, or else "typeN", and returns the name.
+func (b *schemaBuilder) declareAs(id int, candidates ...string) string {
 	candidates = append(candidates, "type"+strconv.Itoa(id))
 	name := ""
 	for _, c := range candidates {
@@ -533,17 +590,22 @@ func isStructLiteral(name string) bool {
 	return strings.HasPrefix(name, "struct {") || strings.HasPrefix(name, "struct{")
 }
 
-// isMechanicalTypeName reports whether name is an anonymous composite type
-// generated by the reflect package (slice, array, map, or pointer). These names
-// start with "[", "map[", or "*". User-defined generic instantiations such as
-// "Pair[int,string]" do not start with any of these prefixes and therefore
-// return false, so they are preserved in schema output.
-//
-// Names containing a space (e.g. "struct { X int }") are also treated as
-// mechanical to guard against anonymous struct literals.
+// isMechanicalTypeName reports whether name is reflect's name for an
+// anonymous type: a slice, array, map or pointer, a struct or interface
+// literal, a function or a channel. Only such names begin like a type
+// literal: "[", "map[", "*", "struct {", "interface {", "func(", "chan " or
+// "<-chan ". Every other name is a declared type's, including a generic
+// instantiation's, which names its type arguments and so may contain
+// spaces, brackets and literals of its own ("Box[interface {}]",
+// "Page[string,map[string]int]"), and is preserved in schema output.
 func isMechanicalTypeName(name string) bool {
-	return strings.HasPrefix(name, "[") ||
-		strings.HasPrefix(name, "map[") ||
-		strings.HasPrefix(name, "*") ||
-		strings.Contains(name, " ")
+	for _, prefix := range anonymousTypePrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
+
+// anonymousTypePrefixes lists how reflect's names of anonymous types begin.
+var anonymousTypePrefixes = []string{"[", "map[", "*", "struct {", "interface {", "func(", "chan ", "<-chan "}

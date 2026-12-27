@@ -34,6 +34,7 @@ func (d *decoder) capFor(count uint64) int {
 // type ID has already been read from c, and rejects bytes left after it.
 func (d *decoder) decodeValueMessage(typeID int64, c *cursor) (Value, error) {
 	d.allocBudget = c.len()
+	d.top = true
 	v, err := d.decodeTopLevelValue(int(typeID), "", c)
 	if err == nil && c.len() > 0 {
 		err = fmt.Errorf("%d trailing bytes after value", c.len())
@@ -109,6 +110,10 @@ func (d *decoder) decodeTyped(typeID int, iface string, c *cursor) (Value, error
 		if err != nil {
 			return nil, err
 		}
+		if d.discard {
+			_, err := c.span(n)
+			return BytesValue{}, err
+		}
 		b, err := c.bytes(n)
 		return BytesValue{b}, err
 	case 6:
@@ -173,11 +178,15 @@ func (d *decoder) decodeStructValue(typeID int, def *wireStructType, c *cursor) 
 		TypeName:  def.Common.Name,
 		GobTypeID: typeID,
 	}
-	// Each present field takes at least two bytes, a delta and a value, so
-	// the bytes left bound how many fields can follow; the bound is exact
-	// for a struct whose fields are all set.
-	if n := d.capFor(uint64(min(len(def.Fields), c.len()/2))); n > 0 {
-		sv.Fields = make([]Field, 0, n)
+	keep := !d.discard || d.top
+	d.top = false
+	if keep {
+		// Each present field takes at least two bytes, a delta and a
+		// value, so the bytes left bound how many fields can follow; the
+		// bound is exact for a struct whose fields are all set.
+		if n := d.capFor(uint64(min(len(def.Fields), c.len()/2))); n > 0 {
+			sv.Fields = make([]Field, 0, n)
+		}
 	}
 	fieldIdx := -1 // mirrors encoder's state.fieldnum, starts at -1
 	for {
@@ -203,7 +212,12 @@ func (d *decoder) decodeStructValue(typeID int, def *wireStructType, c *cursor) 
 		if err != nil {
 			return nil, atSeg(err, pathSeg{kind: segField, name: fd.Name})
 		}
-		sv.Fields = append(sv.Fields, Field{Name: fd.Name, Value: fv})
+		if keep {
+			sv.Fields = append(sv.Fields, Field{Name: fd.Name, Value: fv})
+		}
+	}
+	if !keep {
+		return NilValue{}, nil
 	}
 	// Gob omits zero-valued fields, so a sparse value can leave most of the
 	// pre-allocation unused. Decoded values may be retained, so keep only
@@ -223,6 +237,10 @@ func (d *decoder) decodeSliceValue(typeID int, def *wireSliceType, c *cursor) (V
 	}
 	if count > 1<<30 {
 		return nil, fmt.Errorf("slice element count %d exceeds limit", count)
+	}
+	d.top = false
+	if d.discard {
+		return d.discardElems(def.Elem, count, c)
 	}
 	sv := SliceValue{
 		TypeName:   def.Common.Name,
@@ -249,6 +267,10 @@ func (d *decoder) decodeMapValue(typeID int, def *wireMapType, c *cursor) (Value
 	}
 	if count > 1<<30 {
 		return nil, fmt.Errorf("map entry count %d exceeds limit", count)
+	}
+	d.top = false
+	if d.discard {
+		return d.discardEntries(def, count, c)
 	}
 	mv := MapValue{
 		TypeName:   def.Common.Name,
@@ -283,6 +305,10 @@ func (d *decoder) decodeArrayValue(typeID int, def *wireArrayType, c *cursor) (V
 	if count > 1<<30 {
 		return nil, fmt.Errorf("array element count %d exceeds limit", count)
 	}
+	d.top = false
+	if d.discard {
+		return d.discardElems(def.Elem, count, c)
+	}
 	av := ArrayValue{
 		TypeName:   def.Common.Name,
 		GobTypeID:  typeID,
@@ -301,6 +327,32 @@ func (d *decoder) decodeArrayValue(typeID int, def *wireArrayType, c *cursor) (V
 	return av, nil
 }
 
+// discardElems checks count slice or array elements of type elem, as
+// decodeSliceValue and decodeArrayValue decode them, without keeping them.
+func (d *decoder) discardElems(elem int, count uint64, c *cursor) (Value, error) {
+	for i := range count {
+		if _, err := d.decodeFieldValue(elem, c); err != nil {
+			return nil, atSeg(err, pathSeg{kind: segIndex, idx: i})
+		}
+	}
+	return NilValue{}, nil
+}
+
+// discardEntries checks count entries of the map type def, as
+// decodeMapValue decodes them, without keeping them.
+func (d *decoder) discardEntries(def *wireMapType, count uint64, c *cursor) (Value, error) {
+	for i := range count {
+		key, err := d.decodeFieldValue(def.Key, c)
+		if err != nil {
+			return nil, atSeg(err, pathSeg{kind: segMapKey, idx: i})
+		}
+		if _, err := d.decodeFieldValue(def.Elem, c); err != nil {
+			return nil, atSeg(err, pathSeg{kind: segMapValue, idx: i, name: mapKeyLabel(key)})
+		}
+	}
+	return NilValue{}, nil
+}
+
 // decodeOpaqueValue reads an opaque blob (GobEncoder, BinaryMarshaler, or
 // TextMarshaler), the concrete value of the interface named iface if that is
 // not empty, and runs the Inspector's decoders on it. The wire encoding is
@@ -309,6 +361,10 @@ func (d *decoder) decodeOpaqueValue(typeID int, typeName string, encoding Opaque
 	n, err := c.uint()
 	if err != nil {
 		return nil, err
+	}
+	if d.skipOpaque {
+		_, err := c.span(n)
+		return NilValue{}, err
 	}
 	raw, err := c.bytes(n)
 	if err != nil {
@@ -323,6 +379,9 @@ func (d *decoder) decodeOpaqueValue(typeID int, typeName string, encoding Opaque
 	d.ins.decodeOpaque(&ov, iface)
 	if d.onOpaque != nil {
 		d.onOpaque(&ov)
+	}
+	if d.discard {
+		return NilValue{}, nil
 	}
 	return ov, nil
 }
@@ -343,11 +402,15 @@ func (d *decoder) decodeOpaqueValue(typeID int, typeName string, encoding Opaque
 // value (e.g. the next field delta of the enclosing struct), which may be in
 // a later message than the one decoding started in.
 func (d *decoder) decodeInterface(c *cursor) (Value, error) {
+	keep := !d.discard || d.top
 	nameLen, err := c.uint()
 	if err != nil {
 		return nil, fmt.Errorf("reading interface type name length: %w", err)
 	}
 	if nameLen == 0 {
+		if !keep {
+			return NilValue{}, nil
+		}
 		return InterfaceValue{Value: NilValue{}}, nil
 	}
 	// The stdlib decoder caps registered type names at 1024 bytes; anything
@@ -379,6 +442,9 @@ func (d *decoder) decodeInterface(c *cursor) (Value, error) {
 	concrete, err := d.decodeTopLevelValue(concreteID, typeName, c)
 	if err != nil {
 		return nil, atSeg(err, seg)
+	}
+	if !keep {
+		return NilValue{}, nil
 	}
 	return InterfaceValue{TypeName: typeName, Value: concrete}, nil
 }

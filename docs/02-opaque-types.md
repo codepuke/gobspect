@@ -57,7 +57,7 @@ Content sniffing exists because pointers, map entries and array elements, which 
 
 - `time.Time`: exactly 15 bytes (version 1) or 16 (version 2), consistent zone fields, nanoseconds below 10⁹, and, for a guess, a year from 1 to 9999 and a zone offset under 24 hours.
 - `decimal.Decimal`: a 4-byte exponent and a canonical `big.Int`; for a guess, the exponent's first byte must be `0x00` or `0xFF`.
-- `big.Float`: version byte `1`, valid flags, and a normalized mantissa of whole 64-bit words no longer than the precision needs.
+- `big.Float`: version byte `1`, valid flags, and a normalized mantissa of whole 64-bit words, or 32-bit words as a 32-bit platform writes it, no longer than the precision needs.
 - `big.Int` and `big.Rat`: canonical encodings only (no leading zero bytes, no negative zero, a `big.Rat` in lowest terms with a positive denominator).
 - UUID: any 16 bytes that none of the above accepted.
 
@@ -153,15 +153,17 @@ Within the budget (each magnitude up to 2¹⁵ bits, 4 KiB or about 9,860 digits
 | 1 | 1 | Rounding mode (3 bits), accuracy (2 bits), form (2 bits: zero, finite, infinite), negative (1 bit) |
 | 2 | 4 | Precision in bits, big-endian uint32 |
 | 6 | 4 | Finite form only: binary exponent, big-endian int32 |
-| 10 | rest | Finite form only: the mantissa, as whole 64-bit words, most significant first, normalized |
+| 10 | rest | Finite form only: the mantissa, as whole 32- or 64-bit words (the writing platform's), most significant first, normalized |
 
 The decoder validates every field the real type's `GobDecode` leaves unchecked: a rounding mode of 7 makes `GobDecode` itself panic later. The mantissa may not have more words than the precision needs.
+
+A 32-bit platform (`GOARCH=386`, `arm`) writes the mantissa in 32-bit words: 1.5 at 24 bits of precision is `010a0000001800000001c0000000`. The real type's `GobDecode` on a 64-bit platform rejects a mantissa of an odd number of such words; gobspect accepts a mantissa whose length is a positive multiple of 4 bytes with its top bit set, at most 8 × ⌈prec/64⌉ bytes when the length is a multiple of 8 and at most 4 × ⌈prec/32⌉ bytes otherwise, which is exactly what either platform writes. It decodes and renders such a value as the same value written on a 64-bit platform, with its mantissa padded to whole 64-bit words, which leaves the value unchanged; the rendering budget below counts the padded length.
 
 `Text('f', -1)` takes time that grows with the precision and the exponent, both of which come off the wire: a 49-byte stream took more than 8 seconds, some blobs ran for minutes, and even an 18-byte blob of 1024-bit precision took 130 µs. To find the shortest decimal, `Text` works with the value's neighbours at its precision, which have f = prec − exp fractional bits (exp being the binary exponent `MantExp` reports), and its time grows as f × max(prec, f). The decoder renders `Text('f', -1)` when:
 
 - the binary exponent is within ±1100,
 - the precision is at most 4096 bits, and
-- f × max(prec, f) is at most 77,824 for each byte of the blob.
+- f × max(prec, f) is at most 77,824 for each byte of the blob, its mantissa counted in whole 64-bit words.
 
 Every value of up to 64 bits of precision within ±1100 qualifies, so every float64 does, and the most a blob can cost is a few microseconds per byte. Beyond that the decoder renders the exact hexadecimal form `Text('x', -1)`, such as `0x1.8p+2000` or `0x1p+00` for a 1 held at 2048 bits of precision, and beyond the 2¹⁵-bit mantissa budget a bounded hex form prefixed with `~`.
 
@@ -230,4 +232,4 @@ Several `Format` options affect opaque values:
 - `WithRawOpaques(true)` renders the raw bytes even when `Decoded` is set.
 - A value decoded by content sniffing (`Guessed`) is prefixed with its decoder's name and a question mark, e.g. `(time.Time?) 2024-06-01T12:00:00Z` or `(math/big.Int?) 12345`, so a guess never reads as an identification. A value matched by name renders bare. `WithUnquotedStrings` (used for CSV/TSV cells) leaves the marker out.
 - `WithRedactTypes` matches against `OpaqueValue.TypeName`, like any other type name, and against `DecodedBy`. A directly encoded opaque value often has an empty `TypeName` (see above); it is matched through the qualified name of the interface that holds it when there is one, and through the name of the decoder that recognized it, so `time.Time` redacts an unnamed `*time.Time` field decoded by sniffing.
-- A decoded string is printed bare when printable and Go-quoted otherwise, like every other name from the stream, so a custom decoder cannot put terminal escape sequences into `Format` output.
+- A decoded string is printed bare when printable and not beginning with a double quote, and Go-quoted otherwise, like every other name from the stream, so a custom decoder cannot put terminal escape sequences into `Format` output.

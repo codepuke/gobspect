@@ -439,3 +439,33 @@ func TestStream_SkipCorruptValues(t *testing.T) {
 		assert.Equal(t, 1, s.SkipCount())
 	}
 }
+
+// TestStream_DrainAllocationIsFlat checks that Schema and Stats decode a
+// value without keeping it: over a []int of millions of zeros, they
+// allocate a fixed amount beyond what reading the message itself costs,
+// whatever the length. They used to build the whole slice, about 16 bytes
+// per element, so a 61 KB gzip of 60 million zeros took gigabytes.
+func TestStream_DrainAllocationIsFlat(t *testing.T) {
+	for _, n := range []int{1 << 20, 4 << 20} {
+		data := encodeStream(t, make([]int, n)).Bytes()
+		frames := allocated(func() {
+			for _, err := range gobspect.New().Stream(bytes.NewReader(data)).Messages() {
+				require.NoError(t, err)
+			}
+		})
+		passes := []struct {
+			name string
+			run  func(s *gobspect.Stream) error
+		}{
+			{"Schema", func(s *gobspect.Stream) error { _, err := s.Schema(); return err }},
+			{"Stats", func(s *gobspect.Stream) error { _, err := s.Stats(); return err }},
+		}
+		for _, p := range passes {
+			var err error
+			alloc := allocated(func() { err = p.run(gobspect.New().Stream(bytes.NewReader(data))) })
+			require.NoError(t, err)
+			assert.Less(t, int64(alloc)-int64(frames), int64(4<<20),
+				"%s over %d zeros allocated %d bytes, reading the frames %d", p.name, n, alloc, frames)
+		}
+	}
+}

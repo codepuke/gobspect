@@ -281,7 +281,7 @@ func TestRun_Stats(t *testing.T) {
 	out := stdout.String()
 
 	assert.Contains(t, out, "messages:")
-	assert.Contains(t, out, "values: 3")
+	assert.Contains(t, out, "value messages: 3")
 	assert.Contains(t, out, "by type:")
 	// testPerson has a single Name field; presence should report 3/3.
 	assert.Contains(t, out, "Name")

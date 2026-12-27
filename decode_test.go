@@ -3,8 +3,12 @@ package gobspect_test
 import (
 	"bytes"
 	"encoding/gob"
+	"errors"
+	"fmt"
 	"io"
 	"math/big"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -214,19 +218,52 @@ func TestDecodeTypes_EmptyStream(t *testing.T) {
 }
 
 // ————————————————————————————————————————————————————————————————————————————
-// MaxBytes enforcement
+// WithReadLimit enforcement
 
-func TestMaxBytes_LimitExceeded(t *testing.T) {
-	// Encode a non-trivial value, then decode with MaxBytes set smaller than the stream.
+func TestReadLimit_LimitExceeded(t *testing.T) {
+	// Encode a non-trivial value, then decode with a read limit smaller than the stream.
 	buf := gobEncode(t, NamedPoint{Name: "hello world", Pt: Point{X: 100, Y: 200}})
 	ins := gobspect.New(gobspect.WithReadLimit(5))
 	_, err := ins.Stream(buf).Collect()
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "MaxBytes")
+	assert.ErrorIs(t, err, gobspect.ErrReadLimit)
+	assert.ErrorContains(t, err, ": stream passes the read limit of 5 bytes")
 }
 
-func TestMaxBytes_Zero_Unlimited(t *testing.T) {
-	// MaxBytes:0 (default) imposes no limit.
+// TestReadLimit_ErrorText checks that a message body announced past the
+// read limit reports the limit, rather than blaming the message that
+// happened to cross it, and matches ErrReadLimit.
+func TestReadLimit_ErrorText(t *testing.T) {
+	t.Parallel()
+	data := gobEncode(t, NamedPoint{Name: "hello world", Pt: Point{X: 100, Y: 200}}).Bytes()
+	for _, limit := range []int64{1, 3, int64(len(data) - 1)} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			t.Parallel()
+			_, err := gobspect.New(gobspect.WithReadLimit(limit)).Stream(bytes.NewReader(data)).Collect()
+			require.ErrorIs(t, err, gobspect.ErrReadLimit)
+			de, ok := errors.AsType[*gobspect.DecodeError](err)
+			require.True(t, ok)
+			assert.Equal(t, fmt.Sprintf("stream passes the read limit of %d bytes", limit), de.Err.Error())
+		})
+	}
+}
+
+// TestReadLimit_ReaderErrorText checks the same for the limit as the reader
+// enforces it, a byte at a time, when it falls just before the length prefix
+// of the second message.
+func TestReadLimit_ReaderErrorText(t *testing.T) {
+	t.Parallel()
+	data := gobEncodeMultiple(t, Point{X: 1, Y: 2}, Point{X: 3, Y: 4}).Bytes()
+	first := int64(gobEncode(t, Point{X: 1, Y: 2}).Len())
+	_, err := gobspect.New(gobspect.WithReadLimit(first)).Stream(bytes.NewReader(data)).Collect()
+	require.ErrorIs(t, err, gobspect.ErrReadLimit)
+	de, ok := errors.AsType[*gobspect.DecodeError](err)
+	require.True(t, ok)
+	assert.Equal(t, fmt.Sprintf("stream passes the read limit of %d bytes", first), de.Err.Error())
+}
+
+func TestReadLimit_Zero_Unlimited(t *testing.T) {
+	// A read limit of 0 (the default) imposes no limit.
 	buf := gobEncode(t, NamedPoint{Name: "hello world", Pt: Point{X: 100, Y: 200}})
 	ins := gobspect.New(gobspect.WithReadLimit(0))
 	vals, err := ins.Stream(buf).Collect()
@@ -234,7 +271,7 @@ func TestMaxBytes_Zero_Unlimited(t *testing.T) {
 	require.Len(t, vals, 1)
 }
 
-func TestMaxBytes_ReadByteBoundary(t *testing.T) {
+func TestReadLimit_ReadByteBoundary(t *testing.T) {
 	// Build a two-value stream using a single encoder so both values share one
 	// type-definition message.  The byte layout is:
 	//   [type-def msg][value1 msg][value2 msg]
@@ -251,21 +288,21 @@ func TestMaxBytes_ReadByteBoundary(t *testing.T) {
 	require.Equal(t, single.Bytes(), multiBytes[:boundary],
 		"single-value and multi-value streams must share a common prefix")
 
-	// With MaxBytes == boundary the countingReader has consumed exactly
+	// With a limit of boundary the countingReader has consumed exactly
 	// `boundary` bytes after value1.  The next ReadByte call (for value2's
 	// length prefix) increments cr.n to boundary+1, exceeding the limit.
 	// The error must surface cleanly via ReadByte, not be silently swallowed.
 	ins := gobspect.New(gobspect.WithReadLimit(boundary))
 	vals, err := ins.Stream(bytes.NewReader(multiBytes)).Collect()
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "MaxBytes",
-		"limit error must name MaxBytes so callers can identify it")
+	assert.ErrorIs(t, err, gobspect.ErrReadLimit,
+		"the limit error must match ErrReadLimit so callers can identify it")
 	// value1 was fully decoded before the limit was hit.
 	require.Len(t, vals, 1)
 }
 
-func TestMaxBytes_PartialResults(t *testing.T) {
-	// Encode two values; MaxBytes triggers during the second. The first value
+func TestReadLimit_PartialResults(t *testing.T) {
+	// Encode two values; the read limit triggers during the second. The first value
 	// should still be returned with the error.
 	buf := gobEncodeMultiple(t, Point{X: 1, Y: 2}, NamedPoint{Name: "toolong", Pt: Point{3, 4}})
 	totalLen := buf.Len()
@@ -274,7 +311,7 @@ func TestMaxBytes_PartialResults(t *testing.T) {
 	s := ins.Stream(buf)
 	values, err := s.Collect()
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "MaxBytes")
+	assert.ErrorIs(t, err, gobspect.ErrReadLimit)
 	// At least the first value was decoded before the limit was hit.
 	assert.NotEmpty(t, values, "expected partial results before limit")
 }
@@ -569,4 +606,47 @@ func TestWireTypeDefName_GobEncoderT(t *testing.T) {
 	// big.Int's CommonType.Name is "" when encoded directly (not through an interface).
 	// The elem name may be "" here; what matters is that the GobEncoderT branch ran.
 	_ = bis.Elem.Name
+}
+
+// longTaggedConfig has a field of anonymous struct type with struct tags.
+// gob names such a type by reflect's String form, tags included, so an
+// ordinary configuration struct sends a type name of well over a kilobyte.
+type longTaggedConfig struct {
+	Server struct {
+		Host         string        `json:"host" yaml:"host" env:"SERVER_HOST" default:"localhost"`
+		Port         int           `json:"port" yaml:"port" env:"SERVER_PORT" default:"8080"`
+		ReadTimeout  time.Duration `json:"read_timeout" yaml:"read_timeout" env:"SERVER_READ_TIMEOUT"`
+		WriteTimeout time.Duration `json:"write_timeout" yaml:"write_timeout" env:"SERVER_WRITE_TIMEOUT"`
+		IdleTimeout  time.Duration `json:"idle_timeout" yaml:"idle_timeout" env:"SERVER_IDLE_TIMEOUT"`
+		TLSCertFile  string        `json:"tls_cert_file" yaml:"tls_cert_file" env:"SERVER_TLS_CERT_FILE"`
+		TLSKeyFile   string        `json:"tls_key_file" yaml:"tls_key_file" env:"SERVER_TLS_KEY_FILE"`
+		MaxBodyBytes int64         `json:"max_body_bytes" yaml:"max_body_bytes" env:"SERVER_MAX_BODY_BYTES"`
+		BasePath     string        `json:"base_path" yaml:"base_path" env:"SERVER_BASE_PATH" default:"/"`
+		CORSOrigins  []string      `json:"cors_origins" yaml:"cors_origins" env:"SERVER_CORS_ORIGINS"`
+		LogRequests  bool          `json:"log_requests" yaml:"log_requests" env:"SERVER_LOG_REQUESTS"`
+		TrustProxy   bool          `json:"trust_proxy" yaml:"trust_proxy" env:"SERVER_TRUST_PROXY"`
+	}
+}
+
+// TestDecode_LongAnonymousStructTypeName decodes a stream the standard
+// library writes and reads back, whose anonymous struct type has a name
+// longer than a kilobyte. It guards the type-name limit against being
+// lowered to a size real streams exceed.
+func TestDecode_LongAnonymousStructTypeName(t *testing.T) {
+	t.Parallel()
+	var cfg longTaggedConfig
+	cfg.Server.Host = "example.com"
+	cfg.Server.Port = 443
+	cfg.Server.BasePath = "/api"
+	wantName := reflect.TypeOf(cfg.Server).String()
+	require.Greater(t, len(wantName), 1024, "the type name must be longer than a kilobyte")
+
+	s := gobspect.New().Stream(gobEncode(t, cfg))
+	vals, err := s.Collect()
+	require.NoError(t, err)
+	require.Len(t, vals, 1)
+	server := vals[0].(gobspect.StructValue).Fields[0].Value.(gobspect.StructValue)
+	assert.Equal(t, wantName, server.TypeName)
+	assert.Len(t, server.Fields, 3)
+	assert.True(t, slices.ContainsFunc(s.Types(), func(ti gobspect.TypeInfo) bool { return ti.Name == wantName }))
 }

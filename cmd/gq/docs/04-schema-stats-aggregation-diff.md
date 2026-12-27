@@ -55,7 +55,7 @@ Pass `-schema-format json` for a machine-readable rendering suitable for downstr
 gq -schema -schema-format json -f demo_data.gob
 ```
 
-The output is a JSON array of type declarations with `name`, `kind`, and kind-specific keys (`fields`, `target`, `annotation`).
+The output is a JSON array of type declarations with `name`, `id` (the stream type ID behind the declaration), `kind`, and kind-specific keys (`fields`, `target`, `annotation`).
 
 For a lower-level view, `-types` prints the raw wire-format type definitions as JSON — each type's stream-scoped ID, name and kind, its fields with their type IDs, and its key and element type references, exactly as they appear in the stream. It is mostly useful for debugging gob encodings themselves; for everyday "what's in this file" questions, `-schema` is the friendlier answer.
 
@@ -156,7 +156,7 @@ gq -stats -f demo_data.gob
 ```
 
 ```text
-messages: 1505 (values: 1500, type defs: 5)
+messages: 1505 (value messages: 1500, type defs: 5)
 body bytes: 174840
 opaque values: 1500 decoded, 0 undecoded
 

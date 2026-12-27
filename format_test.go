@@ -399,6 +399,95 @@ func TestFormat_WithRedactTypes_CombinedWithRedactKeys(t *testing.T) {
 	assert.Contains(t, got, "alice")
 }
 
+// Types for TestFormat_WithRedactTypes_Containers. gob sends redactSecret
+// without a name: it is first reached as a map value, and gob then names it
+// nowhere else either.
+type (
+	redactSecret     struct{ Token string }
+	redactSecretMap  map[string]string
+	redactSecretList []string
+	redactSecretArr  [2]string
+	redactHolder     struct {
+		ByName map[string]redactSecret
+		Keys   redactSecretMap
+		List   redactSecretList
+		Arr    redactSecretArr
+		Ptrs   []*redactSecret
+		Elems  [1]redactSecret
+		ByKey  map[redactSecret]int
+		Nested map[string][]*redactSecret
+		Public string
+	}
+)
+
+// TestFormat_WithRedactTypes_Containers checks that WithRedactTypes matches
+// named map, slice and array types, and structs gob sends unnamed as map
+// keys and values and slice and array elements, by the names their
+// containers give them. Both used to print in clear.
+func TestFormat_WithRedactTypes_Containers(t *testing.T) {
+	t.Parallel()
+	v := redactHolder{
+		ByName: map[string]redactSecret{"a": {"s-byname"}},
+		Keys:   redactSecretMap{"aws": "s-keys"},
+		List:   redactSecretList{"s-list"},
+		Arr:    redactSecretArr{"s-arr", "s-arr2"},
+		Ptrs:   []*redactSecret{{"s-ptrs"}},
+		Elems:  [1]redactSecret{{"s-elems"}},
+		ByKey:  map[redactSecret]int{{"s-bykey"}: 1},
+		Nested: map[string][]*redactSecret{"n": {{"s-nested"}}},
+		Public: "visible",
+	}
+	vals, err := gobspect.New().Stream(gobEncode(t, v)).Collect()
+	require.NoError(t, err)
+	require.Len(t, vals, 1)
+	clear := gobspect.Format(vals[0])
+	require.Contains(t, clear, "s-byname")
+
+	for _, types := range [][]string{
+		{"redactSecret", "redactSecretMap", "redactSecretList", "redactSecretArr"},
+		{"gobspect_test.redactSecret", "gobspect_test.redactSecretMap", "gobspect_test.redactSecretList", "gobspect_test.redactSecretArr"},
+	} {
+		got := gobspect.Format(vals[0], gobspect.WithRedactTypes(gobspect.RedactTypesConfig{Types: types}))
+		for _, secret := range []string{"s-byname", "s-keys", "s-list", "s-arr", "s-ptrs", "s-elems", "s-bykey", "s-nested"} {
+			assert.NotContains(t, got, secret, "redacting %v", types)
+		}
+		assert.Contains(t, got, "visible", "redacting %v", types)
+		assert.Contains(t, got, "ByName: map[string]", "only the values are redacted, not the map")
+	}
+}
+
+// TestFormat_WithRedactTypes_AnonymousContainerNames checks that the
+// reflect name of an anonymous container does not match the name of its
+// element type, and that a struct a container names is matched only by
+// that name.
+func TestFormat_WithRedactTypes_AnonymousContainerNames(t *testing.T) {
+	t.Parallel()
+	item := gobspect.StructValue{Fields: []gobspect.Field{{Name: "N", Value: gobspect.StringValue{V: "inside"}}}}
+	slice := gobspect.SliceValue{TypeName: "[]main.Item", ElemType: "type70", Elems: []gobspect.Value{gobspect.StringValue{V: "elem"}}}
+	unnamedElems := gobspect.SliceValue{TypeName: "[]*main.Item", ElemType: "type70", Elems: []gobspect.Value{item}}
+	tests := []struct {
+		name   string
+		v      gobspect.Value
+		types  []string
+		hidden bool
+	}{
+		{"anonymous slice, element name", slice, []string{"Item"}, false},
+		{"anonymous slice, qualified element name", slice, []string{"main.Item"}, false},
+		{"anonymous slice, its own name", slice, []string{"[]main.Item"}, true},
+		{"unnamed element, its name", unnamedElems, []string{"Item"}, true},
+		{"unnamed element, another name", unnamedElems, []string{"Other"}, false},
+		{"unnamed element, another package", unnamedElems, []string{"other.Item"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := gobspect.Format(tt.v, gobspect.WithRedactTypes(gobspect.RedactTypesConfig{Types: tt.types}))
+			hidden := !strings.Contains(got, "elem") && !strings.Contains(got, "inside")
+			assert.Equal(t, tt.hidden, hidden, "got %q", got)
+		})
+	}
+}
+
 // — WithBytesFormat tests ——————————————————————————————————————————————————————
 
 // TestParseBytesFormat checks each accepted name, case-insensitively, and

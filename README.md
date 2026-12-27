@@ -263,7 +263,7 @@ These options are passed to `Format(v, ...FormatOption)`:
 | `WithColor(scheme)` | `FormatOption` | Syntax highlighting, e.g. `ANSIColorScheme`. |
 | `WithUnquotedStrings(bool)` | `FormatOption` | Write strings and decoded opaque text bare and unescaped, for writers that escape cells themselves. |
 
-Names from the stream (type, field and type-label names) and decoded opaque strings are printed bare when printable and Go-quoted otherwise; string values are always quoted. A crafted stream cannot put terminal escape sequences or forged lines into `Format` output. Rendering streams to the writer and takes time linear in the output, however deep the tree, apart from a logarithmic factor for sorting large maps.
+Names from the stream (type, field and type-label names) and decoded opaque strings are printed bare when printable and not beginning with a double quote, and Go-quoted otherwise; string values are always quoted. A crafted stream cannot put terminal escape sequences or forged lines into `Format` output. Rendering streams to the writer and takes time linear in the output, however deep the tree, apart from a logarithmic factor for sorting large maps.
 
 `FormatScalar(v, opts...)` renders one scalar (bool, number, string, bytes, nil, opaque, or an interface holding one) exactly as `Format` would, and reports `false` for composites. The `tabular`, `diff` and `gq` packages use it, so a value reads the same everywhere.
 
@@ -296,7 +296,7 @@ out := gobspect.Format(v,
 )
 ```
 
-`WithRedactTypes` redacts all values whose `TypeName` matches, regardless of where they appear; an opaque value also matches by the decoder that recognized it (`DecodedBy`), so `time.Time` catches a time gob left unnamed. It accepts a `RedactTypesConfig` that controls which types to redact and how the fill characters are rendered:
+`WithRedactTypes` redacts all values whose `TypeName` matches, regardless of where they appear: structs, named maps, slices and arrays, interface values and opaque values. An opaque value also matches by the decoder that recognized it (`DecodedBy`), so `time.Time` catches a time gob left unnamed. It accepts a `RedactTypesConfig` that controls which types to redact and how the fill characters are rendered:
 
 ```go
 out := gobspect.Format(v,
@@ -313,6 +313,8 @@ Both options may be combined; a value is redacted if it matches either rule.
 Key matching for struct fields is by exact field name. For map entries with string keys, matching is by the key's raw value (`"password"` matches the key `"password"`); bool and numeric keys match their rendering (`"42"`), and interface wrappers around a key are looked through. Case-sensitive exact match only.
 
 Type matching ignores leading `*`s and accepts either spelling of a type gob names two ways: a value encoded directly carries the bare name (`Time`), while a value in an interface field carries the qualified name it was registered under (`time.Time`). `"Time"` and `"time.Time"` both redact every `time.Time`. A qualified name never matches a differently qualified interface value, but since a direct value carries no package, `"time.Time"` also redacts a direct value of another type named `Time`.
+
+gob sends map keys and values, array elements and the elements of slices of pointers without a type name when their type is first reached that way. Such a value is matched by the name its container's type name gives it: `"Secret"` redacts the values of a `map[string]Secret` and the elements of a `[]*Secret`. The elements of a named container type, such as `type Vault map[string]Secret`, carry no name when gob sends them unnamed; redact the container (`"Vault"`) or use `WithRedactKeys` for those.
 
 With `TextLength: 0`, a single-line value becomes as many fill characters as its rendering has runes, and a multi-line value becomes three.
 
@@ -375,9 +377,11 @@ Limits can be set at construction time to bound resource use on untrusted input:
 ins := gobspect.New(gobspect.WithReadLimit(4 * 1024 * 1024)) // 4 MiB
 ```
 
-`WithReadLimit` caps the total bytes read across the entire stream. Zero means no limit.
+`WithReadLimit` caps the total bytes read across the entire stream. Zero means no limit. A stream that would pass it fails with a fatal error, `stream passes the read limit of N bytes`, that matches `gobspect.ErrReadLimit` under `errors.Is`.
 
-Hard limits are always enforced regardless of options: 64 MiB per message, 65536 struct fields, 2^30 elements in slices, maps, and arrays, and 10,000 levels of value nesting (`WithMaxDepth` raises it, at a cost in goroutine stack). Memory follows the bytes actually present rather than the counts a stream announces, so a short hostile stream cannot make the decoder allocate gigabytes.
+Hard limits are always enforced regardless of options: 64 MiB per message, 65536 struct fields, 2^30 elements in slices, maps, and arrays, 64 KiB per type or field name, and 10,000 levels of value nesting (`WithMaxDepth` raises it, at a cost in goroutine stack). Memory follows the bytes actually present rather than the counts a stream announces, so a short hostile stream cannot make the decoder allocate gigabytes.
+
+The limits bound decoding, not rendering. Rendered output can exceed the input by up to one name's length per value, and indentation adds about twice the depth to every line: a 40 KB stream nested 9,000 levels deep renders to about 5 GB of indented JSON. Rendering takes time linear in its output, so when the input is untrusted, render with `FormatTo` or `ToJSONTo` into a writer that stops at a size you can afford.
 
 ## Error handling
 
