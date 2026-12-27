@@ -6,7 +6,8 @@
 //
 // With no arguments, reads from stdin and prints all top-level values.
 // With one positional argument, it is the query expression; input comes from
-// -file or stdin.
+// -file or stdin. If it names a file and there is no -file and no input on
+// stdin, gq says to pass the file with -file.
 // Two or more positional arguments is an error.
 //
 // Flags may come before or after the query, as in jq; "--" ends them, so

@@ -72,6 +72,7 @@ type config struct {
 	set         map[string]bool // flags passed explicitly, "f" folded into "file"
 	fileFlag    string          // "-f" or "-file", as passed, for messages
 	query       string          // normalized query expression
+	queryArg    string          // the query as given, a lone positional argument
 	path        query.Path
 	mode        mode
 	modeFlag    string // the flag that selected mode, e.g. "-sum"; "" for modeValues
@@ -182,9 +183,10 @@ func parseConfig(args []string, stdout, stderr io.Writer) (*config, error) {
 	case 0:
 	case 1:
 		c.query = positional[0]
+		c.queryArg = positional[0]
 	default:
 		if slices.ContainsFunc(positional, isFile) {
-			return nil, usageErrorf("pass the input with -f: gq -f FILE 'QUERY'")
+			return nil, errPassWithF
 		}
 		return nil, usageError(errors.New("too many arguments"))
 	}
@@ -254,9 +256,13 @@ func isBoolFlag(f *flag.Flag) bool {
 	return ok && b.IsBoolFlag()
 }
 
+// errPassWithF answers a command line that names the input file without -f.
+var errPassWithF = usageErrorf("pass the input with -f: gq -f FILE 'QUERY'")
+
 // isFile reports whether path names an existing file other than a
 // directory. Only a command line that is already wrong is checked, to say
-// how to fix it: a lone positional argument is always the query.
+// how to fix it: one with two positional arguments, or one whose lone
+// positional argument, otherwise the query, meets an empty input.
 func isFile(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && !fi.IsDir()

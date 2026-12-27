@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -191,6 +192,96 @@ func TestRun_ExtraArgumentNamesAFile(t *testing.T) {
 			assert.Empty(t, stdout.String())
 		})
 	}
+}
+
+// TestRun_LoneFileArgumentWithEmptyInput verifies that a lone positional
+// argument naming an existing file, given no -f and an empty stdin, is
+// answered with the -f form: the user meant the file as the input, and
+// reading it as a query would print a count of 0 or a miss.
+func TestRun_LoneFileArgumentWithEmptyInput(t *testing.T) {
+	t.Parallel()
+	path := writeTempGob(t, testPerson{Name: "Alice"})
+	const hint = "gq: pass the input with -f: gq -f FILE 'QUERY'\n"
+	emptyFile := filepath.Join(t.TempDir(), "empty")
+	require.NoError(t, os.WriteFile(emptyFile, nil, 0o600))
+
+	stdins := []struct {
+		name  string
+		stdin func(t *testing.T) io.Reader
+	}{
+		{name: "empty reader", stdin: func(*testing.T) io.Reader { return strings.NewReader("") }},
+		{name: "null device", stdin: func(t *testing.T) io.Reader { return openForTest(t, os.DevNull) }},
+		{name: "empty regular file", stdin: func(t *testing.T) io.Reader { return openForTest(t, emptyFile) }},
+		{name: "empty pipe", stdin: func(t *testing.T) io.Reader {
+			pr, pw, err := os.Pipe()
+			require.NoError(t, err)
+			require.NoError(t, pw.Close())
+			t.Cleanup(func() { pr.Close() })
+			return pr
+		}},
+	}
+	modes := [][]string{{"-count"}, {}, {"-format", "csv"}}
+	for _, in := range stdins {
+		for _, mode := range modes {
+			args := append(slices.Clone(mode), path)
+			t.Run(in.name+"/"+strings.Join(mode, " "), func(t *testing.T) {
+				t.Parallel()
+				var stdout, stderr bytes.Buffer
+				exitCode := run(args, in.stdin(t), &stdout, &stderr)
+
+				assert.Equal(t, exitUsage, exitCode)
+				assert.Equal(t, hint, stderr.String())
+				assert.Empty(t, stdout.String())
+			})
+		}
+	}
+}
+
+// TestRun_LoneArgumentStaysTheQuery verifies the cases the -f hint leaves
+// alone: a lone positional is the query unless it names a file and the
+// input is empty.
+func TestRun_LoneArgumentStaysTheQuery(t *testing.T) {
+	t.Parallel()
+	path := writeTempGob(t, testPerson{Name: "Alice"})
+
+	tests := []struct {
+		name       string
+		args       []string
+		stdin      func(t *testing.T) io.Reader
+		wantStdout string
+	}{
+		{
+			name: "not a file, empty input", args: []string{"-count", ".Name"},
+			stdin: func(*testing.T) io.Reader { return strings.NewReader("") }, wantStdout: "0\n",
+		},
+		{
+			name: "a file, input on stdin", args: []string{"-count", path},
+			stdin: func(t *testing.T) io.Reader { return gobEncodeValues(t, testPerson{Name: "Bob"}) }, wantStdout: "0\n",
+		},
+		{
+			name: "a file, input with -f", args: []string{"-count", "-f", path, path},
+			stdin: func(*testing.T) io.Reader { return strings.NewReader("") }, wantStdout: "0\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			exitCode := run(tt.args, tt.stdin(t), &stdout, &stderr)
+
+			assert.Equal(t, exitOK, exitCode, "stderr: %s", stderr.String())
+			assert.Equal(t, tt.wantStdout, stdout.String())
+		})
+	}
+}
+
+// openForTest opens path for reading, closing it when the test ends.
+func openForTest(t *testing.T, path string) *os.File {
+	t.Helper()
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { f.Close() })
+	return f
 }
 
 // TestRun_NoInputOnTerminal verifies that gq refuses to wait on a stdin

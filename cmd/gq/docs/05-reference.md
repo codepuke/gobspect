@@ -11,7 +11,7 @@ gq [flags] [query]
 ```
 
 - **No positional arguments** — reads from stdin (or the file given with `-f`) and prints all values.
-- **One positional argument** — it is the query expression; input still comes from `-f` or stdin.
+- **One positional argument** — it is the query expression; input still comes from `-f` or stdin. If it names an existing file, there is no `-f`, and stdin is empty (`/dev/null` or an empty pipe), the file was meant as the input: `gq -count demo_data.gob </dev/null` is a usage error (exit 2) with the message below, given before any output.
 - **Two or more positional arguments** — usage error (exit 2). When one of them names an existing file, the message says how to pass it: `gq: pass the input with -f: gq -f FILE 'QUERY'`.
 
 Flags may come before or after the query, as in jq, and the two orders mean the same:

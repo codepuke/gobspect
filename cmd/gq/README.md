@@ -54,7 +54,7 @@ gq [flags] [query]
 ```
 
 - **No arguments** — reads from stdin (or `-f`), prints all values.
-- **One positional argument** — it is the query expression; input comes from `-f` or stdin.
+- **One positional argument** — it is the query expression; input comes from `-f` or stdin. If it names an existing file and there is no `-f` and no input on stdin, gq says to pass the file with `-f`.
 - **Two or more positional arguments** — error. When one names an existing file, gq says to pass it with `-f`.
 
 Flags may also follow the query, as in jq: `gq -f demo_data.gob .ID -format json`. `--` ends the flags. Without `-f`, stdin must not be a terminal: gq exits 2 with `gq: no input: pass -f FILE or pipe a gob stream` rather than wait.

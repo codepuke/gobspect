@@ -63,11 +63,36 @@ func (c *config) openInput(stdin io.Reader) (io.Reader, func(), error) {
 	if waitsForTyping(stdin) {
 		return nil, nil, usageErrorf("no input: pass -f FILE or pipe a gob stream")
 	}
+	// A lone positional argument is the query. When it names a file and
+	// stdin is empty, the user meant the file as the input: say how to pass
+	// it, before any mode writes a count of 0 or a miss.
+	if c.queryArg != "" && isFile(c.queryArg) {
+		var empty bool
+		if stdin, empty = isEmpty(stdin); empty {
+			return nil, nil, errPassWithF
+		}
+	}
 	r, err := decompress.Reader(stdin, zipOptions(c.readLimit)...)
 	if err != nil {
 		return nil, nil, err
 	}
 	return r, func() { r.Close() }, nil
+}
+
+// isEmpty reports whether r has nothing to read, and returns a reader to
+// use in its place, which still holds whatever r had. A regular file is
+// checked without reading, so it stays seekable, as a zip archive read in
+// place needs; anything else is peeked through a buffer.
+func isEmpty(r io.Reader) (io.Reader, bool) {
+	if f, ok := r.(*os.File); ok {
+		if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() {
+			pos, err := f.Seek(0, io.SeekCurrent)
+			return r, err == nil && pos >= fi.Size()
+		}
+	}
+	br := bufio.NewReader(r)
+	_, err := br.Peek(1)
+	return br, errors.Is(err, io.EOF)
 }
 
 // openFile opens the file at path behind transparent decompression. The
