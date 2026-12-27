@@ -8,6 +8,7 @@ import (
 	"io"
 	"iter"
 	"os"
+	"runtime"
 	"slices"
 
 	"github.com/codepuke/gobspect"
@@ -15,55 +16,93 @@ import (
 	"github.com/codepuke/gobspect/diff"
 	"github.com/codepuke/gobspect/gq"
 	"github.com/codepuke/gobspect/tabular"
+	"golang.org/x/term"
 )
 
 // execute opens the input and runs the selected mode, writing to out. color
-// reports whether color output is on.
-func execute(c *config, stdin io.Reader, out *bufio.Writer, color bool) error {
-	in, closeIn, err := c.open(c.file, stdin)
+// reports whether color output is on. skipped is the number of corrupt
+// values -skip-errors skipped in the input.
+func execute(c *config, stdin io.Reader, out *bufio.Writer, color bool) (skipped int, err error) {
+	in, closeIn, err := c.openInput(stdin)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer closeIn()
 
 	ins := c.inspector()
-	switch c.mode {
-	case modeDiff:
-		return runDiff(c, ins, in, out, color)
-	case modeSchema:
-		return runSchema(c, ins.Stream(in), out, color)
-	case modeTypes:
-		return runTypes(ins.Stream(in), out)
-	case modeStats:
-		return runStats(c, ins.Stream(in), out)
-	case modeAggregate:
-		return runAggregate(c, ins.Stream(in), out)
-	default:
-		return runValues(c, ins.Stream(in), out, color)
+	if c.mode == modeDiff {
+		return 0, runDiff(c, ins, in, out, color) // -skip-errors is refused with -diff
 	}
+	stream := ins.Stream(in)
+	switch c.mode {
+	case modeSchema:
+		err = runSchema(c, stream, out, color)
+	case modeTypes:
+		err = runTypes(stream, out)
+	case modeStats:
+		err = runStats(c, stream, out)
+	case modeAggregate:
+		err = runAggregate(c, stream, out)
+	default:
+		err = runValues(c, stream, out, color)
+	}
+	return stream.SkipCount(), err
 }
 
-// open opens path, or stdin when path is empty, behind transparent
-// decompression. The returned func releases both. A stdin that is a
-// terminal is a usage error: nobody types a gob stream, so gq would only
-// sit waiting.
-func (c *config) open(path string, stdin io.Reader) (io.Reader, func(), error) {
-	opts := zipOptions(c.readLimit)
-	if path == "" {
-		if waitsForTyping(stdin) {
-			return nil, nil, usageErrorf("no input: pass -f FILE or pipe a gob stream")
-		}
-		r, err := decompress.Reader(stdin, opts...)
-		if err != nil {
-			return nil, nil, err
-		}
-		return r, func() { r.Close() }, nil
+// openInput opens the input, the -f file or else stdin, behind transparent
+// decompression. The returned func releases it. A stdin that is a terminal
+// is a usage error: nobody types a gob stream, so gq would only sit
+// waiting.
+func (c *config) openInput(stdin io.Reader) (io.Reader, func(), error) {
+	if c.file != "" {
+		return c.openFile(c.file)
 	}
+	if stdin == nil {
+		return nil, nil, errors.New("no input: stdin is not available")
+	}
+	if waitsForTyping(stdin) {
+		return nil, nil, usageErrorf("no input: pass -f FILE or pipe a gob stream")
+	}
+	// A lone positional argument is the query. When it names a file and
+	// stdin is empty, the user meant the file as the input: say how to pass
+	// it, before any mode writes a count of 0 or a miss.
+	if c.queryArg != "" && isFile(c.queryArg) {
+		var empty bool
+		if stdin, empty = isEmpty(stdin); empty {
+			return nil, nil, errPassWithF
+		}
+	}
+	r, err := decompress.Reader(stdin, zipOptions(c.readLimit)...)
+	if err != nil {
+		return nil, nil, err
+	}
+	return r, func() { r.Close() }, nil
+}
+
+// isEmpty reports whether r has nothing to read, and returns a reader to
+// use in its place, which still holds whatever r had. A regular file is
+// checked without reading, so it stays seekable, as a zip archive read in
+// place needs; anything else is peeked through a buffer.
+func isEmpty(r io.Reader) (io.Reader, bool) {
+	if f, ok := r.(*os.File); ok {
+		if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() {
+			pos, err := f.Seek(0, io.SeekCurrent)
+			return r, err == nil && pos >= fi.Size()
+		}
+	}
+	br := bufio.NewReader(r)
+	_, err := br.Peek(1)
+	return br, errors.Is(err, io.EOF)
+}
+
+// openFile opens the file at path behind transparent decompression. The
+// returned func releases both.
+func (c *config) openFile(path string) (io.Reader, func(), error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	r, err := decompress.Reader(f, opts...)
+	r, err := decompress.Reader(f, zipOptions(c.readLimit)...)
 	if err != nil {
 		f.Close()
 		return nil, nil, err
@@ -72,12 +111,20 @@ func (c *config) open(path string, stdin io.Reader) (io.Reader, func(), error) {
 }
 
 // waitsForTyping reports whether reading r would wait for someone to type
-// a stream: whether r is a character device, such as a terminal, other than
-// the null device, which reads as an empty stream. It is a variable so that
-// tests can stand in for a terminal.
+// a stream: whether r is a terminal (a console on Windows) or, on Unix, any
+// other character device but the null device, which reads as an empty
+// stream. Windows stat cannot tell a console from NUL, since both are
+// character devices without file IDs, so there only a console counts. It
+// is a variable so that tests can stand in for a terminal.
 var waitsForTyping = func(r io.Reader) bool {
 	f, ok := r.(*os.File)
 	if !ok {
+		return false
+	}
+	if term.IsTerminal(int(f.Fd())) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
 		return false
 	}
 	fi, err := f.Stat()
@@ -268,7 +315,7 @@ func runStats(c *config, stream *gobspect.Stream, out *bufio.Writer) error {
 // differing position is written as soon as it is found, so neither stream
 // is held in memory. A decode error therefore ends the output partway.
 func runDiff(c *config, ins *gobspect.Inspector, in io.Reader, out *bufio.Writer, color bool) error {
-	before, closeBefore, err := c.open(c.diffPath, nil)
+	before, closeBefore, err := c.openFile(c.diffPath)
 	if err != nil {
 		return fmt.Errorf("opening diff target: %w", err)
 	}

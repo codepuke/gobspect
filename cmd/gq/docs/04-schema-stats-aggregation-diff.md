@@ -18,7 +18,7 @@ Each of these flags selects an exclusive mode:
 
 Only one mode may be active at a time. Combining two mode flags — say `-schema` with `-diff`, or `-sum` with `-count` — is a usage error: `gq` exits 2 with a message naming the conflict rather than guessing which one you meant.
 
-The same strictness applies to flags that a mode would ignore. Passing `-format csv` with `-stats`, or `-sort` with `-schema`, is rejected with a usage error instead of being silently dropped. Input-selection and decode flags (`-f`, `-skip-errors`, `-read-limit`) and `-no-color` work in every mode; `-color` only where there is color to force (`pretty` diffs and `go` schemas). The [Flag reference](05-reference.md#flag-compatibility) has the full compatibility table.
+The same strictness applies to flags that a mode would ignore. Passing `-format csv` with `-stats`, or `-sort` with `-schema`, is rejected with a usage error instead of being silently dropped. Input-selection and decode flags (`-f`, `-read-limit`, and `-skip-errors` everywhere but `-diff`) and `-no-color` work in every mode; `-color` only where there is color to force (`pretty` diffs and `go` schemas). The [Flag reference](05-reference.md#flag-compatibility) has the full compatibility table.
 
 ## Schema
 
@@ -218,7 +218,22 @@ gq -avg Price -f demo_data.gob '[Status=shipped].Items.*'
 gq -max ID -f demo_data.gob
 ```
 
-The query expression filters the match set first; the aggregation path then picks the numeric field out of each match. This composes naturally with everything on the [Query language](01-query-language.md) page: filters, wildcards, recursive descent.
+The query expression filters the match set first; the aggregation path then picks the numeric field out of each match. This composes naturally with everything on the [Query language](01-query-language.md) page: filters, wildcards, recursive descent. An aggregation path that fans out contributes every value it reaches, each node once, so these three commands all sum the price of every line item:
+
+```sh
+# Each prints 223358.07999999897
+gq -sum 'Items.*.Price' -f demo_data.gob
+gq -sum '..Price' -f demo_data.gob
+gq -sum Price -f demo_data.gob '.Items.*'
+
+# Highest line-item price: 99.99
+gq -max 'Items.*.Price' -f demo_data.gob
+
+# Average quantity per line item: 5.591868473672517
+gq -avg 'Items.*.Quantity' -f demo_data.gob
+```
+
+`-avg` divides by the number of values aggregated, here the 4,501 line items, not by the 1,500 orders it found them in.
 
 The aggregation path must reach a number: an integer, an unsigned integer or a float. Anything else, including a string, a `time.Time` and the opaque numbers (`big.Int`, `big.Rat`, `big.Float`, `decimal.Decimal`), is a usage error that names the path, exit 2:
 

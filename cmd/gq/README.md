@@ -54,7 +54,7 @@ gq [flags] [query]
 ```
 
 - **No arguments** — reads from stdin (or `-f`), prints all values.
-- **One positional argument** — it is the query expression; input comes from `-f` or stdin.
+- **One positional argument** — it is the query expression; input comes from `-f` or stdin. If it names an existing file and there is no `-f` and no input on stdin, or the mode takes no query (`-schema`, `-types`, `-stats`, `-diff`), gq says to pass the file with `-f`.
 - **Two or more positional arguments** — error. When one names an existing file, gq says to pass it with `-f`.
 
 Flags may also follow the query, as in jq: `gq -f demo_data.gob .ID -format json`. `--` ends the flags. Without `-f`, stdin must not be a terminal: gq exits 2 with `gq: no input: pass -f FILE or pipe a gob stream` rather than wait.
@@ -71,7 +71,7 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 | `-schema-format` | `go` | Schema output format: `go` (Go-style declarations) or `json` (machine-readable) |
 | `-types` | false | Print raw type definitions as JSON and exit |
 | `-stats` | false | Print stream-level statistics (message counts, per-type breakdown, field presence) and exit; pairs with `-format json` |
-| `-index N` | -1 | Print only the Nth value (0-based); -1 = all; an index past the end of the stream is an error |
+| `-index N` | -1 | Print only the Nth value (0-based); -1 = all; an index past the end of the stream is an error, and so is one naming a value `-skip-errors` skipped, which keeps its position |
 | `-bytes` | `hex` | Byte slice rendering: `hex`, `base64`, or `literal`; `pretty`/`csv`/`tsv` only |
 | `-max-bytes N` | 64 | Truncation limit for byte slices; 0 = no limit; `pretty`/`csv`/`tsv` only |
 | `-color` | auto | Force color on; `pretty` values, `pretty` diffs, and `go` schemas only |
@@ -89,7 +89,7 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 | `-sort-desc` | `false` | Default direction for entries without an explicit suffix |
 | `-sort-fold` | `false` | Case-insensitive string comparison in sort (Unicode simple case folding) |
 | `-sort-drop-missing` | `false` | Exclude rows missing all sort keys |
-| `-skip-errors` | `false` | Skip values that fail to decode and continue; framing errors (truncation, bad lengths, `-read-limit`) and type-def errors remain fatal |
+| `-skip-errors` | `false` | Skip values that fail to decode and continue, then report the number skipped on stderr; framing errors (truncation, bad lengths, `-read-limit`) and type-def errors remain fatal. Not with `-diff`, whose pairing a skipped value would shift |
 | `-diff PATH` | `""` | Structural diff from the `PATH` file (before) to the input (after), aligned by index; exits 0 when identical, 1 when they differ, 2 on error |
 | `-count` | `false` | After filtering, print the number of matches and exit |
 | `-sum PATH` | `""` | Sum a numeric path over the matches and exit |
@@ -118,7 +118,9 @@ decompressed regardless of its extension, matching the stdin behavior. One
 compression layer is removed; `-read-limit` bounds the decompressed bytes read.
 A zip archive piped into stdin must be buffered in memory (its directory sits
 at the end); that buffer is capped at 1 GiB, or at `-read-limit` plus 1 MiB
-when `-read-limit` is set. A zip passed with `-f` is read in place.
+when `-read-limit` is set. A zip passed with `-f` is read in place. An xz
+block that declares a dictionary larger than 64 MiB (`xz -9` uses 64 MiB) is
+refused; decompress such a file with `xz -d` first.
 
 ## Query syntax
 
@@ -302,6 +304,8 @@ gq -sum Quantity -f demo_data.gob '.Items.*'           # 25169
 gq -avg Price -f demo_data.gob '[Status=shipped].Items.*'
 ```
 
+An aggregation path that fans out (`Items.*.Price`, `..Price`) contributes every value it reaches, each node once: `gq -sum '..Price' -f demo_data.gob` prints the same total as `gq -sum Price -f demo_data.gob '.Items.*'`, 223358.07999999897. `-avg` divides by the number of values aggregated.
+
 These are single-pass over the stream and never materialise the full match set in memory. The path given to `-sum`, `-min`, `-max` or `-avg` must reach an integer or a float: a string, a time or an opaque number such as a decimal is a usage error (exit 2).
 
 Gob omits zero-valued fields on the wire, so a match whose aggregation path is absent (an encoded zero) is skipped: `-avg` divides by the count of present values only, and `-min`/`-max` never see the omitted zeros.
@@ -422,10 +426,10 @@ See the [Tabular](#tabular--format-csv-and--format-tsv) section for more on fiel
 
 ### Memory usage
 
-`-sort` **materializes all matches in memory** before emitting any output. For very large streams this may be infeasible. In that case, omit `-sort` and sort externally — for example, pipe CSV output through `sort(1)`:
+`-sort` **materializes all matches in memory** before emitting any output. For very large streams this may be infeasible. In that case, omit `-sort` and sort externally — for example, pipe CSV output through `sort(1)`, with `-no-headers` so the header row is not sorted into the data:
 
 ```sh
-gq -format csv -f demo_data.gob 'ID,Customer' | sort -t, -k2
+gq -format csv -no-headers -f demo_data.gob 'ID,Customer' | sort -t, -k2
 ```
 
 ### Interaction with pagination
@@ -469,7 +473,7 @@ gq -sort Customer -sort-fold -sort-drop-missing -f demo_data.gob
 | Code | Meaning |
 |------|---------|
 | 0 | Success, or broken pipe (stdout closed early) |
-| 1 | Decode error, write error, out-of-range `-index`, or path not found (without `-null-on-miss`) |
+| 1 | Decode error, write error, an `-index` out of range or naming a skipped value, or path not found (without `-null-on-miss`) |
 | 2 | Usage error: bad flags, invalid query expression, too many arguments, no input (no `-f` and stdin is a terminal), or a non-numeric value under `-sum`, `-min`, `-max` or `-avg` |
 
 `-diff` uses the `diff(1)` convention instead: 0 identical, 1 different, 2 on any error.

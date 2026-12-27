@@ -11,7 +11,7 @@ gq [flags] [query]
 ```
 
 - **No positional argument** — every value in the stream is printed.
-- **One positional argument** — it is the query expression; input still comes from `-f` or stdin.
+- **One positional argument** — it is the query expression; input still comes from `-f` or stdin. If it names an existing file and there is no `-f` and no input on stdin, or the mode takes no query (`-schema`, `-types`, `-stats`, `-diff`), `gq` says to pass the file with `-f` (exit 2).
 - **Two or more positional arguments** — a usage error (exit 2).
 
 Flags may come before or after the query, as in jq, so `gq -f demo_data.gob .ID -format json` works; `--` ends the flags. The [Flag reference](05-reference.md#invocation) has the details.

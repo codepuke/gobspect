@@ -6,7 +6,8 @@
 //
 // With no arguments, reads from stdin and prints all top-level values.
 // With one positional argument, it is the query expression; input comes from
-// -file or stdin.
+// -file or stdin. If it names a file and there is no -file and no input on
+// stdin, gq says to pass the file with -file.
 // Two or more positional arguments is an error.
 //
 // Flags may come before or after the query, as in jq; "--" ends them, so
@@ -62,13 +63,16 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-// run executes one gq invocation and returns its exit code. All output goes
-// through a single buffered writer over stdout, flushed once at the end; the
-// first error writing stdout decides the exit code.
+// run executes one gq invocation and returns its exit code. All output,
+// -h's included, goes through a single buffered writer over stdout, flushed
+// once at the end; the first error writing stdout decides the exit code.
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	c, err := parseConfig(args, stdout, stderr)
+	sink := &stdoutTracker{w: stdout}
+	out := bufio.NewWriterSize(sink, 64<<10)
+	c, err := parseConfig(args, out, stderr)
 	if err != nil {
-		return exitStatus(err, nil, exitFailure, stderr)
+		out.Flush() // -h's usage; a failure is recorded in sink.err
+		return exitStatus(err, sink.err, exitFailure, stderr)
 	}
 
 	color := c.color
@@ -78,11 +82,20 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 
-	sink := &stdoutTracker{w: stdout}
-	out := bufio.NewWriterSize(sink, 64<<10)
-	err = execute(c, stdin, out, color)
+	skipped, err := execute(c, stdin, out, color)
 	out.Flush() // the single flush point; a failure is recorded in sink.err
+	if skipped > 0 {
+		fmt.Fprintf(stderr, "gq: skipped %d corrupt %s\n", skipped, plural(skipped, "value", "values"))
+	}
 	return exitStatus(err, sink.err, c.failCode(), stderr)
+}
+
+// plural returns one when n is 1 and many otherwise.
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
 }
 
 // exitError ends a run with a specific exit code. A nil err exits without a

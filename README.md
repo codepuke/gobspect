@@ -183,7 +183,7 @@ vals, err := gobspect.New().Stream(r).Collect()
 if err != nil { ... }
 ```
 
-Pair it with `gobspect.WithReadLimit` when the input is untrusted: the limit caps decompressed bytes, so a decompression bomb errors out instead of exhausting memory. A zip archive must hold exactly one file. It is read in place when the source is seekable, such as an `*os.File`; from a pipe it has to be buffered in memory, up to `decompress.DefaultMaxZipSize` (1 GiB), and a larger archive fails with an error matching `decompress.ErrZipTooLarge`. Pass `decompress.WithMaxZipSize(n)` to `Reader` to change the cap. For a format the package does not know, wrap the reader with your own decompressor first — `Inspector.Stream` accepts any `io.Reader`.
+Pair it with `gobspect.WithReadLimit` when the input is untrusted: the limit caps decompressed bytes, so a decompression bomb errors out instead of exhausting memory. A zip archive must hold exactly one file. It is read in place when the source is seekable, such as an `*os.File`; from a pipe it has to be buffered in memory, up to `decompress.DefaultMaxZipSize` (1 GiB), and a larger archive fails with an error matching `decompress.ErrZipTooLarge`. Pass `decompress.WithMaxZipSize(n)` to `Reader` to change the cap. An xz block that declares a dictionary larger than 64 MiB, the dictionary of `xz -9`, is refused rather than allocated; decompress such a file with `xz -d` first. For a format the package does not know, wrap the reader with your own decompressor first — `Inspector.Stream` accepts any `io.Reader`.
 
 ### Register a custom opaque decoder
 
@@ -479,9 +479,9 @@ if err != nil { ... }
 if !matched { ... } // nothing matched the query
 ```
 
-`Pipeline.Results` returns the results as an `iter.Seq2[gobspect.Value, error]`. `Run` delivers them to any `Sink` func, `RunRender` writes them in gq's `pretty`/`json`/`jsonl` formats, and `RunTabular` feeds a `tabular.Printer`, sorting per struct-type partition automatically when the printer is in partition mode. An `Index` past the end of the stream is an error matching `gq.ErrIndexOutOfRange`.
+`Pipeline.Results` returns the results as an `iter.Seq2[gobspect.Value, error]`. `Run` delivers them to any `Sink` func, `RunRender` writes them in gq's `pretty`/`json`/`jsonl` formats, and `RunTabular` feeds a `tabular.Printer`, sorting per struct-type partition automatically when the printer is in partition mode. An `Index` past the end of the stream is an error matching `gq.ErrIndexOutOfRange`. `Index` counts stream positions: a value `gobspect.WithSkipCorruptValues` skipped keeps its position, and an `Index` naming it is an error matching `gq.ErrIndexSkipped`.
 
-`gq.Aggregate` reduces a result sequence numerically (`count`, `sum`, `min`, `max`, `avg`), so every pipeline stage applies first. Integers stay exact across the whole `int64` and `uint64` range; the result falls back to `float64` only when a float takes part or a sum outgrows 64 bits:
+`gq.Aggregate` reduces a result sequence numerically (`count`, `sum`, `min`, `max`, `avg`), so every pipeline stage applies first. The value path picks the numbers out of each result, every value it resolves to, so `Items.*.Price` or `..Price` aggregates every match. Integers stay exact across the whole `int64` and `uint64` range; the result falls back to `float64` only when a float takes part or a sum outgrows 64 bits:
 
 ```go
 res, err := gq.Aggregate(pipeline.Results(stream), gq.OpSum, pricePath)

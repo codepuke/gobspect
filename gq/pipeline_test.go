@@ -229,6 +229,74 @@ func TestPipelineIndexOutOfRange(t *testing.T) {
 	assert.False(t, matched)
 }
 
+// corruptStream gob-encodes one person per name and breaks the value whose
+// name is "corrupt": its string length is made to overrun the message, so
+// that value fails to decode while the framing around it stays intact.
+func corruptStream(t *testing.T, names ...string) []byte {
+	t.Helper()
+	vals := make([]any, len(names))
+	for i, n := range names {
+		vals[i] = person{Name: n}
+	}
+	stream := encodeValues(t, vals...).Bytes()
+	i := bytes.Index(stream, []byte("corrupt"))
+	require.Positive(t, i, "no value is named corrupt")
+	require.Equal(t, byte(len("corrupt")), stream[i-1], "the name's length must precede it")
+	stream[i-1] = 0x7f
+	return stream
+}
+
+// TestPipelineIndexCountsSkippedValues verifies that under
+// WithSkipCorruptValues an Index counts stream positions, skipped values
+// included, so a skipped value does not shift the values after it, and
+// naming a skipped value is an error matching ErrIndexSkipped.
+func TestPipelineIndexCountsSkippedValues(t *testing.T) {
+	ins := gobspect.New(gobspect.WithSkipCorruptValues(true))
+
+	tests := []struct {
+		name    string
+		names   []string
+		index   int
+		want    string // the Name delivered, or "" for an error
+		wantErr error
+		errText string
+	}{
+		{name: "before the skipped value", names: []string{"a", "corrupt", "c", "d"}, index: 0, want: "a"},
+		{name: "after the skipped value", names: []string{"a", "corrupt", "c", "d"}, index: 2, want: "c"},
+		{name: "last value", names: []string{"a", "corrupt", "c", "d"}, index: 3, want: "d"},
+		{
+			name: "the skipped value", names: []string{"a", "corrupt", "c", "d"}, index: 1,
+			wantErr: gq.ErrIndexSkipped, errText: "value 1 is corrupt and was skipped",
+		},
+		{
+			name: "a skipped last value", names: []string{"a", "b", "corrupt"}, index: 2,
+			wantErr: gq.ErrIndexSkipped, errText: "value 2 is corrupt and was skipped",
+		},
+		{
+			name: "past the end counts the skipped value", names: []string{"a", "corrupt", "c"}, index: 3,
+			wantErr: gq.ErrIndexOutOfRange, errText: "index 3, stream has 3 values",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stream := ins.Stream(bytes.NewReader(corruptStream(t, tt.names...)))
+			var got []string
+			_, err := gq.Pipeline{Index: tt.index, Path: mustPath(t, ".Name")}.Run(stream, func(v gobspect.Value) error {
+				got = append(got, v.(gobspect.StringValue).V)
+				return nil
+			})
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Contains(t, err.Error(), tt.errText)
+				assert.Empty(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{tt.want}, got)
+		})
+	}
+}
+
 // TestPipelineResults verifies Results yields exactly what Run delivers, and
 // that breaking out of it early stops reading the stream.
 func TestPipelineResults(t *testing.T) {

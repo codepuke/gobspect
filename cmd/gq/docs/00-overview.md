@@ -181,6 +181,8 @@ Both commands print `1500`. One compression layer is removed; a gzipped file ins
 
 A zip archive keeps its directory at the end, so it needs random access. A file passed to `-f` (or redirected with `<`) is read in place. A zip piped into stdin has to be buffered in memory first; `gq` caps that buffer at 1 GiB, or at the `-read-limit` value plus 1 MiB of headroom for the archive's own metadata when `-read-limit` is set.
 
+An xz file declares the dictionary its decoder needs, and `gq` refuses one that declares more than 64 MiB, the dictionary of `xz -9` and so of every preset. A file made with a larger custom dictionary is reported as an error; decompress it with `xz -d` first.
+
 When inspecting untrusted files, set `-read-limit N` to cap the number of decompressed bytes read — a small compressed input can expand enormously (a "zip bomb"). `gq` errors out instead of decoding past the cap; the default of 0 means no limit. For a file you did not produce, here `untrusted.gob.zst`:
 
 ```sh
@@ -192,7 +194,7 @@ gq -read-limit 104857600 -f untrusted.gob.zst
 | Code | Meaning |
 |------|---------|
 | 0 | Success, or broken pipe (stdout closed early, e.g. by `head`) |
-| 1 | Decode error, write error, out-of-range `-index`, or path not found (without `-null-on-miss`) |
+| 1 | Decode error, write error, an `-index` out of range or naming a skipped value, or path not found (without `-null-on-miss`) |
 | 2 | Usage error: bad flags, invalid query expression, too many arguments, no input (no `-f` and stdin is a terminal), or a non-numeric value under `-sum`, `-min`, `-max` or `-avg` |
 
 `-diff` follows the `diff(1)` convention instead: 0 when the two streams are identical, 1 when any position differs, and 2 on any error. With `-null-on-miss`, a query that matches nothing prints `null` (nothing, in `csv`/`tsv`) and exits 0 instead of 1 — see [Misses and null](01-query-language.md#misses-and-null). The [Flag reference](05-reference.md#exit-codes) has the details.

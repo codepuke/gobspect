@@ -378,6 +378,71 @@ func TestFlagTablesCoverEveryFlag(t *testing.T) {
 	for name := range flagNeeds {
 		assert.Contains(t, flagScopes, name, "-%s has needs but no scope", name)
 	}
+	for name, modes := range flagConflicts {
+		for m := range modes {
+			_, inScope := flagScopes[name][m]
+			assert.False(t, inScope, "-%s cannot both conflict with and be scoped to %s", name, modeName(m))
+		}
+	}
+}
+
+// TestRun_EmptyStringFlags verifies what an empty value means for every
+// string flag: a usage error wherever it would quietly stand for the flag's
+// default or crash, and the result itself for an aggregation path, as
+// gq.Aggregate documents.
+func TestRun_EmptyStringFlags(t *testing.T) {
+	t.Parallel()
+	type rec struct{ N int }
+	path := writeTempGob(t, rec{N: 2}, rec{N: 5})
+
+	tests := []struct {
+		flag       string
+		args       []string // the rest of the command line
+		wantExit   int
+		wantStdout string
+		wantStderr string
+	}{
+		{flag: "f", wantExit: exitUsage, wantStderr: "gq: -f needs a file name; leave it out to read stdin\n"},
+		{flag: "file", wantExit: exitUsage, wantStderr: "gq: -file needs a file name; leave it out to read stdin\n"},
+		{flag: "diff", args: []string{"-f", path}, wantExit: exitUsage, wantStderr: "gq: -diff needs a file name\n"},
+		{flag: "time-format", args: []string{"-f", path}, wantExit: exitUsage, wantStderr: "gq: -time-format needs a layout, such as 2006-01-02\n"},
+		{flag: "sort", args: []string{"-f", path}, wantExit: exitUsage, wantStderr: "gq: sort keys must not be empty\n"},
+		{flag: "sort", args: []string{"-sort-desc", "-f", path}, wantExit: exitUsage, wantStderr: "gq: sort keys must not be empty\n"},
+		{flag: "format", args: []string{"-f", path}, wantExit: exitUsage, wantStderr: `gq: unknown -format value ""; use pretty, json, jsonl, csv, or tsv` + "\n"},
+		{flag: "schema-format", args: []string{"-schema", "-f", path}, wantExit: exitUsage, wantStderr: `gq: unknown -schema-format value ""; use go or json` + "\n"},
+		{flag: "bytes", args: []string{"-f", path}, wantExit: exitUsage, wantStderr: `gq: unknown -bytes value ""; use hex, base64, or literal` + "\n"},
+		{flag: "hetero", args: []string{"-format", "csv", "-f", path}, wantExit: exitUsage, wantStderr: `gq: unknown -hetero value ""; use first, reject, union, or partition` + "\n"},
+		{flag: "nonfinite", args: []string{"-format", "json", "-f", path}, wantExit: exitUsage, wantStderr: `gq: unknown -nonfinite value ""; use strings or null` + "\n"},
+		{flag: "large-ints", args: []string{"-format", "json", "-f", path}, wantExit: exitUsage, wantStderr: `gq: unknown -large-ints value ""; use numbers or strings` + "\n"},
+		{flag: "sum", args: []string{"-f", path, ".N"}, wantStdout: "7\n"},
+		{flag: "min", args: []string{"-f", path, ".N"}, wantStdout: "2\n"},
+		{flag: "max", args: []string{"-f", path, ".N"}, wantStdout: "5\n"},
+		{flag: "avg", args: []string{"-f", path, ".N"}, wantStdout: "3.5\n"},
+	}
+
+	t.Run("every string flag is covered", func(t *testing.T) {
+		covered := map[string]bool{}
+		for _, tt := range tests {
+			covered[tt.flag] = true
+		}
+		newFlagSet(&config{}).VisitAll(func(f *flag.Flag) {
+			if _, ok := f.Value.(flag.Getter).Get().(string); ok {
+				assert.True(t, covered[f.Name], "-%s takes a string; add its empty value to the table", f.Name)
+			}
+		})
+	})
+	for _, tt := range tests {
+		args := append([]string{"-" + tt.flag, ""}, tt.args...)
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			exitCode := run(args, strings.NewReader(""), &stdout, &stderr)
+
+			assert.Equal(t, tt.wantExit, exitCode, "stderr: %s", stderr.String())
+			assert.Equal(t, tt.wantStdout, stdout.String())
+			assert.Equal(t, tt.wantStderr, stderr.String())
+		})
+	}
 }
 
 // TestPrintValue_ColorProducesANSI verifies that when color is enabled, the

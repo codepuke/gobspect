@@ -70,7 +70,9 @@ type config struct {
 
 	// Derived by parseConfig.
 	set         map[string]bool // flags passed explicitly, "f" folded into "file"
+	fileFlag    string          // "-f" or "-file", as passed, for messages
 	query       string          // normalized query expression
+	queryArg    string          // the query as given, a lone positional argument
 	path        query.Path
 	mode        mode
 	modeFlag    string // the flag that selected mode, e.g. "-sum"; "" for modeValues
@@ -170,18 +172,21 @@ func parseConfig(args []string, stdout, stderr io.Writer) (*config, error) {
 	// mistake a default value for a user choice.
 	c.set = map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { c.set[f.Name] = true })
+	c.fileFlag = "-file"
 	if c.set["f"] {
 		c.set["file"] = true
 		delete(c.set, "f")
+		c.fileFlag = "-f"
 	}
 
 	switch len(positional) {
 	case 0:
 	case 1:
 		c.query = positional[0]
+		c.queryArg = positional[0]
 	default:
 		if slices.ContainsFunc(positional, isFile) {
-			return nil, usageErrorf("pass the input with -f: gq -f FILE 'QUERY'")
+			return nil, errPassWithF
 		}
 		return nil, usageError(errors.New("too many arguments"))
 	}
@@ -251,9 +256,14 @@ func isBoolFlag(f *flag.Flag) bool {
 	return ok && b.IsBoolFlag()
 }
 
+// errPassWithF answers a command line that names the input file without -f.
+var errPassWithF = usageErrorf("pass the input with -f: gq -f FILE 'QUERY'")
+
 // isFile reports whether path names an existing file other than a
 // directory. Only a command line that is already wrong is checked, to say
-// how to fix it: a lone positional argument is always the query.
+// how to fix it: one with two positional arguments, one with a positional
+// argument in a mode that takes no query, or one whose lone positional
+// argument, otherwise the query, meets an empty input.
 func isFile(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && !fi.IsDir()
@@ -268,10 +278,12 @@ func (c *config) checkValues() error {
 	if c.schemaFormat = strings.ToLower(c.schemaFormat); c.schemaFormat != "go" && c.schemaFormat != "json" {
 		return usageErrorf("unknown -schema-format value %q; use go or json", c.schemaFormat)
 	}
-	if c.heteroMode, ok = tabular.ParseHeterogeneousMode(c.hetero); !ok {
+	// The parsers read "" as the default; on the command line it is a
+	// mistake, like any other value they do not know.
+	if c.heteroMode, ok = tabular.ParseHeterogeneousMode(c.hetero); !ok || c.hetero == "" {
 		return usageErrorf("unknown -hetero value %q; use first, reject, union, or partition", c.hetero)
 	}
-	if c.bytesFormat, ok = gobspect.ParseBytesFormat(c.bytes); !ok {
+	if c.bytesFormat, ok = gobspect.ParseBytesFormat(c.bytes); !ok || c.bytes == "" {
 		return usageErrorf("unknown -bytes value %q; use hex, base64, or literal", c.bytes)
 	}
 	if c.nonfinite != "strings" && c.nonfinite != "null" {
@@ -279,6 +291,17 @@ func (c *config) checkValues() error {
 	}
 	if c.largeInts != "numbers" && c.largeInts != "strings" {
 		return usageErrorf("unknown -large-ints value %q; use numbers or strings", c.largeInts)
+	}
+	// An empty value would quietly mean the flag was left out: stdin for
+	// -file, the default layout for -time-format. An empty -sort fails in
+	// parseExpressions; an empty aggregation path is the result itself.
+	switch {
+	case c.set["file"] && c.file == "":
+		return usageErrorf("%s needs a file name; leave it out to read stdin", c.fileFlag)
+	case c.set["diff"] && c.diffPath == "":
+		return usageErrorf("-diff needs a file name")
+	case c.set["time-format"] && c.timeFormat == "":
+		return usageErrorf("-time-format needs a layout, such as 2006-01-02")
 	}
 	switch {
 	case c.limit < 0:
@@ -352,9 +375,10 @@ func (c *config) selectMode() error {
 // universalFlags have an effect in every mode: input selection, decode
 // behavior, and the mode selectors themselves. -no-color is universal
 // because its promise, no color, holds in every mode; -color is not,
-// because most outputs cannot honor it.
+// because most outputs cannot honor it. -skip-errors would have an effect
+// everywhere, but -diff refuses it (see flagConflicts).
 var universalFlags = []string{
-	"file", "read-limit", "skip-errors", "no-color",
+	"file", "read-limit", "no-color",
 	"diff", "schema", "types", "stats", "count", "sum", "min", "max", "avg",
 }
 
@@ -385,6 +409,13 @@ var flagScopes = map[string]map[mode][]string{
 	"max-bytes":         {modeValues: byteFormats},
 	"color":             {modeValues: {"pretty"}, modeDiff: {"pretty"}, modeSchema: {"go"}},
 	"time-format":       {modeValues: nil, modeDiff: nil},
+	"skip-errors":       {modeValues: nil, modeSchema: nil, modeTypes: nil, modeStats: nil, modeAggregate: nil},
+}
+
+// flagConflicts explains why a flag is refused in a mode where it would
+// have an effect, but the wrong one.
+var flagConflicts = map[string]map[mode]string{
+	"skip-errors": {modeDiff: "a skipped value would shift the pairing"},
 }
 
 // flagNeeds lists flags that only have an effect alongside another choice,
@@ -436,6 +467,9 @@ func (c *config) checkCombinations() error {
 		}
 		scope := flagScopes[name]
 		formatsInScope, ok := scope[c.mode]
+		if why, conflict := flagConflicts[name][c.mode]; !ok && conflict {
+			return usageErrorf("-%s cannot be combined with %s: %s", name, c.modeFlag, why)
+		}
 		if !ok {
 			if modes := slices.Collect(maps.Keys(scope)); c.mode == modeValues && len(modes) == 1 {
 				// A flag that belongs to one special mode, like -schema-format.
@@ -453,6 +487,14 @@ func (c *config) checkCombinations() error {
 	}
 
 	if c.query != "" && c.mode != modeValues && c.mode != modeAggregate {
+		if !c.set["file"] && isFile(c.queryArg) {
+			// No query has a use here, so a file can only be the input.
+			form := c.modeFlag
+			if c.mode == modeDiff {
+				form = "-diff BEFORE"
+			}
+			return usageErrorf("pass the input with -f: gq %s -f FILE", form)
+		}
 		return usageErrorf("query expression has no effect with %s", c.modeFlag)
 	}
 	if allowed, ok := modeFormats[c.mode]; ok && !slices.Contains(allowed, c.format) {
@@ -493,7 +535,7 @@ func (c *config) parseExpressions() error {
 	if c.path, err = query.Parse(c.query); err != nil {
 		return usageErrorf("invalid query expression %q: %v", c.query, err)
 	}
-	if c.sort != "" {
+	if c.set["sort"] {
 		c.sortSpec, err = sortval.ParseSortSpec(c.sort, sortval.ParseOptions{
 			Desc:        c.sortDesc,
 			Comparer:    gobspect.Comparer{Fold: c.sortFold},

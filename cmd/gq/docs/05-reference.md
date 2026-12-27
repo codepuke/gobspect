@@ -11,7 +11,7 @@ gq [flags] [query]
 ```
 
 - **No positional arguments** — reads from stdin (or the file given with `-f`) and prints all values.
-- **One positional argument** — it is the query expression; input still comes from `-f` or stdin.
+- **One positional argument** — it is the query expression; input still comes from `-f` or stdin. If it names an existing file, there is no `-f`, and stdin is empty (`/dev/null` or an empty pipe), the file was meant as the input: `gq -count demo_data.gob </dev/null` is a usage error (exit 2) with the message below, given before any output. In a mode that takes no query (`-schema`, `-types`, `-stats`, `-diff`), a positional argument naming an existing file without `-f` gets the same answer whatever stdin holds: `gq -schema demo_data.gob` says `gq: pass the input with -f: gq -schema -f FILE`.
 - **Two or more positional arguments** — usage error (exit 2). When one of them names an existing file, the message says how to pass it: `gq: pass the input with -f: gq -f FILE 'QUERY'`.
 
 Flags may come before or after the query, as in jq, and the two orders mean the same:
@@ -23,7 +23,7 @@ gq -f demo_data.gob .ID -format json
 
 `--` ends the flags: every argument after it is positional, so `gq -f demo_data.gob -- -Name` queries a field named `-Name`. A flag that takes a value takes the next argument whatever it looks like, so `-index -1` works anywhere.
 
-Without `-f`, `gq` reads stdin. A stdin that is a terminal, or any other character device except `/dev/null` (which reads as an empty stream), is a usage error rather than a wait for input nobody will type: `gq: no input: pass -f FILE or pipe a gob stream`, exit 2.
+Without `-f`, `gq` reads stdin. A stdin that is a terminal (a console on Windows), or on Unix any other character device except `/dev/null` (which reads as an empty stream, as `NUL` does on Windows), is a usage error rather than a wait for input nobody will type: `gq: no input: pass -f FILE or pipe a gob stream`, exit 2.
 
 Query expressions use dot-separated field names in the spirit of jq. A leading `.` is accepted and stripped (`.Field` and `Field` are equivalent), and an empty expression — or none at all — matches the entire value. The full syntax is on the [Query language](01-query-language.md) page. Quote expressions containing `*`, `[`, `!`, or `|` so the shell passes them through untouched.
 
@@ -37,7 +37,7 @@ Query expressions use dot-separated field names in the spirit of jq. A leading `
 |------|---------|-------------|
 | `-f`, `-file` | stdin | Input file path; if omitted, reads from stdin, which must not be a terminal. Compressed input (gzip, zstd, xz, bzip2, single-file zip) is detected by content and decompressed automatically; see [Compressed input](00-overview.md#compressed-input) |
 | `-read-limit N` | 0 | Maximum decompressed bytes to read from the input; 0 = no limit. Errors out instead of decoding past the cap |
-| `-skip-errors` | false | Skip values that fail to decode and continue; framing errors (truncation, bad lengths, `-read-limit`) and type-definition errors remain fatal |
+| `-skip-errors` | false | Skip values that fail to decode and continue, then report the number skipped on stderr; framing errors (truncation, bad lengths, `-read-limit`) and type-definition errors remain fatal. Not with `-diff`, whose pairing a skipped value would shift |
 
 ### Mode selectors
 
@@ -89,7 +89,7 @@ Covered on the [Selecting, sorting, and paging](03-selecting-sorting-paging.md) 
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-index N` | -1 | Print only the Nth top-level value (0-based); -1 = all; an index past the end of the stream is an error |
+| `-index N` | -1 | Print only the Nth top-level value (0-based); -1 = all; an index past the end of the stream is an error, and so is one naming a value `-skip-errors` skipped, which keeps its position |
 | `-offset N` | 0 | Skip the first N results |
 | `-limit N` | 0 | Stop after N results; 0 = no limit |
 | `-null-on-miss` | false | Print `null` (nothing, in `csv`/`tsv`) instead of exiting 1 when the query matches nothing; requires a query expression |
@@ -114,8 +114,9 @@ Also covered on the [Selecting, sorting, and paging](03-selecting-sorting-paging
 - `-count`, `-sum`, `-min`, `-max`, and `-avg` are mutually exclusive; any one of them selects aggregation mode.
 - The mode selectors (`-schema`, `-types`, `-stats`, `-diff`, and the aggregation flags) conflict with each other — exactly one mode at a time.
 - `-color` and `-no-color` cannot be combined.
+- `-skip-errors` and `-diff` cannot be combined: `-diff` pairs values by position, and a skipped value would shift every pair after it.
 
-**Universal flags** work in every mode: `-f`/`-file`, `-no-color`, `-skip-errors`, and `-read-limit`. `-no-color` is universal because "no color" holds for every output; `-color` is not, because most outputs have no color to turn on.
+**Universal flags** work in every mode: `-f`/`-file`, `-no-color`, and `-read-limit`. `-skip-errors` works in every mode but `-diff`. `-no-color` is universal because "no color" holds for every output; `-color` is not, because most outputs have no color to turn on.
 
 **Per-mode flags.** Beyond the universal set, each mode accepts only the flags that affect it:
 
@@ -141,6 +142,8 @@ So `-format csv` with `-stats`, `-sort` with `-schema`, `-color` with `-types`, 
 - `-null-on-miss` requires a query expression: without one there is nothing to miss.
 - `-schema-format` requires `-schema`.
 
+**Empty values.** An empty value never stands in for a flag's default: `-f ''`, `-diff ''`, `-sort ''`, `-time-format ''`, and an empty value for a flag that takes one of a list of words (`-format ''`, `-bytes ''`, ...) are usage errors, so an unset shell variable cannot quietly turn `-f "$FILE"` into a read of stdin. The aggregation flags are the exception: an empty path is the match itself, so `gq -sum '' -f demo_data.gob '.Items.*.Price'` sums the prices.
+
 ## Robustness and untrusted input
 
 **Partially corrupt streams.** By default, the first value that fails to decode aborts the run with exit 1. With `-skip-errors`, `gq` skips the failing value and continues with the rest of the stream — useful for salvaging the intact records of a partially corrupted file. Some errors remain fatal even with `-skip-errors`:
@@ -151,6 +154,28 @@ So `-format csv` with `-stats`, `-sort` with `-schema`, `-color` with `-types`, 
 ```sh
 gq -skip-errors -f damaged.gob
 ```
+
+A skipped value keeps its position in the stream: `-index` counts it, so the values after it keep their numbers, and an `-index` that names it is an error, exit 1. When the run ends, `gq` says on stderr how many values it skipped, in every mode. Here `damaged.gob` is `demo_data.gob` with its second order broken:
+
+```sh
+gq -skip-errors -count -f damaged.gob
+```
+
+```text
+1499
+gq: skipped 1 corrupt value
+```
+
+```sh
+gq -skip-errors -index 1 -f damaged.gob
+```
+
+```text
+gq: skipped 1 corrupt value
+gq: index names a skipped value: value 1 is corrupt and was skipped
+```
+
+`-diff` refuses `-skip-errors` (exit 2): it pairs the two streams' values by position, and a skipped value would shift every pair after it.
 
 **Decompression caps.** Compressed input is decompressed transparently (see [Compressed input](00-overview.md#compressed-input)), which means a tiny file on disk can expand to an enormous stream in memory and output — the classic "zip bomb". When inspecting files you did not produce, set `-read-limit` to a byte budget you are comfortable with; `gq` errors out instead of decoding past the cap:
 
@@ -168,7 +193,7 @@ The gob decoder itself also enforces hard internal limits (64 MiB per message, b
 | Code | Meaning |
 |------|---------|
 | 0 | Success, or broken pipe (stdout closed early, e.g. by `head`) |
-| 1 | Decode error, write error, out-of-range `-index`, or path not found (without `-null-on-miss`) |
+| 1 | Decode error, write error, an `-index` out of range or naming a skipped value, or path not found (without `-null-on-miss`) |
 | 2 | Usage error: bad flags, invalid query expression, too many arguments, no input (no `-f` and stdin is a terminal), or a non-numeric value under `-sum`, `-min`, `-max` or `-avg` |
 
 Nuances worth knowing when scripting:
