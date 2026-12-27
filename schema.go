@@ -120,7 +120,10 @@ func (s *Schema) FormatTo(w io.Writer, opts ...SchemaFormatOption) error {
 // JSON returns a compact machine-readable representation of the schema. The
 // output is an array of type declarations with stable keys; downstream tools
 // (code generators, documentation, compatibility checkers) can consume it
-// without parsing Go-style syntax.
+// without parsing Go-style syntax. A name, type, target or annotation that is
+// not valid UTF-8 is written as base64, followed by a marker key named after
+// it with the value "base64" ("nameEncoding", "typeEncoding",
+// "targetEncoding", "annotationEncoding"), as [ToJSON] writes names.
 func (s *Schema) JSON() ([]byte, error) {
 	return json.Marshal(schemaJSONPayload(s))
 }
@@ -132,34 +135,48 @@ func (s *Schema) JSONIndent(prefix, indent string) ([]byte, error) {
 }
 
 // schemaJSONPayload builds the ordered map shape we serialize. Each type
-// appears as {name, id, kind, fields?, target?, annotation?}.
+// appears as {name, id, kind, fields?, target?, annotation?}. Each text that
+// is not valid UTF-8 goes in as base64, beside a marker key named after its
+// own, as ToJSON writes names.
 func schemaJSONPayload(s *Schema) []map[string]any {
 	out := make([]map[string]any, 0, len(s.Types))
 	for _, t := range s.Types {
 		entry := map[string]any{
-			"name": t.Name,
 			"id":   t.ID,
 			"kind": t.Kind.String(),
 		}
+		putJSONText(entry, "name", t.Name)
 		switch t.Kind {
 		case TypeStruct:
 			fields := make([]map[string]any, 0, len(t.Fields))
 			for _, f := range t.Fields {
-				m := map[string]any{"name": f.Name, "type": f.Type}
+				m := map[string]any{}
+				putJSONText(m, "name", f.Name)
+				putJSONText(m, "type", f.Type)
 				if f.Annotation != "" {
-					m["annotation"] = f.Annotation
+					putJSONText(m, "annotation", f.Annotation)
 				}
 				fields = append(fields, m)
 			}
 			entry["fields"] = fields
 		case TypeSlice, TypeArray, TypeMap:
-			entry["target"] = t.TargetType
+			putJSONText(entry, "target", t.TargetType)
 		case TypeGobEncoder, TypeBinaryMarshaler, TypeTextMarshaler:
-			entry["annotation"] = t.Annotation
+			putJSONText(entry, "annotation", t.Annotation)
 		}
 		out = append(out, entry)
 	}
 	return out
+}
+
+// putJSONText sets m[key] to the text s, and, when s is not valid UTF-8,
+// m[key+"Encoding"] to the encoding it is written in.
+func putJSONText(m map[string]any, key, s string) {
+	text, enc := textForJSON(s)
+	m[key] = text
+	if enc != "" {
+		m[key+"Encoding"] = enc
+	}
 }
 
 // TypeByName locates a top-level type declaration by the name it is

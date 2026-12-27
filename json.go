@@ -2,6 +2,7 @@ package gobspect
 
 import (
 	"encoding/base64"
+	"fmt"
 	"io"
 	"math"
 	"strconv"
@@ -508,6 +509,34 @@ func (e *jsonEncoder) float(f float64, bits int) {
 			e.buf = e.buf[:len(e.buf)-1]
 		}
 	}
+}
+
+// textForJSON returns the name or text s as the JSON of Schema, Stats and
+// TypeInfo carries it, the way ToJSON writes names: s itself when it is
+// valid UTF-8, and otherwise its standard base64 encoding, with "base64" as
+// the encoding the key's marker must state. encoding/json would replace each
+// invalid byte with U+FFFD instead, so distinct names would collide.
+func textForJSON(s string) (text, encoding string) {
+	if utf8.ValidString(s) {
+		return s, ""
+	}
+	return base64.StdEncoding.EncodeToString([]byte(s)), "base64"
+}
+
+// textFromJSON reverses textForJSON, given the text and the encoding its
+// marker states.
+func textFromJSON(text, encoding string) (string, error) {
+	switch encoding {
+	case "":
+		return text, nil
+	case "base64":
+		b, err := base64.StdEncoding.DecodeString(text)
+		if err != nil {
+			return "", fmt.Errorf("decoding base64 text %q: %w", text, err)
+		}
+		return string(b), nil
+	}
+	return "", fmt.Errorf("unknown text encoding %q", encoding)
 }
 
 // base64 writes s as a standard base64 JSON string.
