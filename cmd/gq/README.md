@@ -426,10 +426,10 @@ See the [Tabular](#tabular--format-csv-and--format-tsv) section for more on fiel
 
 ### Memory usage
 
-`-sort` **materializes all matches in memory** before emitting any output. For very large streams this may be infeasible. In that case, omit `-sort` and sort externally — for example, pipe CSV output through `sort(1)`:
+`-sort` **materializes all matches in memory** before emitting any output. For very large streams this may be infeasible. In that case, omit `-sort` and sort externally — for example, pipe CSV output through `sort(1)`, with `-no-headers` so the header row is not sorted into the data:
 
 ```sh
-gq -format csv -f demo_data.gob 'ID,Customer' | sort -t, -k2
+gq -format csv -no-headers -f demo_data.gob 'ID,Customer' | sort -t, -k2
 ```
 
 ### Interaction with pagination
