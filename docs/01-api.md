@@ -264,7 +264,7 @@ func FormatTo(w io.Writer, v Value, opts ...FormatOption) error
 
 Structs are always rendered as indented field trees. Maps, slices, and arrays are inlined when their whole single-line form fits within the inline width (default 72 runes) and indented otherwise. Map entries are sorted by the text of their keys' renderings, and keys that render alike by their structure, so the output never depends on wire order. Rendering streams to the writer and takes time proportional to the output, however deep or hostile the tree; [How gobspect works](04-architecture.md#layer-2-presentation) explains how, and the exact order of map entries.
 
-Every name taken from the stream (struct type and field names, map key and element type labels, the `(TypeName)` prefix of interface and opaque values) and every opaque decoded string is written bare when it is printable, and Go-quoted with escapes otherwise. String values are always quoted. A crafted stream therefore cannot put terminal escape sequences or forged lines into the output. The AST itself keeps every name raw.
+Every name taken from the stream (struct type and field names, map key and element type labels, the `(TypeName)` prefix of interface and opaque values) and every opaque decoded string is written bare when it is printable and does not begin with a double quote, and Go-quoted with escapes otherwise, so a bare name never reads like a quoted one. String values are always quoted. A crafted stream therefore cannot put terminal escape sequences or forged lines into the output. The AST itself keeps every name raw.
 
 The full option set:
 

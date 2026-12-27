@@ -263,7 +263,7 @@ These options are passed to `Format(v, ...FormatOption)`:
 | `WithColor(scheme)` | `FormatOption` | Syntax highlighting, e.g. `ANSIColorScheme`. |
 | `WithUnquotedStrings(bool)` | `FormatOption` | Write strings and decoded opaque text bare and unescaped, for writers that escape cells themselves. |
 
-Names from the stream (type, field and type-label names) and decoded opaque strings are printed bare when printable and Go-quoted otherwise; string values are always quoted. A crafted stream cannot put terminal escape sequences or forged lines into `Format` output. Rendering streams to the writer and takes time linear in the output, however deep the tree, apart from a logarithmic factor for sorting large maps.
+Names from the stream (type, field and type-label names) and decoded opaque strings are printed bare when printable and not beginning with a double quote, and Go-quoted otherwise; string values are always quoted. A crafted stream cannot put terminal escape sequences or forged lines into `Format` output. Rendering streams to the writer and takes time linear in the output, however deep the tree, apart from a logarithmic factor for sorting large maps.
 
 `FormatScalar(v, opts...)` renders one scalar (bool, number, string, bytes, nil, opaque, or an interface holding one) exactly as `Format` would, and reports `false` for composites. The `tabular`, `diff` and `gq` packages use it, so a value reads the same everywhere.
 

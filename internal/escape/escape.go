@@ -14,16 +14,18 @@ import (
 	"unicode/utf8"
 )
 
-// Name returns s unchanged when it is valid UTF-8 and every rune in it is
-// printable (per [strconv.IsPrint]). Otherwise it returns s quoted with
-// [strconv.Quote], so control characters, newlines, invisible formatting
-// runes and invalid bytes appear as Go escapes such as \x1b, \n and ‮.
+// Name returns s unchanged when it is valid UTF-8, every rune in it is
+// printable (per [strconv.IsPrint]) and it does not begin with a double
+// quote. Otherwise it returns s quoted with [strconv.Quote], so control
+// characters, newlines, invisible formatting runes and invalid bytes appear
+// as Go escapes such as \x1b, \n and ‮.
 //
-// Printable names stay bare, which keeps ordinary output unchanged; a quoted
-// name always contains at least one escape, so it reads as distinct from any
-// bare one.
+// Printable names stay bare, which keeps ordinary output unchanged. Name is
+// injective: a bare name never begins with a quote and a quoted one always
+// does, so the printable text `"\x1b"` is quoted rather than printed bare
+// as the quoted form of ESC is.
 func Name(s string) string {
-	if printable(s) {
+	if printable(s) && !strings.HasPrefix(s, `"`) {
 		return s
 	}
 	return strconv.Quote(s)

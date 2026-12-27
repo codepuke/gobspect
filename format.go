@@ -320,9 +320,10 @@ func (c *formatConfig) colored() bool { return c.color != (ColorScheme{}) }
 //
 // Every name taken from the stream (type and field names, map key and
 // element type labels, interface and opaque type prefixes) and every opaque
-// decoded string is written bare when it is printable, and Go-quoted
-// otherwise, so a crafted stream cannot smuggle terminal escape sequences or
-// forged lines into the output. String values are always Go-quoted.
+// decoded string is written bare when it is printable and does not begin
+// with a double quote, and Go-quoted otherwise, so a crafted stream cannot
+// smuggle terminal escape sequences or forged lines into the output, nor a
+// bare name pass for a quoted one. String values are always Go-quoted.
 func FormatTo(w io.Writer, v Value, opts ...FormatOption) error {
 	var (
 		sw io.StringWriter
