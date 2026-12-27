@@ -94,14 +94,22 @@ func readAll(data []byte) ([]byte, error) {
 
 // TestReaderXzDictionaryOverCapRefused verifies that an xz block declaring a
 // dictionary larger than the 64 MiB cap is refused before any of it is
-// allocated, however little content the block holds.
+// allocated, however little content the block holds, with an error that
+// says how to read the file anyway.
 func TestReaderXzDictionaryOverCapRefused(t *testing.T) {
 	tests := []struct {
-		name string
-		code byte
+		name    string
+		code    byte
+		wantErr string
 	}{
-		{name: "4 GiB", code: dictCode4GiB},
-		{name: "96 MiB, just over the cap", code: dictCode96MiB},
+		{
+			name: "4 GiB", code: dictCode4GiB,
+			wantErr: "xz: block needs a 4294967295-byte dictionary, over the 64 MiB limit; decompress with xz -d first",
+		},
+		{
+			name: "96 MiB, just over the cap", code: dictCode96MiB,
+			wantErr: "xz: block needs a 100663296-byte dictionary, over the 64 MiB limit; decompress with xz -d first",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -110,9 +118,9 @@ func TestReaderXzDictionaryOverCapRefused(t *testing.T) {
 			allocated := allocatedBy(func() { _, err = readAll(data) })
 
 			require.Error(t, err)
+			assert.Equal(t, tt.wantErr, err.Error(), "the error says what to do, in the file's terms")
 			_, ok := errors.AsType[*lzma.ErrDictSize](err)
-			assert.True(t, ok, "want *lzma.ErrDictSize, got %T: %v", err, err)
-			assert.Contains(t, err.Error(), "exceeds configured dictionary capacity 67108864")
+			assert.True(t, ok, "the error must still wrap *lzma.ErrDictSize, got %T", err)
 			assert.Less(t, allocated, uint64(1<<20), "refusing the block must not allocate its dictionary")
 		})
 	}

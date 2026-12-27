@@ -14,8 +14,9 @@
 // An xz block declares the dictionary its decoder needs, and that size is a
 // ceiling: the decoder's buffer grows with the content, not with the header.
 // Reader refuses a block that declares more than 64 MiB, the dictionary of
-// xz -9 and so of every preset, with an error naming both sizes. To read a
-// file made with a larger custom dictionary, decompress it with xz -d first.
+// xz -9 and so of every preset, with an error that names the size and wraps
+// the decoder's *lzma.ErrDictSize. To read a file made with a larger custom
+// dictionary, decompress it with xz -d first.
 //
 // The format set is fixed deliberately. A registration hook would be unusable
 // from prebuilt binaries like gq, and a library consumer needing an exotic
@@ -36,6 +37,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/ulikunitz/xz"
+	"github.com/ulikunitz/xz/lzma"
 )
 
 // Magic byte prefixes for the recognized formats.
@@ -142,7 +144,7 @@ func Reader(r io.Reader, opts ...Option) (io.ReadCloser, error) {
 		if err != nil {
 			return nil, fmt.Errorf("opening xz stream: %w", err)
 		}
-		return io.NopCloser(xr), nil
+		return io.NopCloser(xzReader{xr}), nil
 
 	case bytes.HasPrefix(head, magicBzip2):
 		src := &lastBytes{br: br}
@@ -199,6 +201,28 @@ func zipEntry(ra io.ReaderAt, off, size int64) (io.ReadCloser, error) {
 	}
 	return rc, nil
 }
+
+// xzReader rewords the decoder's refusal of a block whose dictionary is over
+// maxXzDict, for someone holding the file rather than configuring a decoder.
+type xzReader struct{ r io.Reader }
+
+func (x xzReader) Read(p []byte) (int, error) {
+	n, err := x.r.Read(p)
+	if e, ok := errors.AsType[*lzma.ErrDictSize](err); ok {
+		err = dictSizeError{e}
+	}
+	return n, err
+}
+
+// dictSizeError reports an xz block that needs a dictionary over maxXzDict.
+type dictSizeError struct{ err *lzma.ErrDictSize }
+
+func (e dictSizeError) Error() string {
+	return fmt.Sprintf("xz: block needs a %d-byte dictionary, over the %d MiB limit; decompress with xz -d first",
+		e.err.HeaderDictSize, maxXzDict>>20)
+}
+
+func (e dictSizeError) Unwrap() error { return e.err }
 
 // gzipMembers reads a gzip file member by member. After each member comes
 // another member, zero padding up to the end, or an error.
