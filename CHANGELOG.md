@@ -4,6 +4,18 @@ All notable changes to gobspect are tracked here. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.5.1
+
+Dependency updates; no change to the library's API or output.
+
+- `decompress`, and so gq, reads zstd with github.com/klauspost/compress
+  v1.21.0 (was v1.19.2). gq checks for a terminal with golang.org/x/term
+  v0.49.0 (was v0.45.0).
+- Tests use github.com/stretchr/testify v1.12.1.
+- The fixture generator in `testdata/gen` checks the built-in decimal decoder
+  against github.com/shopspring/decimal v1.6.0. Its wire format and `String`
+  output are unchanged, so no fixture changed.
+
 ## v0.5.0
 
 Fixes from a bug hunt of the library, gq and the subpackages. Several change
