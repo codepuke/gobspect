@@ -275,6 +275,66 @@ func TestRun_LoneArgumentStaysTheQuery(t *testing.T) {
 	}
 }
 
+// TestRun_FileArgumentInQuerylessMode verifies that in a mode that takes no
+// query, a lone positional argument naming an existing file, with no -f, is
+// answered with the -f form, whatever stdin holds: there it can only have
+// been meant as the input.
+func TestRun_FileArgumentInQuerylessMode(t *testing.T) {
+	t.Parallel()
+	path := writeTempGob(t, testPerson{Name: "Alice"})
+
+	modes := []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"-schema"}, want: "gq: pass the input with -f: gq -schema -f FILE\n"},
+		{args: []string{"-types"}, want: "gq: pass the input with -f: gq -types -f FILE\n"},
+		{args: []string{"-stats"}, want: "gq: pass the input with -f: gq -stats -f FILE\n"},
+		{args: []string{"-diff", path}, want: "gq: pass the input with -f: gq -diff BEFORE -f FILE\n"},
+	}
+	stdins := []struct {
+		name  string
+		stdin func(t *testing.T) io.Reader
+	}{
+		{name: "empty stdin", stdin: func(*testing.T) io.Reader { return strings.NewReader("") }},
+		{name: "a stream on stdin", stdin: func(t *testing.T) io.Reader { return gobEncodeValues(t, testPerson{Name: "Bob"}) }},
+	}
+	for _, mode := range modes {
+		for _, in := range stdins {
+			args := append(slices.Clone(mode.args), path)
+			t.Run(strings.Join(mode.args[:1], " ")+"/"+in.name, func(t *testing.T) {
+				t.Parallel()
+				var stdout, stderr bytes.Buffer
+				exitCode := run(args, in.stdin(t), &stdout, &stderr)
+
+				assert.Equal(t, exitUsage, exitCode)
+				assert.Equal(t, mode.want, stderr.String())
+				assert.Empty(t, stdout.String())
+			})
+		}
+	}
+
+	// Otherwise the positional is a stray query, as before.
+	stray := []struct {
+		name string
+		args []string
+	}{
+		{name: "not a file", args: []string{"-schema", ".Name"}},
+		{name: "a file, input with -f", args: []string{"-schema", "-f", path, path}},
+	}
+	for _, tt := range stray {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			exitCode := run(tt.args, strings.NewReader(""), &stdout, &stderr)
+
+			assert.Equal(t, exitUsage, exitCode)
+			assert.Equal(t, "gq: query expression has no effect with -schema\n", stderr.String())
+			assert.Empty(t, stdout.String())
+		})
+	}
+}
+
 // openForTest opens path for reading, closing it when the test ends.
 func openForTest(t *testing.T, path string) *os.File {
 	t.Helper()

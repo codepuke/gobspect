@@ -261,8 +261,9 @@ var errPassWithF = usageErrorf("pass the input with -f: gq -f FILE 'QUERY'")
 
 // isFile reports whether path names an existing file other than a
 // directory. Only a command line that is already wrong is checked, to say
-// how to fix it: one with two positional arguments, or one whose lone
-// positional argument, otherwise the query, meets an empty input.
+// how to fix it: one with two positional arguments, one with a positional
+// argument in a mode that takes no query, or one whose lone positional
+// argument, otherwise the query, meets an empty input.
 func isFile(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && !fi.IsDir()
@@ -486,6 +487,14 @@ func (c *config) checkCombinations() error {
 	}
 
 	if c.query != "" && c.mode != modeValues && c.mode != modeAggregate {
+		if !c.set["file"] && isFile(c.queryArg) {
+			// No query has a use here, so a file can only be the input.
+			form := c.modeFlag
+			if c.mode == modeDiff {
+				form = "-diff BEFORE"
+			}
+			return usageErrorf("pass the input with -f: gq %s -f FILE", form)
+		}
 		return usageErrorf("query expression has no effect with %s", c.modeFlag)
 	}
 	if allowed, ok := modeFormats[c.mode]; ok && !slices.Contains(allowed, c.format) {
