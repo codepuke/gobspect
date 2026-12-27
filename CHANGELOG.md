@@ -4,6 +4,100 @@ All notable changes to gobspect are tracked here. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.5.0
+
+Fixes from a bug hunt of the library, gq and the subpackages. Several change
+documented behaviour or refuse input that used to be accepted, so this is a
+minor release. Every fix has a test that failed before it.
+
+### Breaking changes
+
+- **gq's aggregations reach every match of a fan-out path.**
+  `gq.Aggregate`, and so `-sum`, `-min`, `-max` and `-avg`, now aggregates
+  every value a path such as `Items.*.Price` or `..Price` reaches, each node
+  once. Before, it took only the first match in each result, so on
+  `demo_data.gob` `-sum 'Items.*.Price'` printed 73995.1 instead of
+  223358.08. `-avg` divides by the number of values aggregated.
+- **`gq.Pipeline.Index` counts stream positions, skipped values included.**
+  Under `WithSkipCorruptValues`, `-index N` used to count only the values
+  that decoded, so it picked the wrong one after a skip. Naming a skipped
+  value is now an error matching the new `gq.ErrIndexSkipped`.
+- **gq: `-skip-errors` with `-diff` is a usage error**, because a skipped
+  value would pair every later record with the wrong one. With
+  `-skip-errors`, every mode now prints `gq: skipped N corrupt values` on
+  stderr.
+- **gq: an empty value for a flag that takes a word is a usage error**:
+  `-f ''`, `-diff ''`, `-sort ''`, `-time-format ''`, `-bytes ''`,
+  `-hetero ''` and the like. Each used to be ignored silently or, for
+  `-diff ''`, to panic. `-sum ''` and the other aggregation flags still mean
+  the match itself.
+- **Types that share a gob name get distinct declarations.** In a schema,
+  the type with the lowest ID keeps the name, and the others are declared
+  `Name_ID` (or `typeN` if that is taken), with every reference following.
+  Two different `Item` types used to be declared twice under one name.
+  `TypeDecl` gains `ID`, and `Schema.JSON` gains `"id"`.
+- **Names that are not valid UTF-8 stay distinct in every JSON output.**
+  Schema JSON and the JSON of `TypeInfo`, `FieldInfo`, `TypeRef` and
+  `TypeStats` write such a name as base64 with a `<key>Encoding: "base64"`
+  marker, as `ToJSON` already did; they used to become U+FFFD and collide.
+  In `Stats` JSON such field names move from `fieldPresence` to
+  `fieldPresenceBase64`.
+- **The read-limit error says what was exceeded**: "stream passes the read
+  limit of N bytes", matching the new `ErrReadLimit`. It used to name a
+  `MaxBytes` limit and blame whichever message crossed it.
+- **`Stats.Format` says "value messages:"** where it said "values:", which
+  counted messages, not values.
+- **A type or field name over 64 KiB is refused.** Interface names keep
+  their 1,024-byte limit. Real names fit easily: the longest gob sends are
+  anonymous struct types with tags, at about 1.2 KB for nine tagged fields.
+  The docs now say that rendering can repeat a name once per value, and
+  that untrusted input belongs behind a capped writer.
+- **Names that begin with `"` are quoted when rendered**, so a printable
+  name can no longer look like the quoted form of a different one.
+- **`WithRedactTypes` covers named maps, slices and arrays**, and unnamed
+  keys and elements by the name their container gives them: with
+  `WithRedactTypes("Secret")`, a `map[string]Secret` or `[]*Secret` used to
+  print in clear.
+- **decompress refuses an xz block that declares a dictionary over 64 MiB**,
+  with "xz: block needs an N-byte dictionary, over the 64 MiB limit;
+  decompress with xz -d first" (the error wraps `*lzma.ErrDictSize`).
+
+### Added
+
+- `ErrReadLimit`, `TypeDecl.ID`, `gq.ErrIndexSkipped`.
+- `MarshalJSON` and `UnmarshalJSON` on `TypeInfo`, `FieldInfo`, `TypeRef` and
+  `TypeStats`.
+
+### Fixed
+
+- **A tiny xz file could allocate gigabytes.** `github.com/ulikunitz/xz` is
+  now v0.5.18, which grows the dictionary only as data arrives: a 60-byte
+  file declaring a 4 GiB dictionary allocated 4 GiB, and an 8 KB one of
+  many such blocks took 8.4 GB and 32 s even under `-read-limit`.
+- **`Schema`, `Types` and `Stats` keep no values.** They decode through a
+  mode that checks every value and keeps none. On a 117 KB gzip of one
+  `[]int` of 60 million zeros, `gq -schema` went from 3.2 GB and 5 to 7 s to
+  256 MB and 0.7 s.
+- **Generic instantiations whose names contain a space**, such as
+  `Box[interface {}]`, are declared in the schema; they were taken for
+  anonymous types and left out.
+- **A named container that gob sends unnamed** no longer lends its name to
+  its element type in the schema.
+- **big.Float values written on 32-bit platforms decode.** Their mantissa
+  words are 4 bytes; the decoder accepted only 8.
+- **Zero padding after a gzip or bzip2 stream reads as its end**, as gzip
+  and bzip2 themselves accept it. Other trailing data is an error.
+- **gq: a Windows console counts as a terminal** for the "no input" check,
+  which never fired there.
+- **gq: a lone argument naming an existing file**, with no `-f`, gets the
+  "pass the input with -f" hint (exit 2) when stdin is empty, and in every
+  mode that takes no query (`-schema`, `-types`, `-stats`, `-diff`)
+  whatever stdin holds. `gq -count data.gob </dev/null` used to print 0.
+- **gq: `gq -h > /dev/full` exits 1.** The help bypassed the writer whose
+  errors gq checks.
+- **Docs:** the README's `sort` example drops the CSV header with
+  `-no-headers`.
+
 ## v0.4.1
 
 Documentation and gq usability. The library is unchanged. The gq changes
