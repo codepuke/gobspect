@@ -190,6 +190,22 @@ type decoder struct {
 	// allocBudget is how many more container elements the value being
 	// decoded may pre-allocate; see capFor.
 	allocBudget int
+
+	// discard makes the value decoder check every value without keeping
+	// it, so that memory does not grow with a value's size: Schema and
+	// Stats set it. A value then decodes to NilValue{} in place of a struct,
+	// map, slice, array, interface or opaque value, except the struct at the
+	// top of the message, reached through interfaces only, which keeps its
+	// fields for Stats' field presence, and the interfaces around it.
+	// Scalars decode as ever: a map key's error path names a scalar key.
+	// Every check and every error is the same as when values are kept.
+	discard bool
+	// top is set while the value being decoded is the top-level value of
+	// its message, or reached from it through interfaces only.
+	top bool
+	// skipOpaque leaves opaque blobs to the side, without running a
+	// decoder on them, which cannot fail the stream: Schema sets it.
+	skipOpaque bool
 }
 
 // newDecoder returns a decoder for the stream read from r, configured by ins.

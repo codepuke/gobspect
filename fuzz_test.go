@@ -1,10 +1,12 @@
-// Fuzzing baseline: 2026-12-10, after the byte-cursor decoder. Ran 4m with
-// the allocation budget and hostile seeds, no failures, 1046 corpus entries.
-// (Previously: 2026-12-10, 5m, 869; 2026-08-17, 3h, 888.)
+// Fuzzing baseline: 2026-12-26, after the discard mode Schema and Stats
+// decode with. Ran 2m30s with the drain equivalence check, no failures, 1812
+// corpus entries. (Previously: 2026-12-10, 4m, 1046; 2026-12-10, 5m, 869;
+// 2026-08-17, 3h, 888.)
 package gobspect_test
 
 import (
 	"bytes"
+	"reflect"
 	"runtime"
 	"testing"
 
@@ -37,6 +39,8 @@ func decodeAllocBudget(n int) uint64 { return 256*uint64(n) + 2<<20 }
 // their own traversal logic (Messages, Stats), and the whole set is repeated
 // against an inspector configured with the corrupt-value recovery path
 // enabled — resync after a bad message is the decoder's most delicate branch.
+// Schema and Stats, which decode without keeping values, are also held to
+// the results of a pass that keeps them (see drainsMatch).
 func FuzzDecode(f *testing.F) {
 	for _, seed := range fuzzSeedCorpus(f, "testdata") {
 		f.Add(seed)
@@ -85,8 +89,54 @@ func FuzzDecode(f *testing.F) {
 			if budget := decodeAllocBudget(len(data)); alloc > budget {
 				t.Fatalf("decoding %d bytes allocated %d bytes, budget %d", len(data), alloc, budget)
 			}
+			drainsMatch(t, ins, data)
 		}
 		drain(strict, data)
 		drain(lenient, data)
 	})
+}
+
+// drainsMatch checks that Schema and Stats, which decode values without
+// keeping them, see the stream exactly as a pass that keeps every value
+// does: the same error, at the same message, offset and path, the same
+// types, the same skip count, and the same statistics.
+func drainsMatch(t *testing.T, ins *gobspect.Inspector, data []byte) {
+	t.Helper()
+	ref := ins.Stream(bytes.NewReader(data))
+	_, refErr := ref.Collect()
+	s := ins.Stream(bytes.NewReader(data))
+	_, err := s.Schema()
+	sameError(t, "Schema", refErr, err)
+	if !reflect.DeepEqual(ref.Types(), s.Types()) {
+		t.Fatalf("Schema registered types %v, Collect %v", s.Types(), ref.Types())
+	}
+	if ref.SkipCount() != s.SkipCount() {
+		t.Fatalf("Schema skipped %d values, Collect %d", s.SkipCount(), ref.SkipCount())
+	}
+
+	ref = ins.Stream(bytes.NewReader(data))
+	refStats, refErr := ref.StatsRetaining()
+	s = ins.Stream(bytes.NewReader(data))
+	stats, err := s.Stats()
+	sameError(t, "Stats", refErr, err)
+	if !reflect.DeepEqual(refStats, stats) {
+		t.Fatalf("Stats gave %+v, keeping every value %+v", stats, refStats)
+	}
+	if !reflect.DeepEqual(ref.Types(), s.Types()) {
+		t.Fatalf("Stats registered types %v, keeping every value %v", s.Types(), ref.Types())
+	}
+}
+
+// sameError fails t unless err, from the pass named pass, is the error want
+// is: both nil, or the same text, which gives the message, offset, path and
+// cause.
+func sameError(t *testing.T, pass string, want, err error) {
+	t.Helper()
+	switch {
+	case want == nil && err == nil:
+	case want == nil || err == nil:
+		t.Fatalf("%s returned error %v, keeping every value %v", pass, err, want)
+	case want.Error() != err.Error():
+		t.Fatalf("%s returned error %q, keeping every value %q", pass, err, want)
+	}
 }

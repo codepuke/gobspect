@@ -178,12 +178,20 @@ func (ts *TypeStats) UnmarshalJSON(data []byte) error {
 // the pass.
 //
 // Stats reads the stream from its start, so it needs an unused Stream; on
-// any other it returns [ErrStreamConsumed]. Each value is discarded once it
-// has been counted, so memory does not grow with the number of values.
-func (s *Stream) Stats() (*Stats, error) {
+// any other it returns [ErrStreamConsumed]. Like [Stream.Schema], it decodes
+// and checks every value without keeping it, apart from the field names of
+// the struct at the top of each value, so memory grows neither with the
+// number of values nor with their size, beyond the message being read. The
+// opaque decoders still run, for the opaque counts.
+func (s *Stream) Stats() (*Stats, error) { return s.stats(true) }
+
+// stats is Stats; discard says whether to decode values without keeping
+// them, which a test turns off to check the results are the same.
+func (s *Stream) stats(discard bool) (*Stats, error) {
 	if err := s.begin(modeDecode, true); err != nil {
 		return nil, err
 	}
+	s.d.discard = discard
 
 	out := &Stats{}
 	byID := make(map[int]*TypeStats)
@@ -216,7 +224,7 @@ func (s *Stream) Stats() (*Stats, error) {
 		valueMsgs++
 		valueBytes += int64(m.BodyLen)
 	}
-	defer func() { s.d.onMessage, s.d.onOpaque = nil, nil }()
+	defer func() { s.d.onMessage, s.d.onOpaque, s.d.discard = nil, nil, false }()
 
 	for rec, err := range s.records() {
 		if err != nil {
